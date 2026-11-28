@@ -503,6 +503,7 @@ impl<T: ClusterTransport> NodeController<T> {
         }
         self.held_primaries = Some(held.without_legacy());
         self.update_partition_map(raft_map);
+        self.stop_awaiting_nodes_without_a_role();
         self.send_owed_refusals().await;
         self.release_held_writes().await;
         self.serve_deferred_snapshots().await;
@@ -532,16 +533,18 @@ impl<T: ClusterTransport> NodeController<T> {
         if replicas.is_empty() {
             return;
         }
-        if self.unanswered_order.len() >= HELD_WRITE_CAPACITY
-            && let Some((partition, sequence, epoch)) = self.unanswered_order.pop_front()
-            && self
+        let key = (write.partition, write.sequence);
+        if !self.unanswered.contains_key(&key)
+            && self.unanswered.len() >= HELD_WRITE_CAPACITY
+            && let Some(oldest) = self
                 .unanswered
-                .get(&(partition, sequence))
-                .is_some_and(|held| held.write.epoch == epoch)
-            && let Some(dropped) = self.unanswered.remove(&(partition, sequence))
+                .iter()
+                .min_by_key(|(_, held)| held.stamp)
+                .map(|(oldest, _)| *oldest)
+            && let Some(dropped) = self.unanswered.remove(&oldest)
         {
             tracing::warn!(
-                ?partition,
+                partition = ?dropped.write.partition,
                 entity = %dropped.write.entity,
                 id = %dropped.write.id,
                 "forgetting a write no replica answered: too many waiting"
@@ -549,15 +552,43 @@ impl<T: ClusterTransport> NodeController<T> {
         }
         let mut held = write.clone();
         held.event = None;
-        self.unanswered_order
-            .push_back((held.partition, held.sequence, held.epoch));
+        self.unanswered_stamp += 1;
         self.unanswered.insert(
-            (held.partition, held.sequence),
+            key,
             UnansweredWrite {
                 write: held,
                 awaiting: replicas.to_vec(),
+                stamp: self.unanswered_stamp,
             },
         );
+    }
+
+    fn stop_awaiting_nodes_without_a_role(&mut self) {
+        let map = &self.partition_map;
+        self.unanswered.retain(|(partition, _), unanswered| {
+            let assignment = map.get(*partition);
+            unanswered.awaiting.retain(|awaiting| {
+                assignment.primary == Some(*awaiting) || assignment.replicas.contains(awaiting)
+            });
+            !unanswered.awaiting.is_empty()
+        });
+    }
+
+    pub(super) fn settle_unanswered_by_snapshot(
+        &mut self,
+        partition: PartitionId,
+        replica: NodeId,
+        through: u64,
+    ) {
+        let Some(epoch) = self.epoch(partition) else {
+            return;
+        };
+        self.unanswered.retain(|(held, sequence), unanswered| {
+            if *held == partition && *sequence <= through && unanswered.write.epoch == epoch {
+                unanswered.awaiting.retain(|awaiting| *awaiting != replica);
+            }
+            !unanswered.awaiting.is_empty()
+        });
     }
 
     fn settle_unanswered(&mut self, ack: &ReplicationAck) {
@@ -568,7 +599,11 @@ impl<T: ClusterTransport> NodeController<T> {
         let answers = match ack.status() {
             Some(protocol::AckStatus::Ok) => held.write.epoch == ack.epoch(),
             Some(protocol::AckStatus::StaleEpoch) => held.write.epoch < ack.epoch(),
-            Some(protocol::AckStatus::NotReplica) => true,
+            Some(protocol::AckStatus::NotReplica) => !self
+                .partition_map
+                .replicas(ack.partition())
+                .iter()
+                .any(|replica| replica.get() == ack.node_id()),
             Some(protocol::AckStatus::SequenceGap) | None => false,
         };
         if !answers {

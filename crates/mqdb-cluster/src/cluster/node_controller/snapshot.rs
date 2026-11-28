@@ -771,6 +771,7 @@ impl<T: ClusterTransport> NodeController<T> {
         );
 
         if complete.is_ok() {
+            self.settle_unanswered_by_snapshot(partition, from, final_sequence);
             if self.migration_manager.is_sending(partition)
                 && let Err(e) = self
                     .migration_manager

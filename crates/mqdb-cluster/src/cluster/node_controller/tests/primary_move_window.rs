@@ -351,6 +351,162 @@ async fn a_dropped_write_survives_when_its_catch_up_reaches_the_new_primary() {
     );
 }
 
+fn sent_to(ctrl: &mut NodeController<MockTransport>, to_id: u16) -> Vec<ClusterMessage> {
+    ctrl.transport
+        .take_sent()
+        .into_iter()
+        .filter_map(|(target, message)| (target == node(to_id)).then_some(message))
+        .collect()
+}
+
+#[tokio::test]
+async fn a_held_write_survives_a_takeover_after_many_answered_writes() {
+    let partition = data_partition(ENTITY, ID);
+    let second = another_id_in(partition);
+    let busy_ids: Vec<String> = (0u32..)
+        .map(|n| format!("busy-{n}"))
+        .filter(|id| data_partition(ENTITY, id) != partition)
+        .take(1)
+        .collect();
+    let busy = data_partition(ENTITY, &busy_ids[0]);
+    let busy_ids: Vec<String> = (0u32..)
+        .map(|n| format!("busy-{n}"))
+        .filter(|id| data_partition(ENTITY, id) == busy)
+        .take(1100)
+        .collect();
+    let mut both = map_with(partition, OLD, NEW, 1);
+    both.set(
+        busy,
+        PartitionAssignment::new(node(OLD), vec![node(NEW)], Epoch::new(1)),
+    );
+    let mut old = controller(OLD);
+    old.become_primary(partition, Epoch::new(1));
+    old.become_primary(busy, Epoch::new(1));
+    Box::pin(old.apply_raft_partition_map(both.clone())).await;
+    let mut new = controller(NEW);
+    new.become_replica(partition, Epoch::new(1), 0);
+    new.become_replica(busy, Epoch::new(1), 0);
+    new.update_partition_map(both);
+    old.transport.take_sent();
+
+    create(&mut old, ID, br#"{"n":1}"#).await;
+    create(&mut old, &second, br#"{"n":2}"#).await;
+    let mut writes = sent_to(&mut old, NEW);
+    let later = writes.pop().expect("second write sent");
+    let earlier = writes.pop().expect("first write sent");
+    for id in &busy_ids {
+        create(&mut old, id, br#"{"n":0}"#).await;
+        settle(&mut old, &mut new).await;
+    }
+
+    new.transport.inject_message(node(OLD), later);
+    Box::pin(new.process_messages()).await;
+    deliver(&mut new, NEW, &mut old, OLD).await;
+    apply_moved_map(&mut new, partition).await;
+    new.transport.inject_message(node(OLD), earlier);
+    Box::pin(new.process_messages()).await;
+    apply_moved_map(&mut old, partition).await;
+    settle(&mut old, &mut new).await;
+
+    assert_eq!(
+        (
+            new.stores().db_get(ENTITY, ID).is_some(),
+            new.stores().db_get(ENTITY, &second).is_some()
+        ),
+        (true, true),
+        "new primary holds the first write, the write it held for the gap"
+    );
+}
+
+#[tokio::test]
+async fn writes_a_replica_dropped_for_a_snapshot_do_not_hold_back_later_refusals() {
+    let partition = data_partition(ENTITY, ID);
+    let second = another_id_in(partition);
+    let third = (0u32..)
+        .map(|n| format!("third-{n}"))
+        .find(|id| data_partition(ENTITY, id) == partition)
+        .expect("some id hashes to the partition");
+    let (mut old, mut new) = pair_in_epoch_one(partition).await;
+    create(&mut old, ID, br#"{"n":1}"#).await;
+    create(&mut old, &second, br#"{"n":2}"#).await;
+    let later = sent_to(&mut old, NEW).pop().expect("second write sent");
+    new.transport.inject_message(node(OLD), later);
+    Box::pin(new.process_messages()).await;
+    new.transport.take_sent();
+    Box::pin(new.await_snapshot(partition, Epoch::new(1), node(OLD), false)).await;
+    settle(&mut old, &mut new).await;
+
+    create(&mut old, &third, br#"{"n":3}"#).await;
+    apply_moved_map(&mut new, partition).await;
+    deliver(&mut old, OLD, &mut new, NEW).await;
+    deliver(&mut new, NEW, &mut old, OLD).await;
+    apply_moved_map(&mut old, partition).await;
+    settle(&mut old, &mut new).await;
+
+    assert_eq!(
+        (
+            new.stores().db_get(ENTITY, &second).is_some(),
+            new.stores().db_get(ENTITY, &third).is_some()
+        ),
+        (true, true),
+        "new primary holds the write from the snapshot, the write refused after the move"
+    );
+}
+
+#[tokio::test]
+async fn a_write_refused_while_the_replica_awaits_a_snapshot_survives_a_move() {
+    let partition = data_partition(ENTITY, ID);
+    let (mut old, mut new) = pair_in_epoch_one(partition).await;
+    let second = another_id_in(partition);
+    create(&mut old, &second, br#"{"n":0}"#).await;
+    settle(&mut old, &mut new).await;
+    Box::pin(new.await_snapshot(partition, Epoch::new(1), node(OLD), false)).await;
+    deliver(&mut new, NEW, &mut old, OLD).await;
+    let snapshot = sent_to(&mut old, NEW);
+
+    create(&mut old, ID, br#"{"n":1}"#).await;
+    deliver(&mut old, OLD, &mut new, NEW).await;
+    deliver(&mut new, NEW, &mut old, OLD).await;
+    for message in snapshot {
+        new.transport.inject_message(node(OLD), message);
+    }
+    Box::pin(new.process_messages()).await;
+    deliver(&mut new, NEW, &mut old, OLD).await;
+    apply_moved_map(&mut new, partition).await;
+    deliver(&mut old, OLD, &mut new, NEW).await;
+    apply_moved_map(&mut old, partition).await;
+    settle(&mut old, &mut new).await;
+
+    assert_eq!(
+        (
+            new.role(partition),
+            new.stores().db_get(ENTITY, ID).is_some(),
+            old.stores().db_get(ENTITY, ID).is_some()
+        ),
+        (ReplicaRole::Primary, true, true),
+        "new primary's role, new primary, old primary hold the write"
+    );
+}
+
+#[tokio::test]
+async fn a_write_refused_by_a_replica_that_left_is_settled_once_the_map_drops_it() {
+    let partition = data_partition(ENTITY, ID);
+    let (mut old, mut new) = pair_in_epoch_one(partition).await;
+    let without_new = map_with(partition, 5, OLD, 2);
+    Box::pin(new.apply_raft_partition_map(without_new.clone())).await;
+    create(&mut old, ID, br#"{"n":1}"#).await;
+    deliver(&mut old, OLD, &mut new, NEW).await;
+    deliver(&mut new, NEW, &mut old, OLD).await;
+    let waiting_before_the_map = old.holds_unanswered(partition);
+    Box::pin(old.apply_raft_partition_map(without_new)).await;
+
+    assert_eq!(
+        (waiting_before_the_map, old.holds_unanswered(partition)),
+        (true, false),
+        "waiting on the departed replica before and after the map drops it"
+    );
+}
+
 #[tokio::test]
 async fn an_update_held_for_a_gap_is_forwarded_after_the_create_it_follows() {
     let partition = data_partition(ENTITY, ID);
