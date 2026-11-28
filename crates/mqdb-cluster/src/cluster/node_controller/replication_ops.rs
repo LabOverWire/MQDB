@@ -11,7 +11,7 @@ use super::super::{Epoch, NodeId, PartitionAssignment, PartitionId, PartitionMap
 use super::{
     HELD_WRITE_CAPACITY, HELD_WRITE_TIMEOUT, HeldWrite, NodeController, NodeStatus,
     ReplicationError, SupersededPrimaryWrite, UnansweredWrite, WRITE_COUNTER, WRITE_RECEIVED,
-    WRITE_REQUEST_SENT,
+    WRITE_REQUEST_SENT, WaitingForward,
 };
 use std::collections::HashSet;
 use std::sync::atomic::Ordering as AtomicOrdering;
@@ -580,11 +580,8 @@ impl<T: ClusterTransport> NodeController<T> {
         replica: NodeId,
         through: u64,
     ) {
-        let Some(epoch) = self.epoch(partition) else {
-            return;
-        };
         self.unanswered.retain(|(held, sequence), unanswered| {
-            if *held == partition && *sequence <= through && unanswered.write.epoch == epoch {
+            if *held == partition && *sequence <= through {
                 unanswered.awaiting.retain(|awaiting| *awaiting != replica);
             }
             !unanswered.awaiting.is_empty()
@@ -658,12 +655,66 @@ impl<T: ClusterTransport> NodeController<T> {
     }
 
     fn has_handoff_work(&self) -> bool {
-        !self.superseded_writes.is_empty() || !self.resync_after_demotion.is_empty()
+        !self.superseded_writes.is_empty()
+            || !self.resync_after_demotion.is_empty()
+            || !self.forwards_waiting.is_empty()
     }
 
     async fn settle_handoff(&mut self) {
         self.forward_superseded_writes().await;
+        self.send_waiting_forwards().await;
         self.start_due_resyncs().await;
+    }
+
+    fn forward_must_wait(&self, partition: PartitionId) -> bool {
+        self.holds_unanswered(partition)
+            || self.holds_superseded(partition)
+            || self
+                .forwards_waiting
+                .iter()
+                .any(|waiting| waiting.write.partition == partition)
+    }
+
+    fn queue_forward(&mut self, entry: WaitingForward) {
+        if self.forwards_waiting.len() >= HELD_WRITE_CAPACITY
+            && let Some(dropped) = self.forwards_waiting.pop_front()
+        {
+            tracing::warn!(
+                partition = ?dropped.write.partition,
+                entity = %dropped.write.entity,
+                id = %dropped.write.id,
+                "dropping a write waiting to be forwarded: too many waiting"
+            );
+        }
+        let partition = entry.write.partition;
+        let position = if entry.refused {
+            self.forwards_waiting
+                .iter()
+                .position(|waiting| waiting.write.partition == partition && !waiting.refused)
+        } else {
+            None
+        };
+        match position {
+            Some(index) => self.forwards_waiting.insert(index, entry),
+            None => self.forwards_waiting.push_back(entry),
+        }
+    }
+
+    async fn send_waiting_forwards(&mut self) {
+        let waiting = std::mem::take(&mut self.forwards_waiting);
+        let mut blocked: HashSet<PartitionId> = HashSet::new();
+        for entry in waiting {
+            let partition = entry.write.partition;
+            if blocked.contains(&partition)
+                || (!entry.refused
+                    && (self.holds_unanswered(partition) || self.holds_superseded(partition)))
+            {
+                blocked.insert(partition);
+                self.forwards_waiting.push_back(entry);
+            } else if let Err(e) = self.route_write(entry.write, entry.event, &[], false).await {
+                tracing::warn!(?partition, %e, "waiting write not forwarded");
+            }
+        }
     }
 
     fn earlier_write_unanswered(&self, write: &ReplicationWrite) -> bool {
@@ -697,12 +748,11 @@ impl<T: ClusterTransport> NodeController<T> {
                     id = %entry.write.id,
                     "forwarding a write a newer primary refused to the current primary"
                 );
-                if let Err(e) = self
-                    .write_or_forward_with_event(entry.write, None, &[])
-                    .await
-                {
-                    tracing::warn!(?partition, %e, "refused write not forwarded");
-                }
+                self.queue_forward(WaitingForward {
+                    write: entry.write,
+                    event: None,
+                    refused: true,
+                });
             } else if self.partition_map.get(partition).epoch >= entry.superseded_at {
                 tracing::warn!(
                     ?partition,
@@ -855,9 +905,19 @@ impl<T: ClusterTransport> NodeController<T> {
 
     pub(crate) async fn write_or_forward_with_event(
         &mut self,
+        write: ReplicationWrite,
+        event: Option<ChangeEventRecord>,
+        extra_outbox: &[(Vec<u8>, Vec<u8>)],
+    ) -> Result<(), ReplicationError> {
+        self.route_write(write, event, extra_outbox, true).await
+    }
+
+    async fn route_write(
+        &mut self,
         mut write: ReplicationWrite,
         event: Option<ChangeEventRecord>,
         extra_outbox: &[(Vec<u8>, Vec<u8>)],
+        may_wait: bool,
     ) -> Result<(), ReplicationError> {
         let write_count = WRITE_COUNTER.fetch_add(1, AtomicOrdering::Relaxed);
         if write_count.is_multiple_of(10000) {
@@ -914,6 +974,18 @@ impl<T: ClusterTransport> NodeController<T> {
                 t_replicate,
                 "write_or_forward_timing"
             );
+            Ok(())
+        } else if may_wait && extra_outbox.is_empty() && self.forward_must_wait(partition) {
+            tracing::debug!(
+                ?partition,
+                entity = ?write.entity,
+                "write_or_forward: waiting behind this node's unsettled writes"
+            );
+            self.queue_forward(WaitingForward {
+                write,
+                event,
+                refused: false,
+            });
             Ok(())
         } else if let Some((primary, epoch)) = self.believed_primary(partition) {
             write.epoch = epoch;

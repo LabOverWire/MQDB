@@ -489,6 +489,67 @@ async fn a_write_refused_while_the_replica_awaits_a_snapshot_survives_a_move() {
 }
 
 #[tokio::test]
+async fn a_later_write_forwarded_by_the_old_primary_is_not_overtaken() {
+    let partition = crate::cluster::session::session_partition("c1");
+    let (mut old, mut new) = pair_in_epoch_one(partition).await;
+    let (_, created) = old.stores().create_session_replicated("c1").unwrap();
+    Box::pin(old.write_or_forward(created)).await;
+    apply_moved_map(&mut new, partition).await;
+    apply_moved_map(&mut old, partition).await;
+    let (_, removed) = old.stores().remove_session_replicated("c1").unwrap();
+    Box::pin(old.write_or_forward(removed)).await;
+    settle(&mut old, &mut new).await;
+
+    assert_eq!(
+        (
+            new.stores().sessions.get("c1").is_some(),
+            old.stores().sessions.get("c1").is_some()
+        ),
+        (false, false),
+        "new primary, old primary hold the session removed after it was created"
+    );
+}
+
+#[tokio::test]
+async fn writes_a_replica_takes_the_primary_with_are_no_longer_unanswered() {
+    let partition = data_partition(ENTITY, ID);
+    let second = another_id_in(partition);
+    let (mut old, mut new) = pair_in_epoch_one(partition).await;
+    Box::pin(new.await_snapshot(partition, Epoch::new(1), node(OLD), false)).await;
+    create(&mut old, ID, br#"{"n":1}"#).await;
+    deliver(&mut old, OLD, &mut new, NEW).await;
+    deliver(&mut new, NEW, &mut old, OLD).await;
+    create(&mut old, &second, br#"{"n":2}"#).await;
+    let snapshot_and_write = sent_to(&mut old, NEW);
+    let (write, snapshot): (Vec<ClusterMessage>, Vec<ClusterMessage>) = snapshot_and_write
+        .into_iter()
+        .partition(|message| matches!(message, ClusterMessage::Write(_)));
+    for message in write {
+        new.transport.inject_message(node(OLD), message);
+    }
+    Box::pin(new.process_messages()).await;
+    deliver(&mut new, NEW, &mut old, OLD).await;
+    apply_moved_map(&mut new, partition).await;
+    apply_moved_map(&mut old, partition).await;
+    for message in snapshot {
+        new.transport.inject_message(node(OLD), message);
+    }
+    Box::pin(new.process_messages()).await;
+    settle(&mut old, &mut new).await;
+
+    assert_eq!(
+        (
+            new.role(partition),
+            new.stores().db_get(ENTITY, ID).is_some(),
+            new.stores().db_get(ENTITY, &second).is_some(),
+            old.holds_unanswered(partition)
+        ),
+        (ReplicaRole::Primary, true, true, false),
+        "new primary's role, its first and second write, old primary still waiting"
+    );
+}
+
+#[tokio::test]
 async fn a_write_refused_by_a_replica_that_left_is_settled_once_the_map_drops_it() {
     let partition = data_partition(ENTITY, ID);
     let (mut old, mut new) = pair_in_epoch_one(partition).await;

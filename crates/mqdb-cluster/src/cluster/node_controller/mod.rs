@@ -80,6 +80,12 @@ pub(super) struct SupersededPrimaryWrite {
     pub(super) superseded_at: Epoch,
 }
 
+pub(super) struct WaitingForward {
+    pub(super) write: ReplicationWrite,
+    pub(super) event: Option<crate::cluster::protocol::ChangeEventRecord>,
+    pub(super) refused: bool,
+}
+
 pub(super) struct UnansweredWrite {
     pub(super) write: ReplicationWrite,
     pub(super) awaiting: Vec<NodeId>,
@@ -481,6 +487,7 @@ pub struct NodeController<T: ClusterTransport> {
     pub(super) resync_after_demotion: HashSet<PartitionId>,
     pub(super) unanswered: HashMap<(PartitionId, u64), UnansweredWrite>,
     pub(super) unanswered_stamp: u64,
+    pub(super) forwards_waiting: VecDeque<WaitingForward>,
     pub(super) refusals_owed: Vec<(NodeId, ReplicationAck)>,
     pub(super) event_delivery: super::event_delivery::EventDelivery,
     pub(super) tx_raft_messages: flume::Sender<RaftMessage>,
@@ -568,6 +575,7 @@ impl<T: ClusterTransport> NodeController<T> {
             resync_after_demotion: HashSet::new(),
             unanswered: HashMap::with_capacity(HELD_WRITE_CAPACITY),
             unanswered_stamp: 0,
+            forwards_waiting: VecDeque::with_capacity(HELD_WRITE_CAPACITY),
             refusals_owed: Vec::new(),
             event_delivery: super::event_delivery::EventDelivery::default(),
             tx_raft_messages,

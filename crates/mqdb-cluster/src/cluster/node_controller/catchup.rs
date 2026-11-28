@@ -187,7 +187,7 @@ impl<T: ClusterTransport> NodeController<T> {
         for write in &writes {
             if taking_from.is_some() {
                 if self
-                    .apply_catchup_write_while_taking(partition, write)
+                    .apply_catchup_write_while_taking(partition, responder, write)
                     .await
                 {
                     applied_count += 1;
@@ -273,10 +273,12 @@ impl<T: ClusterTransport> NodeController<T> {
     async fn apply_catchup_write_while_taking(
         &mut self,
         partition: PartitionId,
+        responder: NodeId,
         write: &ReplicationWrite,
     ) -> bool {
         let held = self.sequence(partition).unwrap_or(0);
         if write.sequence > 0 && write.sequence <= held {
+            self.ack_catchup_write(partition, responder, write).await;
             return true;
         }
         if write.sequence > held + 1 {
@@ -294,7 +296,24 @@ impl<T: ClusterTransport> NodeController<T> {
         self.sync_retained_to_broker(write).await;
         self.write_log
             .append(partition, write.sequence, write.clone());
+        self.ack_catchup_write(partition, responder, write).await;
         true
+    }
+
+    async fn ack_catchup_write(
+        &self,
+        partition: PartitionId,
+        responder: NodeId,
+        write: &ReplicationWrite,
+    ) {
+        let ack = ReplicationAck::ok(partition, write.epoch, write.sequence, self.node_id);
+        if let Err(e) = self
+            .transport
+            .send(responder, ClusterMessage::Ack(ack))
+            .await
+        {
+            tracing::debug!(?partition, %e, "catchup write taken but its ack was not sent");
+        }
     }
 
     async fn catch_up_by_snapshot(&mut self, partition: PartitionId, source: NodeId) {
