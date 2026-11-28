@@ -13,6 +13,7 @@ use super::{
     ReplicationError, SupersededPrimaryWrite, UnansweredWrite, WRITE_COUNTER, WRITE_RECEIVED,
     WRITE_REQUEST_SENT,
 };
+use std::collections::HashSet;
 use std::sync::atomic::Ordering as AtomicOrdering;
 
 fn is_broadcast_entity(entity_name: &str) -> bool {
@@ -630,11 +631,31 @@ impl<T: ClusterTransport> NodeController<T> {
         self.start_due_resyncs().await;
     }
 
+    fn earlier_write_unanswered(&self, write: &ReplicationWrite) -> bool {
+        self.unanswered.iter().any(|((partition, sequence), held)| {
+            *partition == write.partition
+                && *sequence < write.sequence
+                && held.write.epoch == write.epoch
+        })
+    }
+
     async fn forward_superseded_writes(&mut self) {
-        let waiting = std::mem::take(&mut self.superseded_writes);
+        let mut waiting: Vec<SupersededPrimaryWrite> =
+            std::mem::take(&mut self.superseded_writes).into();
+        waiting.sort_by_key(|entry| {
+            (
+                entry.write.partition.get(),
+                entry.write.epoch,
+                entry.write.sequence,
+            )
+        });
+        let mut blocked: HashSet<PartitionId> = HashSet::new();
         for entry in waiting {
             let partition = entry.write.partition;
-            if !self.is_primary_for_partition(partition) {
+            if blocked.contains(&partition) || self.earlier_write_unanswered(&entry.write) {
+                blocked.insert(partition);
+                self.superseded_writes.push_back(entry);
+            } else if !self.is_primary_for_partition(partition) {
                 tracing::info!(
                     ?partition,
                     entity = %entry.write.entity,

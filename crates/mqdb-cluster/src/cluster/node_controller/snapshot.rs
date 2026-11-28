@@ -716,10 +716,13 @@ impl<T: ClusterTransport> NodeController<T> {
             request.response_topic.clone(),
             request.correlation_data.clone(),
         );
-        let _ = self
+        if let Err(e) = self
             .transport
             .send(from, ClusterMessage::JsonDbResponse(response))
-            .await;
+            .await
+        {
+            tracing::debug!(to = from.get(), %e, "unready-read refusal not sent");
+        }
     }
 
     pub(super) async fn take_role_after_catchup(&mut self, partition: PartitionId) {

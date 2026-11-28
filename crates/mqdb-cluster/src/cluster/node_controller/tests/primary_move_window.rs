@@ -350,3 +350,41 @@ async fn a_dropped_write_survives_when_its_catch_up_reaches_the_new_primary() {
         "new primary holds the dropped write, the write it held for the gap"
     );
 }
+
+#[tokio::test]
+async fn an_update_held_for_a_gap_is_forwarded_after_the_create_it_follows() {
+    let partition = data_partition(ENTITY, ID);
+    let (mut old, mut new) = pair_in_epoch_one(partition).await;
+    create(&mut old, ID, br#"{"n":1}"#).await;
+    Box::pin(old.db_update(ENTITY, ID, br#"{"n":2}"#, 2000))
+        .await
+        .unwrap();
+    let mut writes: Vec<ClusterMessage> = old
+        .transport
+        .take_sent()
+        .into_iter()
+        .filter_map(|(target, message)| (target == node(NEW)).then_some(message))
+        .collect();
+    let later = writes.pop().expect("update sent");
+    let earlier = writes.pop().expect("create sent");
+
+    new.transport.inject_message(node(OLD), later);
+    Box::pin(new.process_messages()).await;
+    deliver(&mut new, NEW, &mut old, OLD).await;
+    apply_moved_map(&mut new, partition).await;
+    new.transport.inject_message(node(OLD), earlier);
+    Box::pin(new.process_messages()).await;
+    apply_moved_map(&mut old, partition).await;
+    settle(&mut old, &mut new).await;
+
+    let stored = |ctrl: &NodeController<MockTransport>| {
+        ctrl.stores()
+            .db_get(ENTITY, ID)
+            .map(|entity| String::from_utf8_lossy(&entity.data).contains(r#""n":2"#))
+    };
+    assert_eq!(
+        (stored(&new), stored(&old)),
+        (Some(true), Some(true)),
+        "new primary, old primary hold the acked update"
+    );
+}
