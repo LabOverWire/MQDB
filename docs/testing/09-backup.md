@@ -54,7 +54,9 @@ is still listed. With the agent still running, restore fails with an error that 
 `database at ./data/testdb is in use: stop the agent before restoring` and changes nothing.
 A cluster node database is refused. The `$DB/_admin/restore` endpoint is not served online.
 
-If a restore is interrupted (killed or out of disk), the agent refuses to open the database with
+A restore first copies the backup aside. If that copy fails or is killed, the database is left as
+it was and the agent opens it. If the restore is killed after the copy, while it replaces the
+database files, the agent refuses to open the database with
 `a restore into ./data/testdb did not finish: run mqdb restore again before starting the agent`.
 Running the same restore again finishes it.
 

@@ -47,6 +47,8 @@ impl Database {
         let dst = backup_path.as_ref();
         let partial = sibling(dst, "partial")?;
         let replaced = sibling(dst, "replaced")?;
+        recover_interrupted_swap(dst, &replaced)
+            .map_err(|e| Error::BackupFailed(format!("failed to recover backup: {e}")))?;
         for leftover in [&partial, &replaced] {
             if leftover.exists() {
                 std::fs::remove_dir_all(leftover).map_err(|e| {
@@ -80,7 +82,8 @@ impl Database {
             )));
         }
         let backup = db_path.join(BACKUPS_DIR).join(name);
-        if !backup.join(VERSION_FILE).is_file() {
+        let replaced = sibling(&backup, "replaced")?;
+        if !backup.join(VERSION_FILE).is_file() && !replaced.join(VERSION_FILE).is_file() {
             return Err(Error::BackupFailed(format!(
                 "no database backup at {}",
                 backup.display()
@@ -110,6 +113,8 @@ impl Database {
             TryLockError::Error(e) => Error::BackupFailed(format!("failed to lock database: {e}")),
         })?;
 
+        recover_interrupted_swap(&backup, &replaced)
+            .map_err(|e| Error::BackupFailed(format!("failed to recover backup: {e}")))?;
         let restored = replace_with_backup(db_path, &backup)
             .map_err(|e| Error::BackupFailed(format!("failed to restore backup: {e}")))?;
 
@@ -264,7 +269,7 @@ fn copy_database(src: &Path, dst: &Path) -> std::io::Result<usize> {
     std::fs::create_dir_all(dst)?;
     let dst = std::fs::canonicalize(dst)?;
     copy_tree(&std::fs::canonicalize(src)?, &dst, &|path| {
-        dst.starts_with(path)
+        std::fs::canonicalize(path).is_ok_and(|real| dst.starts_with(real))
     })
 }
 
@@ -276,14 +281,26 @@ fn sibling(path: &Path, suffix: &str) -> Result<std::path::PathBuf> {
     Ok(path.with_file_name(format!(".{name}.{suffix}")))
 }
 
+fn recover_interrupted_swap(dst: &Path, replaced: &Path) -> std::io::Result<()> {
+    if !dst.exists() && replaced.join(VERSION_FILE).is_file() {
+        std::fs::rename(replaced, dst)?;
+    }
+    Ok(())
+}
+
 fn swap_in_backup(complete: &Path, dst: &Path, replaced: &Path) -> std::io::Result<()> {
     let had_previous = dst.exists();
     if had_previous {
         std::fs::rename(dst, replaced)?;
     }
-    std::fs::rename(complete, dst)?;
-    if had_previous {
-        std::fs::remove_dir_all(replaced)?;
+    if let Err(e) = std::fs::rename(complete, dst) {
+        if had_previous {
+            std::fs::rename(replaced, dst)?;
+        }
+        return Err(e);
+    }
+    if had_previous && let Err(e) = std::fs::remove_dir_all(replaced) {
+        tracing::warn!(path = %replaced.display(), %e, "failed to remove the replaced backup");
     }
     Ok(())
 }
