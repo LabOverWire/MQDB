@@ -288,6 +288,13 @@ impl ClientLocationStore {
             },
         );
         self.observe(claim.order);
+        if stamp.is_some()
+            && held
+                .iter()
+                .any(|newer| newer.node == node && newer.instance > claim.instance)
+        {
+            return;
+        }
         let down = self.down_nodes();
         let sender_live = !down.contains(&node);
         held.retain(|older| {
@@ -815,6 +822,33 @@ mod tests {
         for store in stores {
             store.apply_replicated(op, &bytes).unwrap();
         }
+    }
+
+    fn stamped(order: u64, instance: u64) -> LocationStamp {
+        LocationStamp {
+            order: LocationOrder(order),
+            instance,
+        }
+    }
+
+    #[test]
+    fn a_late_copy_of_an_older_connect_then_its_disconnect_keeps_the_newer_connection() {
+        let receiver = ClientLocationStore::new(node(2));
+        send(&[&receiver], Operation::Insert, 1, stamped(2, 11));
+        send(&[&receiver], Operation::Insert, 1, stamped(1, 10));
+        send(&[&receiver], Operation::Delete, 1, stamped(1, 10));
+
+        assert_eq!(receiver.get("c"), Some(node(1)));
+    }
+
+    #[test]
+    fn a_late_copy_of_an_older_connect_does_not_hand_the_client_to_an_older_connection_elsewhere() {
+        let receiver = ClientLocationStore::new(node(3));
+        send(&[&receiver], Operation::Insert, 1, stamped(5, 50));
+        send(&[&receiver], Operation::Insert, 2, stamped(4, 70));
+        send(&[&receiver], Operation::Insert, 1, stamped(3, 40));
+
+        assert_eq!(receiver.get("c"), Some(node(1)));
     }
 
     #[test]
