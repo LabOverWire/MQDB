@@ -115,6 +115,12 @@ impl Database {
 
         recover_interrupted_swap(&backup, &replaced)
             .map_err(|e| Error::BackupFailed(format!("failed to recover backup: {e}")))?;
+        if !backup.join(VERSION_FILE).is_file() {
+            return Err(Error::BackupFailed(format!(
+                "no database backup at {}",
+                backup.display()
+            )));
+        }
         let restored = replace_with_backup(db_path, &backup)
             .map_err(|e| Error::BackupFailed(format!("failed to restore backup: {e}")))?;
 
