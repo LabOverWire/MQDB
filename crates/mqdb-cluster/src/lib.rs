@@ -23,7 +23,7 @@ pub use cluster::{
     IdempotencyError, IdempotencyRecord, IdempotencyStatus, IdempotencyStore, InboundMessage,
     IndexUpdateRequest, InflightMessage, InflightStore, InflightStoreError, JsonDbOp,
     JsonDbRequest, JsonDbResponse, LocalPublishKind, LocalPublishRequest, LwtAction, LwtError,
-    LwtPrepared, LwtPublisher, MessageProcessor, MessageType, MigrationCheckpoint, MigrationError,
+    LwtPrepared, LwtPublisher, MessageProcessor, MigrationCheckpoint, MigrationError,
     MigrationManager, MigrationPhase, MigrationState, MqttSubscriptionSnapshot, MqttTopicEntry,
     NUM_PARTITIONS, NodeController, NodeId, NodeStatus, OffsetStore, OffsetStoreError, Operation,
     ParsedDbTopic, PartitionAssignment, PartitionCursor, PartitionId, PartitionMap,
