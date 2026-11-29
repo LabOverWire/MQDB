@@ -1,10 +1,8 @@
 // Copyright 2025-2026 LabOverWire. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-mod common;
 mod running_agent;
 
-use common::next_test_port;
 use mqdb_agent::{Database, MqdbAgent};
 use mqdb_core::config::DatabaseConfig;
 use mqdb_core::schema::{FieldDefinition, FieldType, Schema};
@@ -29,7 +27,7 @@ async fn start_agent_with_event_partitions(partitions: u8) -> (RunningAgent, Dat
     config.shared_subscription.num_partitions = partitions;
     let db = Database::open_with_config(config).await.unwrap();
     let agent = MqdbAgent::new(db.clone()).with_anonymous(true);
-    (RunningAgent::start(agent, next_test_port(), tmp).await, db)
+    (RunningAgent::start(agent, tmp).await, db)
 }
 
 async fn connect(port: u16, name: &str) -> MqttClient {
@@ -46,7 +44,9 @@ async fn request(client: &MqttClient, topic: &str, payload: &Value) -> Value {
     let (tx, rx) = flume::bounded::<Vec<u8>>(1);
     client
         .subscribe(&response_topic, move |msg| {
-            let _ = tx.try_send(msg.payload.clone());
+            if let Err(e) = tx.try_send(msg.payload.clone()) {
+                tracing::warn!(error = %e, "test subscriber could not queue a message");
+            }
         })
         .await
         .unwrap();
@@ -73,7 +73,9 @@ async fn watch(client: &MqttClient, filter: &str) -> flume::Receiver<String> {
     let (tx, rx) = flume::unbounded();
     client
         .subscribe(filter, move |msg| {
-            let _ = tx.try_send(msg.topic.to_string());
+            if let Err(e) = tx.try_send(msg.topic.to_string()) {
+                tracing::warn!(error = %e, "test subscriber could not queue a message");
+            }
         })
         .await
         .unwrap();

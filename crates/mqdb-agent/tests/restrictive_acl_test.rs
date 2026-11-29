@@ -1,10 +1,8 @@
 // Copyright 2025-2026 LabOverWire. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-mod common;
 mod running_agent;
 
-use common::next_test_port;
 use mqdb_agent::{Database, MqdbAgent};
 use mqtt5::broker::PasswordAuthProvider;
 use mqtt5::client::MqttClient;
@@ -47,7 +45,9 @@ async fn request(client: &MqttClient, topic: &str, payload: &Value) -> Value {
     let (tx, rx) = flume::bounded::<Vec<u8>>(1);
     client
         .subscribe(&response_topic, move |msg| {
-            let _ = tx.try_send(msg.payload.clone());
+            if let Err(e) = tx.try_send(msg.payload.clone()) {
+                tracing::warn!(error = %e, "test subscriber could not queue a message");
+            }
         })
         .await
         .unwrap();
@@ -90,7 +90,7 @@ async fn start_agent(users: &[&User], acl: &str, presence: bool) -> RunningAgent
         .with_password_file(password_file)
         .with_acl_file(acl_file)
         .with_presence(presence);
-    RunningAgent::start(agent, next_test_port(), tmp).await
+    RunningAgent::start(agent, tmp).await
 }
 
 const APP_ONLY_ACL: &str = "user app topic $DB/# permission readwrite\n\
@@ -145,8 +145,10 @@ async fn an_acl_naming_only_application_users_still_publishes_presence() {
     let (tx, rx) = flume::unbounded::<Value>();
     watcher
         .subscribe("$DB/_presence/peer-1", move |msg| {
-            if let Ok(event) = serde_json::from_slice(&msg.payload) {
-                let _ = tx.try_send(event);
+            if let Ok(event) = serde_json::from_slice(&msg.payload)
+                && let Err(e) = tx.try_send(event)
+            {
+                tracing::warn!(error = %e, "test subscriber could not queue a message");
             }
         })
         .await

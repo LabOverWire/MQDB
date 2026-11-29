@@ -95,11 +95,15 @@ impl WebSocketListener {
                 format!("WebSocket listener failed to bind {addr}: {e}"),
             )
         })?;
-        info!(ws_bind = %addr, "WebSocket listener configured");
+        info!(ws_bind = %listener.local_addr()?, "WebSocket listener configured");
         Ok(Self {
             listener,
             config: config.clone(),
         })
+    }
+
+    pub(super) fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.listener.local_addr()
     }
 
     pub(super) fn spawn(
@@ -170,15 +174,17 @@ impl WebSocketListener {
             debug!("WebSocket listener shutting down");
             drop(listener);
             drop(phase_rx);
-            let _ = phase_tx.send(ListenerPhase::Draining);
-            let _ = connection_shutdown_tx.send(());
+            phase_tx.send_replace(ListenerPhase::Draining);
+            if connection_shutdown_tx.send(()).is_err() {
+                debug!("no WebSocket connections to stop");
+            }
             drop(open_tx);
             if tokio::time::timeout(DRAIN_TIMEOUT, closed_rx.recv())
                 .await
                 .is_err()
             {
                 warn!("WebSocket connections did not close within the drain timeout, closing them");
-                let _ = phase_tx.send(ListenerPhase::Closing);
+                phase_tx.send_replace(ListenerPhase::Closing);
                 closed_rx.recv().await;
             }
         })

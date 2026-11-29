@@ -1,10 +1,8 @@
 // Copyright 2025-2026 LabOverWire. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-mod common;
 mod running_agent;
 
-use common::next_test_port;
 use mqdb_agent::broker_defaults::BROKER_SYS_RETAINED_TOPICS;
 use mqdb_agent::{Database, MqdbAgent};
 use mqtt5::client::MqttClient;
@@ -21,7 +19,7 @@ struct Limits {
     sparkplug_aware: bool,
 }
 
-async fn start_agent(port: u16, limits: Limits) -> RunningAgent {
+async fn start_agent(limits: Limits) -> RunningAgent {
     let tmp = TempDir::new().unwrap();
     let db = Database::open(tmp.path()).await.unwrap();
     let agent = MqdbAgent::new(db)
@@ -30,7 +28,7 @@ async fn start_agent(port: u16, limits: Limits) -> RunningAgent {
         .with_sparkplug_aware(limits.sparkplug_aware)
         .with_max_retained_messages(limits.messages)
         .with_max_retained_message_size(limits.message_size);
-    RunningAgent::start(agent, port, tmp).await
+    RunningAgent::start(agent, tmp).await
 }
 
 async fn connect(port: u16, client_id: &str) -> MqttClient {
@@ -111,17 +109,14 @@ async fn wait_for_sys_topics(port: u16) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn retained_publish_over_the_size_limit_is_refused_and_not_stored() {
-    let port = next_test_port();
-    let agent = start_agent(
-        port,
-        Limits {
-            messages: 0,
-            message_size: 16,
-            presence: false,
-            sparkplug_aware: false,
-        },
-    )
+    let agent = start_agent(Limits {
+        messages: 0,
+        message_size: 16,
+        presence: false,
+        sparkplug_aware: false,
+    })
     .await;
+    let port = agent.port;
 
     let client = connect(port, "publisher").await;
     assert_refused(
@@ -143,17 +138,14 @@ async fn retained_publish_over_the_size_limit_is_refused_and_not_stored() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn count_limit_refuses_only_new_retained_topics() {
-    let port = next_test_port();
-    let agent = start_agent(
-        port,
-        Limits {
-            messages: BROKER_SYS_RETAINED_TOPICS + 2,
-            message_size: 0,
-            presence: false,
-            sparkplug_aware: false,
-        },
-    )
+    let agent = start_agent(Limits {
+        messages: BROKER_SYS_RETAINED_TOPICS + 2,
+        message_size: 0,
+        presence: false,
+        sparkplug_aware: false,
+    })
     .await;
+    let port = agent.port;
     wait_for_sys_topics(port).await;
 
     let client = connect(port, "publisher").await;
@@ -186,17 +178,14 @@ async fn count_limit_refuses_only_new_retained_topics() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn presence_and_certificates_are_stored_after_the_count_limit_is_reached() {
-    let port = next_test_port();
-    let agent = start_agent(
-        port,
-        Limits {
-            messages: BROKER_SYS_RETAINED_TOPICS + 1,
-            message_size: 0,
-            presence: true,
-            sparkplug_aware: true,
-        },
-    )
+    let agent = start_agent(Limits {
+        messages: BROKER_SYS_RETAINED_TOPICS + 1,
+        message_size: 0,
+        presence: true,
+        sparkplug_aware: true,
+    })
     .await;
+    let port = agent.port;
     wait_for_sys_topics(port).await;
 
     let client = connect(port, "publisher").await;
@@ -232,17 +221,14 @@ async fn presence_and_certificates_are_stored_after_the_count_limit_is_reached()
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn birth_over_the_size_limit_clears_its_certificate() {
-    let port = next_test_port();
-    let agent = start_agent(
-        port,
-        Limits {
-            messages: 0,
-            message_size: 16,
-            presence: false,
-            sparkplug_aware: true,
-        },
-    )
+    let agent = start_agent(Limits {
+        messages: 0,
+        message_size: 16,
+        presence: false,
+        sparkplug_aware: true,
+    })
     .await;
+    let port = agent.port;
 
     let edge = connect(port, "edge-1").await;
     edge.publish_qos1("spBv1.0/plant/NBIRTH/edge-1", vec![1; 16])

@@ -1,10 +1,8 @@
 // Copyright 2025-2026 LabOverWire. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-mod common;
 mod running_agent;
 
-use common::next_test_port;
 use mqdb_agent::broker_defaults::BROKER_MAX_PACKET_SIZE;
 use mqdb_agent::{Database, MqdbAgent};
 use mqtt5::broker::PasswordAuthProvider;
@@ -26,7 +24,7 @@ async fn start_agent(password: &str) -> RunningAgent {
         .await
         .unwrap();
     let agent = MqdbAgent::new(db).with_password_file(password_file);
-    RunningAgent::start(agent, next_test_port(), tmp).await
+    RunningAgent::start(agent, tmp).await
 }
 
 async fn connect(port: u16, password: &str) -> MqttClient {
@@ -44,7 +42,9 @@ async fn request(client: &MqttClient, topic: &str, payload: &Value) -> Option<Va
     let (tx, rx) = flume::bounded::<Vec<u8>>(1);
     client
         .subscribe(&response_topic, move |msg| {
-            let _ = tx.try_send(msg.payload.clone());
+            if let Err(e) = tx.try_send(msg.payload.clone()) {
+                tracing::warn!(error = %e, "test subscriber could not queue a message");
+            }
         })
         .await
         .unwrap();

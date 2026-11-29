@@ -1,10 +1,8 @@
 // Copyright 2025-2026 LabOverWire. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-mod common;
 mod running_agent;
 
-use common::next_test_port;
 use mqdb_agent::{Database, MqdbAgent};
 use mqtt5::broker::PasswordAuthProvider;
 use mqtt5::client::MqttClient;
@@ -38,7 +36,7 @@ async fn admin_login(port: u16, password: &str) -> bool {
 
 async fn start_agent(password_file: &Path) -> RunningAgent {
     let (agent, dir) = password_agent(password_file).await;
-    RunningAgent::start(agent, next_test_port(), dir).await
+    RunningAgent::start(agent, dir).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -75,7 +73,7 @@ async fn explicit_service_credentials_keep_the_file_password() {
     let (agent, dir) = password_agent(&password_file).await;
     let agent =
         agent.with_service_credentials("admin".to_string(), uuid::Uuid::new_v4().to_string());
-    let running = RunningAgent::launch(agent, next_test_port(), dir).await;
+    let running = RunningAgent::launch(agent, dir).await;
 
     let file_password_accepted = tokio::time::timeout(Duration::from_secs(10), async {
         while !admin_login(running.port, &admin_password).await {
