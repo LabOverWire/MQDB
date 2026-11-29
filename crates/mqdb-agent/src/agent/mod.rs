@@ -460,6 +460,10 @@ impl MqdbAgent {
 
         let bind_addr = broker.local_addr().unwrap_or(self.bind_address);
         info!("MQDB Agent listening on {bind_addr}");
+        let ws_addr = ws_listener
+            .as_ref()
+            .map(WebSocketListener::local_addr)
+            .transpose()?;
 
         let readiness = ReadinessSignals::spawn(broker.ready_receiver());
         let ready_rx = readiness.ready.clone();
@@ -500,10 +504,6 @@ impl MqdbAgent {
             }
         };
         let license_task = self.spawn_license_check_task();
-        let ws_addr = ws_listener
-            .as_ref()
-            .map(WebSocketListener::local_addr)
-            .transpose()?;
         let ws_task = self.spawn_websocket_task(ws_listener, &broker, agent_ready_rx);
 
         let mut shutdown_rx = shutdown_tx.subscribe();
