@@ -597,12 +597,16 @@ impl DbRequestHandler {
         let sender = mqtt_ctx.sender;
         let client_id = mqtt_ctx.client_id;
 
-        let mut data: Value = match serde_json::from_slice(payload) {
+        let parsed: Value = match serde_json::from_slice(payload) {
             Ok(v) => v,
             Err(_) => return JsonOpResult::Response(Self::json_error(400, "invalid JSON payload")),
         };
 
-        NodeController::<T>::apply_ttl_expiry(&mut data);
+        let mut data =
+            match mqdb_core::ttl::resolve_ttl_expiry(parsed, std::time::SystemTime::now()) {
+                Ok(v) => v,
+                Err(e) => return JsonOpResult::Response(Self::json_error(500, &e.to_string())),
+            };
 
         if let Value::Object(ref mut obj) = data {
             obj.remove("_version");
