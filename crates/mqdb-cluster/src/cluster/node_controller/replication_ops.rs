@@ -603,7 +603,7 @@ impl<T: ClusterTransport> NodeController<T> {
         if write_count.is_multiple_of(10000) {
             let wr_sent = WRITE_REQUEST_SENT.load(AtomicOrdering::Relaxed);
             let wr_recv = WRITE_RECEIVED.load(AtomicOrdering::Relaxed);
-            tracing::warn!(
+            tracing::debug!(
                 node = self.node_id.get(),
                 writes = write_count,
                 wr_sent,

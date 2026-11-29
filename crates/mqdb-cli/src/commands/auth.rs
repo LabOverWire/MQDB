@@ -7,6 +7,7 @@ pub(crate) fn cmd_passwd(
     username: &str,
     batch: Option<String>,
     delete: bool,
+    stdout: bool,
     file: Option<PathBuf>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     if delete {
@@ -33,35 +34,40 @@ pub(crate) fn cmd_passwd(
 
     let hash = mqtt5::broker::auth::PasswordAuthProvider::hash_password(&password)?;
 
-    if let Some(path) = file {
-        let mut contents = std::fs::read_to_string(&path).unwrap_or_default();
-        let prefix = format!("{username}:");
-        let mut found = false;
-        let updated: Vec<String> = contents
-            .lines()
-            .map(|line| {
-                if line.starts_with(&prefix) {
-                    found = true;
-                    format!("{username}:{hash}")
-                } else {
-                    line.to_string()
-                }
-            })
-            .collect();
-        contents = updated.join("\n") + "\n";
-        if !found {
-            use std::fmt::Write;
-            let _ = writeln!(contents, "{username}:{hash}");
-        }
-        std::fs::write(&path, &contents)?;
-        eprintln!(
-            "{} user '{username}' in {}",
-            if found { "Updated" } else { "Added" },
-            path.display()
-        );
-    } else {
-        println!("{username}:{hash}");
+    let line = format!("{username}:{hash}");
+    let Some(path) = file.filter(|_| !stdout) else {
+        println!("{line}");
+        return Ok(());
+    };
+
+    let contents = match std::fs::read_to_string(&path) {
+        Ok(contents) => contents,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e.into()),
+    };
+    let prefix = format!("{username}:");
+    let found = contents
+        .lines()
+        .any(|existing| existing.starts_with(&prefix));
+    let mut lines: Vec<&str> = contents
+        .lines()
+        .map(|existing| {
+            if existing.starts_with(&prefix) {
+                line.as_str()
+            } else {
+                existing
+            }
+        })
+        .collect();
+    if !found {
+        lines.push(&line);
     }
+    std::fs::write(&path, lines.join("\n") + "\n")?;
+    eprintln!(
+        "{} user '{username}' in {}",
+        if found { "Updated" } else { "Added" },
+        path.display()
+    );
 
     Ok(())
 }
@@ -114,12 +120,10 @@ pub(crate) fn cmd_scram(
         generate_scram_credential_line_with_iterations(username, &password, iterations)?
     };
 
-    if stdout || file.is_none() {
+    let Some(path) = file.filter(|_| !stdout) else {
         println!("{line}");
         return Ok(());
-    }
-
-    let path = file.unwrap();
+    };
     let mut users: HashMap<String, String> = HashMap::new();
 
     if path.exists() {
@@ -155,4 +159,42 @@ pub(crate) fn cmd_scram(
     eprintln!("{action} user '{username}' in {}", path.display());
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cmd_passwd;
+    use std::error::Error;
+
+    #[test]
+    fn passwd_stdout_leaves_the_file_untouched() -> Result<(), Box<dyn Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("passwd.txt");
+        cmd_passwd("alice", Some("pw".into()), false, true, Some(path.clone()))?;
+        assert!(!path.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn passwd_file_holds_one_line_per_user() -> Result<(), Box<dyn Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("passwd.txt");
+        cmd_passwd("alice", Some("pw".into()), false, false, Some(path.clone()))?;
+        cmd_passwd("bob", Some("pw".into()), false, false, Some(path.clone()))?;
+        cmd_passwd(
+            "alice",
+            Some("pw2".into()),
+            false,
+            false,
+            Some(path.clone()),
+        )?;
+        let contents = std::fs::read_to_string(&path)?;
+        let users: Vec<&str> = contents
+            .lines()
+            .map(|line| line.split(':').next().unwrap_or(line))
+            .collect();
+        assert_eq!(users, ["alice", "bob"]);
+        assert!(contents.ends_with('\n'));
+        Ok(())
+    }
 }

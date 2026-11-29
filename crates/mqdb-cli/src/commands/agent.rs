@@ -46,56 +46,20 @@ pub(crate) struct AgentStartArgs {
     pub(crate) otel_sampling_ratio: f64,
 }
 
-#[allow(clippy::too_many_lines)]
 pub(crate) async fn cmd_agent_start(
     args: AgentStartArgs,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    use mqdb_core::config::{DatabaseConfig, DurabilityMode};
+    init_agent_tracing(&args);
 
-    #[cfg(feature = "opentelemetry")]
-    let otel_enabled = args.otlp_endpoint.is_some();
-    #[cfg(not(feature = "opentelemetry"))]
-    let otel_enabled = false;
-
-    if !otel_enabled {
-        tracing_subscriber::fmt()
-            .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-            .init();
-    }
-
-    let durability_mode = match args.durability {
-        DurabilityArg::Immediate => DurabilityMode::Immediate,
-        DurabilityArg::Periodic => DurabilityMode::PeriodicMs(args.durability_ms),
-        DurabilityArg::None => DurabilityMode::None,
-    };
-
-    let mut config = DatabaseConfig::new(&args.db_path).with_durability(durability_mode);
     let passphrase = resolve_passphrase(
         args.passphrase_file.as_ref(),
         args.passphrase_data.as_deref(),
     )?;
-    if let Some(ref pp) = passphrase {
-        config = config.with_passphrase(pp.clone());
-    }
-    let db = if args.memory_backend {
-        if passphrase.is_some() {
-            return Err(
-                "--memory-backend is incompatible with a passphrase (vault requires persistent storage)"
-                    .into(),
-            );
-        }
-        let backend: Arc<dyn mqdb_core::storage::StorageBackend> =
-            Arc::new(mqdb_core::MemoryBackend::new());
-        Database::open_with_backend(backend, config).await?
-    } else {
-        Database::open_with_config(config).await?
-    };
+    let db = open_database(&args, passphrase.as_ref()).await?;
 
     let license_info =
         verify_and_log_license(args.license.as_deref(), args.license_data.as_deref());
-
-    let needs_vault = passphrase.is_some();
-    crate::license::enforce_license(license_info.as_ref(), needs_vault, false)
+    crate::license::enforce_license(license_info.as_ref(), passphrase.is_some(), false)
         .map_err(|e| -> Box<dyn std::error::Error> { e.into() })?;
 
     let federated_content = resolve_federated_jwt_content(
@@ -103,124 +67,17 @@ pub(crate) async fn cmd_agent_start(
         args.auth.federated_jwt_config.as_ref(),
     );
     let auth_setup = build_auth_setup_config(&args.auth, federated_content.as_deref())?;
-    let mut agent = MqdbAgent::new(db)
+    let agent = MqdbAgent::new(db)
         .with_bind_address(args.bind)
         .with_auth_setup(auth_setup);
-
-    let vault_licensed = license_info
-        .as_ref()
-        .is_some_and(|info| info.features.vault);
-    if vault_licensed {
-        let unlock_rate_limit = if args.auth.no_rate_limit { u32::MAX } else { 5 };
-        let vault_backend = std::sync::Arc::new(mqdb_vault::VaultBackendImpl::new(
-            mqdb_vault::VaultBackendConfig {
-                min_passphrase_length: args.vault_min_passphrase_length,
-                unlock_rate_limit,
-                key_store: None,
-            },
-        ));
-        agent = agent.with_vault_backend(vault_backend);
-    }
-
-    if let Some(ref info) = license_info {
-        agent = agent.with_license_expiry(info.expires_at);
-    }
-
-    let quic_cert = resolve_path_or_data(
-        args.quic_cert,
-        args.quic_cert_data.as_deref(),
-        "quic_cert.pem",
-    )?;
-    let quic_key =
-        resolve_path_or_data(args.quic_key, args.quic_key_data.as_deref(), "quic_key.pem")?;
-    if let (Some(cert), Some(key)) = (quic_cert, quic_key) {
-        agent = agent.with_quic_certs(cert, key);
-    }
-    if let Some(ws_addr) = args.ws_bind {
-        agent = agent.with_ws_bind_address(ws_addr);
-    }
-    if args.ownership.is_some() || args.ownership_derive.is_some() {
-        let admin_set = args.auth.admin_users.iter().cloned().collect();
-        let mut ownership = match &args.ownership {
-            Some(spec) => mqdb_core::types::OwnershipConfig::parse(spec)
-                .map_err(|e| format!("invalid --ownership: {e}"))?,
-            None => mqdb_core::types::OwnershipConfig::default(),
-        };
-        if let Some(derive_spec) = &args.ownership_derive {
-            ownership = ownership
-                .with_derivations(derive_spec)
-                .map_err(|e| format!("invalid --ownership-derive: {e}"))?;
-        }
-        agent = agent.with_ownership_config(ownership.with_admin_users(admin_set));
-    }
-
-    if let Some(event_scope_spec) = args.event_scope {
-        let scope_config = mqdb_core::types::ScopeConfig::parse(&event_scope_spec)
-            .map_err(|e| format!("invalid --event-scope: {e}"))?;
-        agent = agent.with_scope_config(scope_config);
-    }
-
-    if args.scoped_events {
-        agent = agent.with_scoped_events(true);
-    }
-
-    if args.presence {
-        agent = agent.with_presence(true);
-    }
-
-    if args.sparkplug_aware {
-        agent = agent.with_sparkplug_aware(true);
-    }
-
-    agent = agent
-        .with_max_retained_messages(args.max_retained_messages)
-        .with_max_retained_message_size(args.max_retained_message_size);
-
-    #[cfg(feature = "opentelemetry")]
-    if let Some(ref endpoint) = args.otlp_endpoint {
-        let telemetry_config = mqtt5::telemetry::TelemetryConfig::new(&args.otel_service_name)
-            .with_endpoint(endpoint)
-            .with_sampling_ratio(args.otel_sampling_ratio);
-        agent = agent.with_telemetry_config(telemetry_config);
-    }
-
-    #[cfg(not(feature = "opentelemetry"))]
-    {
-        let _ = (&args.otel_service_name, args.otel_sampling_ratio);
-        if args.otlp_endpoint.is_some() {
-            tracing::warn!(
-                "--otlp-endpoint ignored: build with --features opentelemetry to enable OTel tracing"
-            );
-        }
-    }
-
-    if let Some(http_bind) = args.oauth.http_bind {
-        #[cfg(feature = "http-api")]
-        {
-            let ownership_for_http = agent.ownership_config_arc();
-            let http_config = build_http_config(
-                http_bind,
-                &args.auth,
-                &args.oauth,
-                federated_content.as_deref(),
-                ownership_for_http,
-                &args.db_path,
-            )?;
-            if !http_config.cookie_secure {
-                tracing::warn!(
-                    "session cookies will be sent without Secure flag — use --cookie-secure in production"
-                );
-            }
-            agent = agent.with_http_config(http_config);
-        }
-        #[cfg(not(feature = "http-api"))]
-        {
-            let _ = http_bind;
-            tracing::warn!(
-                "--http-bind ignored: build with --features http-api to enable the HTTP server"
-            );
-        }
-    }
+    let agent = configure_license(agent, license_info.as_ref(), &args);
+    let agent = configure_transports(agent, &args)?;
+    let agent = configure_data_access(agent, &args)?;
+    let agent = configure_telemetry(agent, &args);
+    #[cfg(feature = "http-api")]
+    let agent = configure_http(agent, &args, federated_content.as_deref())?;
+    #[cfg(not(feature = "http-api"))]
+    let agent = ignore_http_bind(agent, &args);
 
     let agent = Arc::new(agent);
     let signal_agent = Arc::clone(&agent);
@@ -238,6 +95,196 @@ pub(crate) async fn cmd_agent_start(
     Ok(())
 }
 
+fn init_agent_tracing(args: &AgentStartArgs) {
+    let telemetry_owns_tracing = cfg!(feature = "opentelemetry") && args.otlp_endpoint.is_some();
+    if !telemetry_owns_tracing {
+        tracing_subscriber::fmt()
+            .with_env_filter(crate::logging::env_filter(
+                crate::logging::BROKER_DEFAULT_LEVEL,
+            ))
+            .init();
+    }
+}
+
+async fn open_database(
+    args: &AgentStartArgs,
+    passphrase: Option<&String>,
+) -> Result<Database, Box<dyn std::error::Error>> {
+    use mqdb_core::config::{DatabaseConfig, DurabilityMode};
+
+    let durability_mode = match args.durability {
+        DurabilityArg::Immediate => DurabilityMode::Immediate,
+        DurabilityArg::Periodic => DurabilityMode::PeriodicMs(args.durability_ms),
+        DurabilityArg::None => DurabilityMode::None,
+    };
+
+    let config = DatabaseConfig::new(&args.db_path).with_durability(durability_mode);
+    let config = match passphrase {
+        Some(pp) => config.with_passphrase(pp.clone()),
+        None => config,
+    };
+    if !args.memory_backend {
+        return Ok(Database::open_with_config(config).await?);
+    }
+    if passphrase.is_some() {
+        return Err(
+            "--memory-backend is incompatible with a passphrase (vault requires persistent storage)"
+                .into(),
+        );
+    }
+    let backend: Arc<dyn mqdb_core::storage::StorageBackend> =
+        Arc::new(mqdb_core::MemoryBackend::new());
+    Ok(Database::open_with_backend(backend, config).await?)
+}
+
+fn configure_license(
+    agent: MqdbAgent,
+    license_info: Option<&mqdb_core::license::LicenseInfo>,
+    args: &AgentStartArgs,
+) -> MqdbAgent {
+    let Some(info) = license_info else {
+        return agent;
+    };
+    let agent = agent.with_license_expiry(info.expires_at);
+    if !info.features.vault {
+        return agent;
+    }
+    let unlock_rate_limit = if args.auth.no_rate_limit { u32::MAX } else { 5 };
+    let vault_backend = Arc::new(mqdb_vault::VaultBackendImpl::new(
+        mqdb_vault::VaultBackendConfig {
+            min_passphrase_length: args.vault_min_passphrase_length,
+            unlock_rate_limit,
+            key_store: None,
+        },
+    ));
+    agent.with_vault_backend(vault_backend)
+}
+
+fn configure_transports(
+    agent: MqdbAgent,
+    args: &AgentStartArgs,
+) -> Result<MqdbAgent, Box<dyn std::error::Error>> {
+    let quic_cert = resolve_path_or_data(
+        args.quic_cert.clone(),
+        args.quic_cert_data.as_deref(),
+        "quic_cert.pem",
+    )?;
+    let quic_key = resolve_path_or_data(
+        args.quic_key.clone(),
+        args.quic_key_data.as_deref(),
+        "quic_key.pem",
+    )?;
+    let agent = match (quic_cert, quic_key) {
+        (Some(cert), Some(key)) => agent.with_quic_certs(cert, key),
+        _ => agent,
+    };
+    Ok(match args.ws_bind {
+        Some(ws_addr) => agent.with_ws_bind_address(ws_addr),
+        None => agent,
+    })
+}
+
+fn configure_data_access(
+    agent: MqdbAgent,
+    args: &AgentStartArgs,
+) -> Result<MqdbAgent, Box<dyn std::error::Error>> {
+    let agent = if args.ownership.is_some() || args.ownership_derive.is_some() {
+        let admin_set = args.auth.admin_users.iter().cloned().collect();
+        let ownership = match &args.ownership {
+            Some(spec) => mqdb_core::types::OwnershipConfig::parse(spec)
+                .map_err(|e| format!("invalid --ownership: {e}"))?,
+            None => mqdb_core::types::OwnershipConfig::default(),
+        };
+        let ownership = match &args.ownership_derive {
+            Some(derive_spec) => ownership
+                .with_derivations(derive_spec)
+                .map_err(|e| format!("invalid --ownership-derive: {e}"))?,
+            None => ownership,
+        };
+        agent.with_ownership_config(ownership.with_admin_users(admin_set))
+    } else {
+        agent
+    };
+
+    let agent = match &args.event_scope {
+        Some(event_scope_spec) => {
+            let scope_config = mqdb_core::types::ScopeConfig::parse(event_scope_spec)
+                .map_err(|e| format!("invalid --event-scope: {e}"))?;
+            agent.with_scope_config(scope_config)
+        }
+        None => agent,
+    };
+
+    Ok(agent
+        .with_scoped_events(args.scoped_events)
+        .with_presence(args.presence)
+        .with_sparkplug_aware(args.sparkplug_aware)
+        .with_max_retained_messages(args.max_retained_messages)
+        .with_max_retained_message_size(args.max_retained_message_size))
+}
+
+#[cfg(feature = "opentelemetry")]
+fn configure_telemetry(agent: MqdbAgent, args: &AgentStartArgs) -> MqdbAgent {
+    match &args.otlp_endpoint {
+        Some(endpoint) => {
+            let telemetry_config = mqtt5::telemetry::TelemetryConfig::new(&args.otel_service_name)
+                .with_endpoint(endpoint)
+                .with_sampling_ratio(args.otel_sampling_ratio);
+            agent.with_telemetry_config(telemetry_config)
+        }
+        None => agent,
+    }
+}
+
+#[cfg(not(feature = "opentelemetry"))]
+fn configure_telemetry(agent: MqdbAgent, args: &AgentStartArgs) -> MqdbAgent {
+    if let Some(endpoint) = &args.otlp_endpoint {
+        tracing::warn!(
+            endpoint,
+            service_name = %args.otel_service_name,
+            sampling_ratio = args.otel_sampling_ratio,
+            "--otlp-endpoint ignored: build with --features opentelemetry to enable OTel tracing"
+        );
+    }
+    agent
+}
+
+#[cfg(feature = "http-api")]
+fn configure_http(
+    agent: MqdbAgent,
+    args: &AgentStartArgs,
+    federated_content: Option<&str>,
+) -> Result<MqdbAgent, Box<dyn std::error::Error>> {
+    let Some(http_bind) = args.oauth.http_bind else {
+        return Ok(agent);
+    };
+    let http_config = build_http_config(
+        http_bind,
+        &args.auth,
+        &args.oauth,
+        federated_content,
+        agent.ownership_config_arc(),
+        &args.db_path,
+    )?;
+    if !http_config.cookie_secure {
+        tracing::warn!(
+            "session cookies will be sent without Secure flag — use --cookie-secure in production"
+        );
+    }
+    Ok(agent.with_http_config(http_config))
+}
+
+#[cfg(not(feature = "http-api"))]
+fn ignore_http_bind(agent: MqdbAgent, args: &AgentStartArgs) -> MqdbAgent {
+    if let Some(http_bind) = args.oauth.http_bind {
+        tracing::warn!(
+            %http_bind,
+            "--http-bind ignored: build with --features http-api to enable the HTTP server"
+        );
+    }
+    agent
+}
+
 pub(crate) async fn cmd_agent_status(
     conn: ConnectionArgs,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -247,12 +294,49 @@ pub(crate) async fn cmd_agent_status(
     Ok(())
 }
 
-#[allow(clippy::too_many_lines)]
+fn build_jwt_config(
+    auth: &AuthArgs,
+    jwt_key_path: Option<PathBuf>,
+) -> Result<Option<mqtt5::broker::config::JwtConfig>, Box<dyn std::error::Error>> {
+    use mqtt5::broker::config::{JwtAlgorithm, JwtConfig};
+
+    let Some(alg) = auth.jwt_algorithm else {
+        return Ok(None);
+    };
+    let key_path = jwt_key_path.ok_or("--jwt-key is required when --jwt-algorithm is set")?;
+    let algorithm = match alg {
+        JwtAlgorithmArg::Hs256 => JwtAlgorithm::HS256,
+        JwtAlgorithmArg::Rs256 => JwtAlgorithm::RS256,
+        JwtAlgorithmArg::Es256 => JwtAlgorithm::ES256,
+    };
+    if matches!(algorithm, JwtAlgorithm::HS256) {
+        let key_bytes = std::fs::read(&key_path)
+            .map_err(|e| format!("failed to read JWT key file '{}': {e}", key_path.display()))?;
+        if key_bytes.len() < 32 {
+            return Err(format!(
+                "JWT HMAC key must be at least 32 bytes (got {})",
+                key_bytes.len()
+            )
+            .into());
+        }
+    }
+    let cfg = JwtConfig::new(algorithm, key_path).with_clock_skew(auth.jwt_clock_skew);
+    let cfg = match &auth.jwt_issuer {
+        Some(issuer) => cfg.with_issuer(issuer),
+        None => cfg,
+    };
+    let cfg = match &auth.jwt_audience {
+        Some(audience) => cfg.with_audience(audience),
+        None => cfg,
+    };
+    Ok(Some(cfg))
+}
+
 pub(crate) fn build_auth_setup_config(
     auth: &AuthArgs,
     federated_content: Option<&str>,
 ) -> Result<mqdb_agent::auth_config::AuthSetupConfig, Box<dyn std::error::Error>> {
-    use mqtt5::broker::config::{JwtAlgorithm, JwtConfig, RateLimitConfig};
+    use mqtt5::broker::config::RateLimitConfig;
 
     let passwd_path =
         resolve_path_or_data(auth.passwd.clone(), auth.passwd_data.as_deref(), "passwd")?;
@@ -264,45 +348,12 @@ pub(crate) fn build_auth_setup_config(
         auth.cert_auth_data.as_deref(),
         "cert_auth",
     )?;
-
     let jwt_key_path = resolve_path_or_data(
         auth.jwt_key.clone(),
         auth.jwt_key_data.as_deref(),
         "jwt_key",
     )?;
-
-    let jwt_config = if let Some(alg) = auth.jwt_algorithm {
-        let key_path = jwt_key_path
-            .clone()
-            .ok_or("--jwt-key is required when --jwt-algorithm is set")?;
-        let algorithm = match alg {
-            JwtAlgorithmArg::Hs256 => JwtAlgorithm::HS256,
-            JwtAlgorithmArg::Rs256 => JwtAlgorithm::RS256,
-            JwtAlgorithmArg::Es256 => JwtAlgorithm::ES256,
-        };
-        if matches!(algorithm, JwtAlgorithm::HS256) {
-            let key_bytes = std::fs::read(&key_path).map_err(|e| {
-                format!("failed to read JWT key file '{}': {e}", key_path.display())
-            })?;
-            if key_bytes.len() < 32 {
-                return Err(format!(
-                    "JWT HMAC key must be at least 32 bytes (got {})",
-                    key_bytes.len()
-                )
-                .into());
-            }
-        }
-        let mut cfg = JwtConfig::new(algorithm, key_path).with_clock_skew(auth.jwt_clock_skew);
-        if let Some(ref issuer) = auth.jwt_issuer {
-            cfg = cfg.with_issuer(issuer);
-        }
-        if let Some(ref audience) = auth.jwt_audience {
-            cfg = cfg.with_audience(audience);
-        }
-        Some(cfg)
-    } else {
-        None
-    };
+    let jwt_config = build_jwt_config(auth, jwt_key_path)?;
 
     let federated_jwt_config = if let Some(content) = federated_content {
         let config: mqtt5::broker::config::FederatedJwtConfig = serde_json::from_str(content)?;
@@ -470,7 +521,6 @@ fn build_identity_crypto(
     db_path: &Path,
 ) -> Result<Option<mqdb_agent::http::IdentityCrypto>, Box<dyn std::error::Error>> {
     if cfg!(feature = "dev-insecure") {
-        let _ = oauth;
         tracing::info!("dev-insecure: identity encryption disabled");
         return Ok(None);
     }
@@ -511,7 +561,7 @@ fn build_identity_crypto(
         } else {
             let (crypto, material) = mqdb_agent::http::IdentityCrypto::generate()
                 .map_err(|e| format!("identity key generation failed: {e}"))?;
-            let serialized = serialize_key_material(&material.salt, &material.wrapped_key);
+            let serialized = serialize_key_material(&material.salt, &material.wrapped_key)?;
             std::fs::write(&stored_key_path, &serialized).map_err(|e| {
                 format!(
                     "failed to persist identity key to '{}': {e}",
@@ -554,13 +604,14 @@ fn verify_and_log_license(
 }
 
 #[cfg(feature = "http-api")]
-fn serialize_key_material(salt: &[u8], wrapped_key: &[u8]) -> Vec<u8> {
-    let salt_len: u32 = salt.len().try_into().expect("salt length fits in u32");
+fn serialize_key_material(salt: &[u8], wrapped_key: &[u8]) -> Result<Vec<u8>, String> {
+    let salt_len = u32::try_from(salt.len())
+        .map_err(|e| format!("identity key salt length {} too large: {e}", salt.len()))?;
     let mut out = Vec::with_capacity(4 + salt.len() + wrapped_key.len());
     out.extend_from_slice(&salt_len.to_le_bytes());
     out.extend_from_slice(salt);
     out.extend_from_slice(wrapped_key);
-    out
+    Ok(out)
 }
 
 #[cfg(feature = "http-api")]

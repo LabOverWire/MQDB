@@ -698,6 +698,10 @@ mqdb agent start --db ./data/mydb --passwd passwd.txt \
 
 OTel is only active when `--otlp-endpoint` is provided. Without it, the agent behaves identically to a non-OTel build.
 
+### Logging
+
+With `RUST_LOG` unset, `agent start` and `cluster start` log at `warn` and above, and the other commands log errors only. `RUST_LOG` replaces that default whenever it is set, for example `RUST_LOG=info` or `RUST_LOG=mqdb=debug`. `agent start` writes its log to stdout; the other commands write theirs to stderr. With `--otlp-endpoint` in an `opentelemetry` build, the OpenTelemetry subscriber logs at `info` when `RUST_LOG` is unset. `mqdb dev start-cluster` starts its nodes with `RUST_LOG=info` unless `RUST_LOG` is set.
+
 ### Span Hierarchy
 
 ```
@@ -839,8 +843,7 @@ MQDB supports distributed clustering with automatic failover and partition rebal
 > Run `mqdb cluster status` after starting or restarting a node — it reports any `UNLINKED` nodes.
 > A link that dies without closing stays listed until it times out, about 30 seconds, so `UNLINKED`
 > misses it for that long. The broker logs a warning every minute while the mesh is incomplete, and
-> when a peer dial fails. These log at `WARN`: set `RUST_LOG=warn` or lower, since with `RUST_LOG`
-> unset the binary logs nothing.
+> when a peer dial fails. These log at `WARN`, which a broker shows by default (see [Logging](#logging)).
 
 ### Cluster CLI Commands
 

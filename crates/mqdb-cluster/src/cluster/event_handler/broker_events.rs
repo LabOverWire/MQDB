@@ -499,7 +499,7 @@ impl<T: ClusterTransport + 'static> BrokerEventHandler for ClusterEventHandler<T
             if total.is_multiple_of(10000) {
                 let skipped = RETAINED_SET_SKIPPED.load(AtomicOrdering::Relaxed);
                 let processed = RETAINED_SET_PROCESSED.load(AtomicOrdering::Relaxed);
-                tracing::warn!(
+                tracing::debug!(
                     node = node_id.get(),
                     total,
                     skipped,
