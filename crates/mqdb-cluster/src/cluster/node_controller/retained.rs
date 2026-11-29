@@ -4,7 +4,6 @@
 use super::super::PartitionId;
 use super::super::entity;
 use super::super::protocol::{QueryRequest, QueryResponse, ReplicationWrite};
-use super::super::query_coordinator::QueryCoordinator;
 use super::super::retained_store::RetainedMessage;
 use super::super::transport::{ClusterMessage, ClusterTransport};
 use super::NodeController;
@@ -20,52 +19,6 @@ impl<T: ClusterTransport> NodeController<T> {
     #[must_use]
     pub fn query_local_retained_pattern(&self, pattern: &str) -> Vec<RetainedMessage> {
         self.stores.retained.query_matching_pattern(pattern)
-    }
-
-    pub fn start_retained_query(
-        &mut self,
-        topic_filter: &str,
-        timeout_ms: u32,
-        now: u64,
-    ) -> (u64, Vec<(PartitionId, QueryRequest)>) {
-        let is_wildcard = topic_filter.contains('+') || topic_filter.contains('#');
-
-        let partitions = if is_wildcard {
-            QueryCoordinator::all_partitions()
-        } else {
-            vec![super::topic_partition(topic_filter)]
-        };
-
-        let filter = if is_wildcard {
-            None
-        } else {
-            Some(format!("topic={topic_filter}"))
-        };
-
-        let query_params = super::super::query_coordinator::ScatterQueryParams {
-            entity: "retained",
-            filter: filter.as_deref(),
-            limit: 1000,
-            cursor: None,
-            timeout_ms: Some(timeout_ms),
-        };
-        let (query_id, requests) =
-            self.query_coordinator
-                .start_query(&query_params, partitions.clone(), now);
-
-        let requests_with_partitions: Vec<_> = partitions.into_iter().zip(requests).collect();
-
-        (query_id, requests_with_partitions)
-    }
-
-    pub async fn send_retained_query(&self, partition: PartitionId, request: QueryRequest) {
-        if let Some(primary) = self.partition_map.primary(partition) {
-            if primary == self.node_id {
-                return;
-            }
-            let msg = ClusterMessage::QueryRequest { partition, request };
-            let _ = self.transport.send(primary, msg).await;
-        }
     }
 
     #[must_use]
@@ -163,8 +116,10 @@ impl<T: ClusterTransport> NodeController<T> {
     }
 
     pub fn complete_retained_query(&mut self, query_id: u64, results: Vec<RetainedMessage>) {
-        if let Some(sender) = self.pending_retained_queries.remove(&query_id) {
-            let _ = sender.send(results);
+        if let Some(sender) = self.pending_retained_queries.remove(&query_id)
+            && sender.send(results).is_err()
+        {
+            tracing::debug!(query_id, "retained query answered after its caller gave up");
         }
     }
 
