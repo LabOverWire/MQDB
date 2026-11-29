@@ -346,8 +346,8 @@ fn forwarded_publish_carries_its_assigned_share_groups() {
     let decoded = ForwardedPublish::from_bytes(&fwd.to_bytes()).unwrap();
 
     assert_eq!(
-        decoded.share_groups,
-        Some(vec!["g".to_string(), "h".to_string()])
+        decoded.share_groups(),
+        Some(&["g".to_string(), "h".to_string()][..])
     );
     assert_eq!(
         decoded.user_properties,
@@ -364,7 +364,7 @@ fn forwarded_publish_with_no_assigned_groups_is_told_to_serve_none() {
 
     let decoded = ForwardedPublish::from_bytes(&fwd.to_bytes()).unwrap();
 
-    assert_eq!(decoded.share_groups, Some(Vec::new()));
+    assert_eq!(decoded.share_groups(), Some(&[][..]));
 }
 
 #[test]
@@ -375,7 +375,7 @@ fn forwarded_publish_from_a_node_without_share_groups_serves_every_group() {
 
     let decoded = ForwardedPublish::from_bytes(&fwd.to_bytes()).unwrap();
 
-    assert_eq!(decoded.share_groups, None);
+    assert_eq!(decoded.share_groups(), None);
     assert_eq!(
         decoded.user_properties,
         vec![("trace".to_string(), "1".to_string())]
@@ -392,7 +392,7 @@ fn forwarded_publish_with_an_unreadable_share_trailer_still_decodes() {
 
     let decoded = ForwardedPublish::from_bytes(&bytes).unwrap();
 
-    assert_eq!(decoded.share_groups, None);
+    assert_eq!(decoded.share_groups(), None);
     assert_eq!(decoded.payload, b"m");
 }
 
@@ -443,13 +443,12 @@ fn forwarded_publish_carries_its_publish_properties() {
         vec![],
     )
     .with_user_properties(vec![("origin".to_string(), "will-test".to_string())])
-    .with_properties(properties.clone())
-    .with_share_groups(vec!["g".to_string()]);
+    .with_share(vec!["g".to_string()], properties.clone());
 
     let decoded = ForwardedPublish::from_bytes(&fwd.to_bytes()).unwrap();
 
-    assert_eq!(decoded.properties, properties);
-    assert_eq!(decoded.share_groups, Some(vec!["g".to_string()]));
+    assert_eq!(decoded.properties(), Some(&properties));
+    assert_eq!(decoded.share_groups(), Some(&["g".to_string()][..]));
     assert_eq!(
         decoded.user_properties,
         vec![("origin".to_string(), "will-test".to_string())]
@@ -467,17 +466,51 @@ fn forwarded_publish_with_truncated_publish_properties_keeps_its_share_groups() 
         b"gone".to_vec(),
         vec![],
     )
-    .with_properties(PublishProperties {
-        content_type: Some("text/x-will".to_string()),
-        ..PublishProperties::default()
-    })
-    .with_share_groups(vec!["g".to_string()]);
+    .with_share(
+        vec!["g".to_string()],
+        PublishProperties {
+            content_type: Some("text/x-will".to_string()),
+            ..PublishProperties::default()
+        },
+    );
     let bytes = fwd.to_bytes();
 
     let decoded = ForwardedPublish::from_bytes(&bytes[..bytes.len() - 3]).unwrap();
 
-    assert!(decoded.properties.is_empty());
-    assert_eq!(decoded.share_groups, Some(vec!["g".to_string()]));
+    assert_eq!(decoded.properties(), Some(&PublishProperties::default()));
+    assert_eq!(decoded.share_groups(), Some(&["g".to_string()][..]));
+}
+
+#[test]
+fn publish_properties_follow_the_share_groups_a_node_on_main_reads() {
+    let origin = NodeId::validated(2).unwrap();
+    let plain = ForwardedPublish::new(
+        origin,
+        "status/holder".to_string(),
+        1,
+        false,
+        b"gone".to_vec(),
+        vec![ForwardTarget::new("watcher".to_string(), 1)],
+    )
+    .with_user_properties(vec![("origin".to_string(), "will-test".to_string())]);
+    let without_properties = plain
+        .clone()
+        .with_share_groups(vec!["g".to_string()])
+        .to_bytes();
+    let with_properties = plain
+        .with_share(
+            vec!["g".to_string()],
+            PublishProperties {
+                content_type: Some("text/x-will".to_string()),
+                ..PublishProperties::default()
+            },
+        )
+        .to_bytes();
+
+    assert!(with_properties.len() > without_properties.len());
+    assert!(with_properties.starts_with(&without_properties));
+    let read_by_main = ForwardedPublish::from_bytes(&without_properties).unwrap();
+    assert_eq!(read_by_main.share_groups(), Some(&["g".to_string()][..]));
 }
 
 #[test]

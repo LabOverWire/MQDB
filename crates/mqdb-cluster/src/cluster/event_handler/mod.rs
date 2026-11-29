@@ -17,7 +17,7 @@ use mqdb_vault::VaultKeyStore;
 use mqtt5::QoS;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::AtomicU64;
-use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use tokio::sync::RwLock;
 use tracing::{debug, instrument, warn};
 
@@ -39,7 +39,6 @@ pub struct ClusterEventHandler<T: ClusterTransport + 'static> {
     share_rotation: Arc<Mutex<HashMap<ShareKey, usize>>>,
     broker_view: Arc<OnceLock<BrokerView>>,
     wills: will::LocalWills,
-    shared: Weak<Self>,
 }
 
 impl<T: ClusterTransport + 'static> ClusterEventHandler<T> {
@@ -56,16 +55,7 @@ impl<T: ClusterTransport + 'static> ClusterEventHandler<T> {
             share_rotation: Arc::new(Mutex::new(HashMap::new())),
             broker_view: Arc::new(OnceLock::new()),
             wills: will::LocalWills::default(),
-            shared: Weak::new(),
         }
-    }
-
-    #[must_use]
-    pub fn into_shared(self) -> Arc<Self> {
-        Arc::new_cyclic(|shared| Self {
-            shared: shared.clone(),
-            ..self
-        })
     }
 
     #[must_use]

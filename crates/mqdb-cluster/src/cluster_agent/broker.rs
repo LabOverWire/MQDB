@@ -124,13 +124,14 @@ impl ClusteredAgent {
             Arc::clone(&self.ownership)
         };
 
-        let event_handler = ClusterEventHandler::new(self.node_id, self.controller.clone())
-            .with_ownership(ownership)
-            .with_vault_key_store(Arc::clone(&self.vault_key_store))
-            .with_presence(self.presence)
-            .with_retained_echoes(Arc::clone(&self.retained_echoes))
-            .with_broker_view(Arc::clone(&self.broker_view))
-            .into_shared();
+        let event_handler = Arc::new(
+            ClusterEventHandler::new(self.node_id, self.controller.clone())
+                .with_ownership(ownership)
+                .with_vault_key_store(Arc::clone(&self.vault_key_store))
+                .with_presence(self.presence)
+                .with_retained_echoes(Arc::clone(&self.retained_echoes))
+                .with_broker_view(Arc::clone(&self.broker_view)),
+        );
         Ok(self.configure_broker_with_auth(
             event_handler,
             bridge_configs,

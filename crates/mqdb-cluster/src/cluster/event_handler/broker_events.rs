@@ -7,7 +7,6 @@ use super::super::entity;
 use super::super::protocol::{Operation, ReplicationWrite};
 use super::super::session::session_partition;
 use super::super::transport::ClusterTransport;
-use super::will::ConnectedWill;
 use super::{
     ClusterEventHandler, RETAINED_SET_PROCESSED, RETAINED_SET_SKIPPED, RETAINED_SET_TOTAL,
     SubAckReasonCodeExt, broadcast_or_warn, clear_client_subscriptions, collect_pending_retained,
@@ -165,11 +164,7 @@ impl<T: ClusterTransport + 'static> BrokerEventHandler for ClusterEventHandler<T
             self.reconcile_local_shares(&event.client_id, false).await;
 
             let will = self.wills.disconnected(&event.client_id);
-            let delay = will
-                .as_ref()
-                .and_then(ConnectedWill::publish_delay)
-                .filter(|_| event.unexpected);
-            let will_shares = if event.unexpected && delay.is_none() {
+            let will_shares = if event.unexpected {
                 self.will_shares(&event.client_id).await
             } else {
                 Vec::new()
@@ -209,18 +204,14 @@ impl<T: ClusterTransport + 'static> BrokerEventHandler for ClusterEventHandler<T
                 return;
             }
 
-            let user_id = event.user_id.as_deref();
-            match (will, delay) {
-                (Some(will), Some(delay)) => {
-                    handle_clean_session_cleanup(&mut ctrl, client_id).await;
-                    drop(ctrl);
-                    self.delay_will(client_id, user_id, will, delay);
-                }
-                (will, _) => {
-                    self.publish_will(ctrl, client_id, user_id, will.as_ref(), &will_shares)
-                        .await;
-                }
-            }
+            self.publish_will(
+                ctrl,
+                client_id,
+                event.user_id.as_deref(),
+                will.as_ref(),
+                &will_shares,
+            )
+            .await;
         })
     }
 

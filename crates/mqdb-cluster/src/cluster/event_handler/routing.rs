@@ -19,11 +19,8 @@ use crate::cluster::{LocalShare, PublishProperties, RemoteForward, remote_forwar
 use mqdb_agent::response_limit::{ReplyKind, fit_write_reply};
 use mqtt5::broker::events::ClientPublishEvent;
 use std::collections::HashMap;
-use std::time::Duration;
 use tokio::sync::RwLockWriteGuard;
 use tracing::{debug, trace, warn};
-
-const RECONNECT_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 
 pub(super) struct OutgoingPublish<'a> {
     pub(super) topic: &'a str,
@@ -97,8 +94,7 @@ impl<T: ClusterTransport + 'static> ClusterEventHandler<T> {
                 forward.targets,
             )
             .with_user_properties(publish.user_properties.clone())
-            .with_properties(publish.properties.clone())
-            .with_share_groups(forward.share_groups);
+            .with_share(forward.share_groups, publish.properties.clone());
             let fwd_msg = ClusterMessage::ForwardedPublish(fwd);
             if let Err(e) = transport.send(target_node, fwd_msg).await {
                 warn!(target = target_node.get(), error = %e, "failed to forward publish");
@@ -531,75 +527,6 @@ impl<T: ClusterTransport + 'static> ClusterEventHandler<T> {
             );
             clear_client_subscriptions(&mut ctrl, client_id).await;
             remove_session(&ctrl, client_id);
-        }
-    }
-
-    pub(super) fn delay_will(
-        &self,
-        client_id: &str,
-        user_id: Option<&str>,
-        will: ConnectedWill,
-        delay: Duration,
-    ) {
-        let Some(handler) = self.shared.upgrade() else {
-            warn!(
-                client_id,
-                "event handler is not shared, delayed will dropped"
-            );
-            return;
-        };
-        let pending = self.wills.delay(client_id);
-        let client_id = client_id.to_string();
-        let user_id = user_id.map(str::to_string);
-        debug!(
-            client_id,
-            ?delay,
-            "delaying the will forwarded to other nodes"
-        );
-        tokio::spawn(async move {
-            let published = tokio::select! {
-                () = tokio::time::sleep(delay) => true,
-                _ = pending.cancelled => false,
-                () = handler.reconnected(&client_id) => false,
-            };
-            handler.wills.finish_delay(&client_id, pending.generation);
-            if !published {
-                handler.cancel_delayed_will(&client_id);
-                return;
-            }
-            let held = handler.will_shares(&client_id).await;
-            let ctrl = handler.controller.write().await;
-            if !ctrl.connected_nodes(&client_id).is_empty() {
-                drop(ctrl);
-                handler.cancel_delayed_will(&client_id);
-                return;
-            }
-            handler
-                .publish_will(ctrl, &client_id, user_id.as_deref(), Some(&will), &held)
-                .await;
-        });
-    }
-
-    fn cancel_delayed_will(&self, client_id: &str) {
-        debug!(client_id, "delayed will cancelled by a new connection");
-        if let Some(view) = self.broker_view.get() {
-            view.cancel_local_will(client_id);
-        }
-    }
-
-    async fn reconnected(&self, client_id: &str) {
-        let mut checks = tokio::time::interval(RECONNECT_CHECK_INTERVAL);
-        loop {
-            checks.tick().await;
-            if !self
-                .controller
-                .read()
-                .await
-                .connected_nodes(client_id)
-                .is_empty()
-            {
-                return;
-            }
         }
     }
 }

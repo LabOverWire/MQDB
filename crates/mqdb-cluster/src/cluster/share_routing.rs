@@ -302,10 +302,6 @@ impl BrokerView {
         HeldShares { held, stale }
     }
 
-    pub(crate) fn cancel_local_will(&self, client_id: &str) {
-        self.router.cancel_pending_will(client_id);
-    }
-
     #[instrument(err, skip(self))]
     pub(crate) async fn stored_session(
         &self,

@@ -1830,7 +1830,7 @@ fn routed_from_forwarded(fwd: &ForwardedPublish) -> RoutedPublish {
         qos: fwd.qos,
         user_properties: fwd.user_properties.clone(),
         order_key: fwd.order_key.clone(),
-        share_groups: fwd.share_groups.clone(),
-        properties: fwd.properties.clone(),
+        share_groups: fwd.share_groups().map(<[String]>::to_vec),
+        properties: fwd.properties().cloned().unwrap_or_default(),
     }
 }

@@ -27,7 +27,12 @@ pub struct ForwardedPublish {
     pub timestamp_us: u64,
     pub user_properties: Vec<(String, String)>,
     pub order_key: Option<String>,
-    pub share_groups: Option<Vec<String>>,
+    pub share: Option<ShareForward>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ShareForward {
+    pub groups: Vec<String>,
     pub properties: PublishProperties,
 }
 
@@ -160,8 +165,7 @@ impl ForwardedPublish {
             timestamp_us,
             user_properties: Vec::new(),
             order_key: None,
-            share_groups: None,
-            properties: PublishProperties::default(),
+            share: None,
         }
     }
 
@@ -178,15 +182,24 @@ impl ForwardedPublish {
     }
 
     #[must_use]
-    pub fn with_share_groups(mut self, share_groups: Vec<String>) -> Self {
-        self.share_groups = Some(share_groups);
+    pub fn with_share_groups(self, groups: Vec<String>) -> Self {
+        self.with_share(groups, PublishProperties::default())
+    }
+
+    #[must_use]
+    pub fn with_share(mut self, groups: Vec<String>, properties: PublishProperties) -> Self {
+        self.share = Some(ShareForward { groups, properties });
         self
     }
 
     #[must_use]
-    pub fn with_properties(mut self, properties: PublishProperties) -> Self {
-        self.properties = properties;
-        self
+    pub fn share_groups(&self) -> Option<&[String]> {
+        self.share.as_ref().map(|share| share.groups.as_slice())
+    }
+
+    #[must_use]
+    pub fn properties(&self) -> Option<&PublishProperties> {
+        self.share.as_ref().map(|share| &share.properties)
     }
 
     #[must_use]
@@ -241,8 +254,9 @@ impl ForwardedPublish {
             put_str16(&mut buf, value);
         }
 
-        if let Some(groups) = &self.share_groups {
-            let encodable_groups = groups
+        if let Some(share) = &self.share {
+            let encodable_groups = share
+                .groups
                 .iter()
                 .filter(|group| group.len() <= usize::from(u16::MAX))
                 .take(usize::from(u16::MAX));
@@ -251,8 +265,8 @@ impl ForwardedPublish {
             for group in encodable_groups {
                 put_str16(&mut buf, group);
             }
-            if !self.properties.is_empty() {
-                self.properties.encode(&mut buf);
+            if !share.properties.is_empty() {
+                share.properties.encode(&mut buf);
             }
         }
 
@@ -358,13 +372,10 @@ impl ForwardedPublish {
             )
         };
 
-        let (share_groups, properties) = match read_share_groups(bytes, offset) {
-            Some((groups, offset)) => (
-                Some(groups),
-                PublishProperties::decode(bytes, offset).unwrap_or_default(),
-            ),
-            None => (None, PublishProperties::default()),
-        };
+        let share = read_share_groups(bytes, offset).map(|(groups, offset)| ShareForward {
+            groups,
+            properties: PublishProperties::decode(bytes, offset).unwrap_or_default(),
+        });
 
         Some(Self {
             origin_node: NodeId::validated(origin_node)?,
@@ -376,8 +387,7 @@ impl ForwardedPublish {
             timestamp_us,
             user_properties,
             order_key,
-            share_groups,
-            properties,
+            share,
         })
     }
 }
