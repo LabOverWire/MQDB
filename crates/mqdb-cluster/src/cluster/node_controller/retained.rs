@@ -12,7 +12,6 @@ use tokio::sync::oneshot;
 
 pub(crate) struct PendingRetainedQuery {
     sender: oneshot::Sender<Vec<RetainedMessage>>,
-    deadline_ms: u64,
 }
 
 impl<T: ClusterTransport> NodeController<T> {
@@ -28,20 +27,14 @@ impl<T: ClusterTransport> NodeController<T> {
             );
         }
         let (sender, receiver) = oneshot::channel();
-        let deadline_ms = Self::current_time_ms() + u64::from(RETAINED_QUERY_TIMEOUT_MS);
-        self.pending_retained_queries.insert(
-            query_id,
-            PendingRetainedQuery {
-                sender,
-                deadline_ms,
-            },
-        );
+        self.pending_retained_queries
+            .insert(query_id, PendingRetainedQuery { sender });
         (query_id, receiver)
     }
 
-    pub fn sweep_retained_queries(&mut self, now_ms: u64) {
+    pub fn sweep_retained_queries(&mut self) {
         self.pending_retained_queries
-            .retain(|_, query| query.deadline_ms > now_ms && !query.sender.is_closed());
+            .retain(|_, query| !query.sender.is_closed());
     }
 
     #[must_use]
@@ -70,7 +63,7 @@ impl<T: ClusterTransport> NodeController<T> {
             return None;
         }
 
-        self.sweep_retained_queries(Self::current_time_ms());
+        self.sweep_retained_queries();
         let (query_id, rx) = self.register_retained_query();
         let request = QueryRequest::new(
             query_id,
@@ -105,7 +98,7 @@ impl<T: ClusterTransport> NodeController<T> {
         let mut receivers = Vec::new();
         let filter = format!("pattern={pattern}");
         let mut queried_nodes = std::collections::HashSet::new();
-        self.sweep_retained_queries(Self::current_time_ms());
+        self.sweep_retained_queries();
 
         for partition in PartitionId::all() {
             let Some(primary) = self.partition_map.primary(partition) else {

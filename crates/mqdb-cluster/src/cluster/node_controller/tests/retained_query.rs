@@ -150,30 +150,29 @@ async fn a_retained_lookup_id_never_matches_a_query_coordinator_id() {
 }
 
 #[tokio::test]
-async fn an_unanswered_lookup_is_dropped_after_the_caller_timeout() {
+async fn an_unanswered_lookup_stays_until_its_caller_stops_waiting() {
     let mut ctrl = controller_with_remote_primaries();
-    let started_ms = NodeController::<MockTransport>::current_time_ms();
 
     let mut exact = ctrl.start_async_retained_query("sensors/a").await.unwrap();
-    ctrl.sweep_retained_queries(started_ms);
+    ctrl.sweep_retained_queries();
     assert_eq!(ctrl.pending_retained_queries.len(), 1);
+    assert_eq!(received_topics(&mut exact), Err(TryRecvError::Empty));
 
-    ctrl.sweep_retained_queries(started_ms + u64::from(RETAINED_QUERY_TIMEOUT_MS) + 1_000);
+    drop(exact);
+    ctrl.sweep_retained_queries();
 
     assert!(ctrl.pending_retained_queries.is_empty());
-    assert_eq!(received_topics(&mut exact), Err(TryRecvError::Closed));
 }
 
 #[tokio::test]
 async fn a_lookup_whose_caller_stopped_waiting_is_dropped() {
     let mut ctrl = controller_with_remote_primaries();
-    let started_ms = NodeController::<MockTransport>::current_time_ms();
 
     let abandoned = ctrl.start_async_retained_wildcard_query("sensors/#").await;
     let mut waiting = ctrl.start_async_retained_wildcard_query("alerts/#").await;
     assert_eq!(ctrl.pending_retained_queries.len(), 2);
     drop(abandoned);
-    ctrl.sweep_retained_queries(started_ms);
+    ctrl.sweep_retained_queries();
 
     assert_eq!(ctrl.pending_retained_queries.len(), 1);
     assert_eq!(received_topics(&mut waiting[0]), Err(TryRecvError::Empty));
