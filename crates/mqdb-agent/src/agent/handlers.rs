@@ -502,7 +502,7 @@ async fn handle_admin_operation(ctx: &AdminContext<'_>, op: AdminOperation) {
             mqdb_core::ErrorCode::BadRequest,
             "restore runs offline: stop the agent, then run mqdb restore --db <path> --name <backup>",
         ),
-        AdminOperation::BackupList => handle_backup_list(ctx.backup_dir).await,
+        AdminOperation::BackupList => handle_backup_list(ctx.backup_dir),
         AdminOperation::Subscribe => {
             handle_subscribe(ctx.db, &payload, extract_sender(ctx.message)).await
         }
@@ -800,29 +800,34 @@ async fn handle_backup(db: &Database, payload: &Value, backup_dir: &Path) -> Res
     }
 }
 
-async fn handle_backup_list(backup_dir: &Path) -> Response {
+fn handle_backup_list(backup_dir: &Path) -> Response {
     use serde_json::json;
     if !backup_dir.exists() {
         return Response::ok(json!(Vec::<String>::new()));
     }
-
-    match tokio::fs::read_dir(backup_dir).await {
-        Ok(mut entries) => {
-            let mut backups = Vec::new();
-            while let Ok(Some(entry)) = entries.next_entry().await {
-                if entry.path().is_dir()
-                    && let Ok(name) = entry.file_name().into_string()
-                {
-                    backups.push(name);
-                }
-            }
-            Response::ok(json!(backups))
-        }
+    let names = std::fs::read_dir(backup_dir).and_then(|entries| {
+        backup_names(entries.map(|entry| entry.map(|e| (e.path().is_dir(), e.file_name()))))
+    });
+    match names {
+        Ok(backups) => Response::ok(json!(backups)),
         Err(e) => Response::error(
             mqdb_core::ErrorCode::Internal,
             format!("failed to read backup directory: {e}"),
         ),
     }
+}
+
+fn backup_names(
+    entries: impl IntoIterator<Item = std::io::Result<(bool, std::ffi::OsString)>>,
+) -> std::io::Result<Vec<String>> {
+    entries
+        .into_iter()
+        .filter_map(|entry| match entry {
+            Ok((true, name)) => name.into_string().ok().map(Ok),
+            Ok((false, _)) => None,
+            Err(e) => Some(Err(e)),
+        })
+        .collect()
 }
 
 async fn handle_subscribe(db: &Database, payload: &Value, caller: Option<&str>) -> Response {
@@ -2316,6 +2321,23 @@ mod tests {
             data[1]["grantee_email"].is_null(),
             "a null grantee_email (password mode) is left untouched"
         );
+    }
+}
+
+#[cfg(test)]
+mod backup_list {
+    use std::ffi::OsString;
+    use std::io::{Error, ErrorKind};
+
+    #[test]
+    fn an_unreadable_entry_fails_the_listing() {
+        let entries = [
+            Ok((true, OsString::from("nightly"))),
+            Err(Error::new(ErrorKind::PermissionDenied, "entry unreadable")),
+            Ok((true, OsString::from("weekly"))),
+        ];
+        let err = super::backup_names(entries).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::PermissionDenied);
     }
 }
 

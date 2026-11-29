@@ -90,6 +90,7 @@ async fn restore_brings_back_the_backed_up_data_and_keeps_every_backup() {
             .is_file()
     );
     assert!(!db_path.join(".restore-staging").exists());
+    assert!(!db_path.join(".restore-pending").exists());
 }
 
 #[tokio::test]
@@ -151,7 +152,7 @@ async fn an_interrupted_restore_blocks_opening_until_restore_runs_again() {
             std::fs::remove_file(entry.path()).unwrap();
         }
     }
-    std::fs::create_dir(db_path.join(".restore-staging")).unwrap();
+    std::fs::write(db_path.join(".restore-pending"), b"").unwrap();
 
     let refused = Database::open_without_background_tasks(&db_path).await;
     let message = refused.err().map(|e| e.to_string()).unwrap_or_default();
@@ -162,4 +163,62 @@ async fn an_interrupted_restore_blocks_opening_until_restore_runs_again() {
         .await
         .unwrap();
     assert!(user_exists(&db, "alice").await);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_failed_copy_out_of_the_backup_leaves_the_database_usable() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("db");
+    let db = backed_up_database(&db_path, "snap").await;
+    create_user(&db, "carol").await;
+    drop(db);
+    let unreadable = db_path.join("backups").join("snap").join("version");
+    std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+    let err = Database::restore_backup(&db_path, "snap").unwrap_err();
+    assert!(
+        err.to_string().contains("failed to restore backup"),
+        "{err}"
+    );
+    assert!(!db_path.join(".restore-staging").exists());
+
+    let db = Database::open_without_background_tasks(&db_path)
+        .await
+        .unwrap();
+    assert!(user_exists(&db, "carol").await);
+    drop(db);
+
+    std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o644)).unwrap();
+    Database::restore_backup(&db_path, "snap").unwrap();
+    let db = Database::open_without_background_tasks(&db_path)
+        .await
+        .unwrap();
+    assert!(user_exists(&db, "alice").await);
+    assert!(!user_exists(&db, "carol").await);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_failed_copy_after_an_interrupted_restore_still_blocks_opening() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().unwrap();
+    let db_path = tmp.path().join("db");
+    drop(backed_up_database(&db_path, "snap").await);
+    std::fs::write(db_path.join(".restore-pending"), b"").unwrap();
+    let unreadable = db_path.join("backups").join("snap").join("version");
+    std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000)).unwrap();
+
+    let err = Database::restore_backup(&db_path, "snap").unwrap_err();
+    assert!(
+        err.to_string().contains("failed to restore backup"),
+        "{err}"
+    );
+
+    let refused = Database::open_without_background_tasks(&db_path).await;
+    let message = refused.err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(message.contains("did not finish"), "{message}");
 }

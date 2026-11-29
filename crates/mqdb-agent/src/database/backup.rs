@@ -11,11 +11,17 @@ pub(crate) const BACKUPS_DIR: &str = "backups";
 const LOCK_FILE: &str = "lock";
 const VERSION_FILE: &str = "version";
 const RESTORE_STAGING_DIR: &str = ".restore-staging";
+const RESTORE_PENDING_FILE: &str = ".restore-pending";
 const CLUSTER_NODE_DIRS: [&str; 2] = ["stores", "raft"];
-const KEPT_ON_RESTORE: [&str; 3] = [LOCK_FILE, BACKUPS_DIR, RESTORE_STAGING_DIR];
+const KEPT_ON_RESTORE: [&str; 4] = [
+    LOCK_FILE,
+    BACKUPS_DIR,
+    RESTORE_STAGING_DIR,
+    RESTORE_PENDING_FILE,
+];
 
 pub(crate) fn refuse_unfinished_restore(db_path: &Path) -> Result<()> {
-    if db_path.join(RESTORE_STAGING_DIR).exists() {
+    if db_path.join(RESTORE_PENDING_FILE).exists() {
         return Err(Error::BackupFailed(format!(
             "a restore into {} did not finish: run mqdb restore again before starting the agent",
             db_path.display()
@@ -276,9 +282,10 @@ fn replace_with_backup(db_path: &Path, backup: &Path) -> std::io::Result<usize> 
     if staging.exists() {
         std::fs::remove_dir_all(&staging)?;
     }
-    let restored = copy_tree(backup, &staging, &|path| {
-        path.parent() == Some(backup) && is_kept_on_restore(path)
-    })?;
+    let restored = stage_backup(backup, &staging)?;
+
+    let pending = db_path.join(RESTORE_PENDING_FILE);
+    std::fs::File::create(&pending)?.sync_all()?;
 
     for entry in std::fs::read_dir(db_path)? {
         let entry = entry?;
@@ -297,7 +304,24 @@ fn replace_with_backup(db_path: &Path, backup: &Path) -> std::io::Result<usize> 
         std::fs::rename(entry.path(), db_path.join(entry.file_name()))?;
     }
     std::fs::remove_dir(&staging)?;
+    std::fs::remove_file(&pending)?;
     Ok(restored)
+}
+
+fn stage_backup(backup: &Path, staging: &Path) -> std::io::Result<usize> {
+    copy_tree(backup, staging, &|path| {
+        path.parent() == Some(backup) && is_kept_on_restore(path)
+    })
+    .map_err(|copy_err| match std::fs::remove_dir_all(staging) {
+        Ok(()) => copy_err,
+        Err(cleanup_err) => std::io::Error::new(
+            copy_err.kind(),
+            format!(
+                "{copy_err} (partial copy left at {}: {cleanup_err})",
+                staging.display()
+            ),
+        ),
+    })
 }
 
 fn is_kept_on_restore(path: &Path) -> bool {
