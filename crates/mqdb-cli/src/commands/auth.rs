@@ -18,6 +18,12 @@ fn check_username(username: &str) -> Result<(), String> {
     }
 }
 
+fn names_user(line: &str, username: &str) -> bool {
+    line.trim()
+        .split_once(':')
+        .is_some_and(|(name, _)| name.trim() == username)
+}
+
 fn read_user_file(path: &Path) -> Result<String, String> {
     match std::fs::read_to_string(path) {
         Ok(contents) => Ok(contents),
@@ -52,10 +58,9 @@ pub(crate) fn cmd_passwd(
         let path = file.ok_or("--file is required for --delete")?;
         let contents = std::fs::read_to_string(&path)
             .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-        let prefix = format!("{username}:");
         let remaining: Vec<&str> = contents
             .lines()
-            .filter(|line| !line.starts_with(&prefix))
+            .filter(|line| !names_user(line, username))
             .collect();
         write_user_lines(&path, &remaining)?;
         eprintln!("Deleted user '{username}' from {}", path.display());
@@ -80,17 +85,17 @@ pub(crate) fn cmd_passwd(
     };
 
     let contents = read_user_file(&path)?;
-    let prefix = format!("{username}:");
-    let found = contents
-        .lines()
-        .any(|existing| existing.starts_with(&prefix));
+    let mut found = false;
     let mut lines: Vec<&str> = contents
         .lines()
-        .map(|existing| {
-            if existing.starts_with(&prefix) {
-                line.as_str()
+        .filter_map(|existing| {
+            if !names_user(existing, username) {
+                Some(existing)
+            } else if found {
+                None
             } else {
-                existing
+                found = true;
+                Some(line.as_str())
             }
         })
         .collect();
@@ -121,6 +126,9 @@ pub(crate) fn cmd_scram(
     use std::collections::HashMap;
 
     check_username(username)?;
+    if username.contains(',') {
+        return Err("SCRAM usernames cannot contain ','".into());
+    }
     if iterations < 10000 {
         return Err("iteration count must be at least 10000".into());
     }
@@ -129,10 +137,9 @@ pub(crate) fn cmd_scram(
         let path = file.ok_or("--file is required for --delete")?;
         let contents = std::fs::read_to_string(&path)
             .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-        let prefix = format!("{username}:");
         let remaining: Vec<&str> = contents
             .lines()
-            .filter(|line| !line.starts_with(&prefix))
+            .filter(|line| !names_user(line, username))
             .collect();
         write_user_lines(&path, &remaining)?;
         eprintln!("Deleted user '{username}' from {}", path.display());
@@ -264,6 +271,31 @@ mod tests {
             );
         }
         assert!(cmd_passwd("alice.smith@example", Some("pw".into()), false, true, None).is_ok());
+    }
+
+    #[test]
+    fn delete_and_update_match_a_user_written_with_surrounding_spaces() -> Result<(), Box<dyn Error>>
+    {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("passwd.txt");
+        std::fs::write(&path, " alice:OLD\nalice:NEW\nbob:B\n")?;
+        cmd_passwd("alice", Some("pw".into()), false, false, Some(path.clone()))?;
+        let updated = std::fs::read_to_string(&path)?;
+        assert_eq!(
+            updated
+                .lines()
+                .filter(|line| line.trim().starts_with("alice:"))
+                .count(),
+            1
+        );
+        cmd_passwd("alice", None, true, false, Some(path.clone()))?;
+        assert_eq!(std::fs::read_to_string(&path)?, "bob:B\n");
+        Ok(())
+    }
+
+    #[test]
+    fn scram_refuses_a_username_with_a_comma() {
+        assert!(cmd_scram("a,b", Some("pw".into()), false, true, None, 10000).is_err());
     }
 
     #[test]
