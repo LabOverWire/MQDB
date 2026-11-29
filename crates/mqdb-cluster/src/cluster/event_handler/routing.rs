@@ -564,19 +564,27 @@ impl<T: ClusterTransport + 'static> ClusterEventHandler<T> {
             };
             handler.wills.finish_delay(&client_id, pending.generation);
             if !published {
-                debug!(client_id, "delayed will cancelled by a new connection");
+                handler.cancel_delayed_will(&client_id);
                 return;
             }
             let held = handler.will_shares(&client_id).await;
             let ctrl = handler.controller.write().await;
             if !ctrl.connected_nodes(&client_id).is_empty() {
-                debug!(client_id, "delayed will cancelled by a new connection");
+                drop(ctrl);
+                handler.cancel_delayed_will(&client_id);
                 return;
             }
             handler
                 .publish_will(ctrl, &client_id, user_id.as_deref(), Some(&will), &held)
                 .await;
         });
+    }
+
+    fn cancel_delayed_will(&self, client_id: &str) {
+        debug!(client_id, "delayed will cancelled by a new connection");
+        if let Some(view) = self.broker_view.get() {
+            view.cancel_local_will(client_id);
+        }
     }
 
     async fn reconnected(&self, client_id: &str) {

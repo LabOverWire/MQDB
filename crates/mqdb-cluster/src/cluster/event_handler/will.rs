@@ -169,6 +169,7 @@ mod tests {
         handler: Arc<ClusterEventHandler<MockTransport>>,
         outbox: Outbox,
         storage: Arc<DynamicStorage>,
+        router: Arc<MessageRouter>,
     }
 
     fn node(id: u16) -> NodeId {
@@ -187,10 +188,11 @@ mod tests {
             .client_locations
             .claim("watcher", node(2), None);
         let storage = Arc::new(DynamicStorage::Memory(MemoryBackend::new()));
+        let router = Arc::new(MessageRouter::new());
         let view = Arc::new(OnceLock::new());
         assert!(
             view.set(BrokerView::new(
-                Arc::new(MessageRouter::new()),
+                Arc::clone(&router),
                 Some(Arc::clone(&storage))
             ))
             .is_ok()
@@ -202,6 +204,7 @@ mod tests {
             handler,
             outbox,
             storage,
+            router,
         }
     }
 
@@ -361,10 +364,31 @@ mod tests {
         assert_eq!(harness.handler.wills.delayed_count(), 0);
     }
 
+    async fn arm_local_will(router: &MessageRouter) -> tokio::sync::oneshot::Receiver<()> {
+        let (lanes, _receivers) = mqtt5::broker::router::DeliveryLanes::channel(8);
+        let registration = router
+            .register_client(
+                HOLDER.to_string(),
+                lanes,
+                router.queue_handle(HOLDER),
+                tokio::sync::oneshot::channel().0,
+            )
+            .await;
+        let armed = router
+            .arm_will(HOLDER, registration.generation)
+            .await
+            .expect("the holder's connection arms its will");
+        router
+            .release_client(HOLDER, registration.generation, true)
+            .await;
+        armed
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_reconnect_on_another_node_within_the_delay_cancels_the_forwarded_will() {
         let harness = harness();
         connect(&harness, Some(30)).await;
+        let mut local_will = arm_local_will(&harness.router).await;
         drop_connection(&harness).await;
         settle().await;
 
@@ -385,6 +409,10 @@ mod tests {
             "a reconnect on another node within the delay must cancel the will"
         );
         assert_eq!(harness.handler.wills.delayed_count(), 0);
+        assert!(
+            matches!(local_will.try_recv(), Ok(())),
+            "the will this node's broker holds must be cancelled too"
+        );
     }
 
     #[tokio::test(start_paused = true)]
