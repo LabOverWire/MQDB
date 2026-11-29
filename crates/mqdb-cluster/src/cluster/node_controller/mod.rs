@@ -68,7 +68,6 @@ static WRITE_RECEIVED: AtomicU64 = AtomicU64::new(0);
 const FORWARD_DEDUP_CAPACITY: usize = 1000;
 const HELD_WRITE_CAPACITY: usize = 1024;
 pub(crate) const RETAINED_QUERY_TIMEOUT_MS: u32 = 5_000;
-const MAX_PENDING_RETAINED_QUERIES: usize = 4096;
 const FIRST_RETAINED_QUERY_ID: u64 = 1 << 63;
 const HELD_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 

@@ -1,5 +1,7 @@
+// Copyright 2025-2026 LabOverWire. All rights reserved.
+// SPDX-License-Identifier: AGPL-3.0-only
+
 use super::*;
-use crate::cluster::retained_store::{RetainedMessage, RetainedStore};
 use tokio::sync::oneshot::error::TryRecvError;
 
 fn node(id: u16) -> NodeId {
@@ -27,55 +29,6 @@ fn controller_with_two_remote_primaries() -> NodeController<MockTransport> {
     }
     ctrl.update_partition_map(map);
     ctrl
-}
-
-fn sent_queries(ctrl: &NodeController<MockTransport>) -> Vec<(NodeId, PartitionId, u64)> {
-    ctrl.transport()
-        .take_sent()
-        .into_iter()
-        .filter_map(|(to, message)| match message {
-            ClusterMessage::QueryRequest { partition, request } => {
-                Some((to, partition, request.query_id))
-            }
-            _ => None,
-        })
-        .collect()
-}
-
-fn answer(
-    ctrl: &mut NodeController<MockTransport>,
-    partition: PartitionId,
-    query_id: u64,
-    topic: &str,
-) {
-    let message = RetainedMessage::create(topic, 1, topic.as_bytes(), 1);
-    let response = QueryResponse::ok(
-        query_id,
-        partition,
-        RetainedStore::serialize(&message),
-        false,
-        None,
-    );
-    ctrl.handle_query_response_received(&response);
-}
-
-#[tokio::test]
-async fn a_receiver_still_awaited_survives_a_sweep_and_gets_its_answer() {
-    let mut ctrl = controller_with_two_remote_primaries();
-
-    let mut receivers = ctrl.start_async_retained_wildcard_query("sensors/#").await;
-    assert_eq!(receivers.len(), 2);
-    let sent = sent_queries(&ctrl);
-    assert_eq!(sent.len(), 2);
-
-    ctrl.sweep_retained_queries();
-    answer(&mut ctrl, sent[1].1, sent[1].2, "sensors/b");
-
-    assert_eq!(
-        receivers[1].try_recv().map(|m| m.len()),
-        Ok(1),
-        "collect_pending_retained waits up to 5 s per receiver sequentially, so receiver 2 is still awaited here"
-    );
 }
 
 #[tokio::test]

@@ -6,7 +6,7 @@ use super::super::entity;
 use super::super::protocol::{QueryRequest, QueryResponse, ReplicationWrite};
 use super::super::retained_store::RetainedMessage;
 use super::super::transport::{ClusterMessage, ClusterTransport};
-use super::{MAX_PENDING_RETAINED_QUERIES, NodeController, RETAINED_QUERY_TIMEOUT_MS};
+use super::{NodeController, RETAINED_QUERY_TIMEOUT_MS};
 use bebytes::BeBytes;
 use tokio::sync::oneshot;
 
@@ -18,14 +18,6 @@ impl<T: ClusterTransport> NodeController<T> {
     fn register_retained_query(&mut self) -> (u64, oneshot::Receiver<Vec<RetainedMessage>>) {
         let query_id = self.next_retained_query_id;
         self.next_retained_query_id += 1;
-        if self.pending_retained_queries.len() >= MAX_PENDING_RETAINED_QUERIES
-            && let Some((evicted_id, _)) = self.pending_retained_queries.pop_first()
-        {
-            tracing::warn!(
-                query_id = evicted_id,
-                "evicted oldest pending retained query"
-            );
-        }
         let (sender, receiver) = oneshot::channel();
         self.pending_retained_queries
             .insert(query_id, PendingRetainedQuery { sender });

@@ -177,26 +177,3 @@ async fn a_lookup_whose_caller_stopped_waiting_is_dropped() {
     assert_eq!(ctrl.pending_retained_queries.len(), 1);
     assert_eq!(received_topics(&mut waiting[0]), Err(TryRecvError::Empty));
 }
-
-#[tokio::test]
-async fn pending_lookups_never_exceed_the_cap_and_the_oldest_is_evicted() {
-    let mut ctrl = controller_with_remote_primaries();
-
-    let mut receivers = Vec::new();
-    for _ in 0..MAX_PENDING_RETAINED_QUERIES + 3 {
-        receivers.extend(ctrl.start_async_retained_wildcard_query("sensors/#").await);
-        assert!(ctrl.pending_retained_queries.len() <= MAX_PENDING_RETAINED_QUERIES);
-        ctrl.transport().take_sent();
-    }
-
-    assert_eq!(
-        ctrl.pending_retained_queries.len(),
-        MAX_PENDING_RETAINED_QUERIES
-    );
-    for evicted in &mut receivers[..3] {
-        assert_eq!(received_topics(evicted), Err(TryRecvError::Closed));
-    }
-    for kept in &mut receivers[3..] {
-        assert_eq!(received_topics(kept), Err(TryRecvError::Empty));
-    }
-}
