@@ -81,7 +81,7 @@ impl<T: ClusterTransport> NodeController<T> {
                 from = from.get(),
                 "not a replica for partition, rejecting write"
             );
-            ReplicationAck::not_replica(partition, self.node_id)
+            ReplicationAck::not_replica(partition, write.sequence, self.node_id)
         };
 
         let _ = self.transport.send(from, ClusterMessage::Ack(ack)).await;
