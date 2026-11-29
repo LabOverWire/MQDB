@@ -402,7 +402,7 @@ mod takeover_race {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn a_will_replaced_by_a_reconnect_is_forwarded_without_the_old_properties() {
+    async fn a_will_replaced_by_a_reconnect_never_carries_the_old_wills_properties() {
         let (handler, outbox, storage) = setup();
         store(&storage, "w1").await;
         handler.on_client_connect(connect_event("w1")).await;
@@ -425,20 +425,36 @@ mod takeover_race {
             tokio::task::yield_now().await;
         }
 
-        let sent = forwarded(&outbox).first().map(|f| {
-            (
-                String::from_utf8_lossy(&f.payload).to_string(),
-                f.properties().and_then(|p| p.content_type.clone()),
-            )
+        let carried_old_properties = forwarded(&outbox).iter().any(|f| {
+            f.properties()
+                .and_then(|p| p.content_type.clone())
+                .as_deref()
+                == Some("ct-w1")
         });
         assert_eq!(
-            (old_done, new_done, done, sent),
             (
-                false,
-                false,
-                (true, true),
-                Some(("payload-w2".to_string(), None))
-            )
+                old_done,
+                new_done,
+                done,
+                forwarded(&outbox).len(),
+                carried_old_properties
+            ),
+            (false, false, (true, true), 1, false)
+        );
+    }
+
+    #[test]
+    fn a_cached_will_belongs_only_to_its_own_topic_and_payload() {
+        let mut session = ClientSession::new_with_will(HOLDER, true, Some(0), Some(will("w1")));
+        session.mark_connected(1);
+        let cached = super::ConnectedWill::from_session(&session).unwrap();
+        assert_eq!(
+            (
+                cached.is_for(WILL_TOPIC, b"payload-w1"),
+                cached.is_for("other/topic", b"payload-w1"),
+                cached.is_for(WILL_TOPIC, b"payload-w2"),
+            ),
+            (true, false, false)
         );
     }
 }
