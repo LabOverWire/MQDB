@@ -425,6 +425,62 @@ fn forwarded_publish_with_more_targets_than_fit_keeps_its_properties() {
 }
 
 #[test]
+fn forwarded_publish_carries_its_publish_properties() {
+    let origin = NodeId::validated(2).unwrap();
+    let properties = PublishProperties {
+        payload_format_indicator: Some(false),
+        message_expiry_interval: Some(120),
+        content_type: Some("text/x-will".to_string()),
+        response_topic: Some("replies/holder".to_string()),
+        correlation_data: Some(b"corr-1".to_vec()),
+    };
+    let fwd = ForwardedPublish::new(
+        origin,
+        "status/holder".to_string(),
+        1,
+        false,
+        b"gone".to_vec(),
+        vec![],
+    )
+    .with_user_properties(vec![("origin".to_string(), "will-test".to_string())])
+    .with_properties(properties.clone())
+    .with_share_groups(vec!["g".to_string()]);
+
+    let decoded = ForwardedPublish::from_bytes(&fwd.to_bytes()).unwrap();
+
+    assert_eq!(decoded.properties, properties);
+    assert_eq!(decoded.share_groups, Some(vec!["g".to_string()]));
+    assert_eq!(
+        decoded.user_properties,
+        vec![("origin".to_string(), "will-test".to_string())]
+    );
+}
+
+#[test]
+fn forwarded_publish_with_truncated_publish_properties_keeps_its_share_groups() {
+    let origin = NodeId::validated(2).unwrap();
+    let fwd = ForwardedPublish::new(
+        origin,
+        "status/holder".to_string(),
+        1,
+        false,
+        b"gone".to_vec(),
+        vec![],
+    )
+    .with_properties(PublishProperties {
+        content_type: Some("text/x-will".to_string()),
+        ..PublishProperties::default()
+    })
+    .with_share_groups(vec!["g".to_string()]);
+    let bytes = fwd.to_bytes();
+
+    let decoded = ForwardedPublish::from_bytes(&bytes[..bytes.len() - 3]).unwrap();
+
+    assert!(decoded.properties.is_empty());
+    assert_eq!(decoded.share_groups, Some(vec!["g".to_string()]));
+}
+
+#[test]
 fn forwarded_publish_empty_targets() {
     let origin = NodeId::validated(1).unwrap();
     let fwd = ForwardedPublish::new(origin, "test/topic".to_string(), 0, true, vec![], vec![]);

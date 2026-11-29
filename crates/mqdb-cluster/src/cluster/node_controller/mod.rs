@@ -1831,5 +1831,6 @@ fn routed_from_forwarded(fwd: &ForwardedPublish) -> RoutedPublish {
         user_properties: fwd.user_properties.clone(),
         order_key: fwd.order_key.clone(),
         share_groups: fwd.share_groups.clone(),
+        properties: fwd.properties.clone(),
     }
 }

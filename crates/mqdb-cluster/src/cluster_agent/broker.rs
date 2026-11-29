@@ -124,14 +124,13 @@ impl ClusteredAgent {
             Arc::clone(&self.ownership)
         };
 
-        let event_handler = Arc::new(
-            ClusterEventHandler::new(self.node_id, self.controller.clone())
-                .with_ownership(ownership)
-                .with_vault_key_store(Arc::clone(&self.vault_key_store))
-                .with_presence(self.presence)
-                .with_retained_echoes(Arc::clone(&self.retained_echoes))
-                .with_broker_view(Arc::clone(&self.broker_view)),
-        );
+        let event_handler = ClusterEventHandler::new(self.node_id, self.controller.clone())
+            .with_ownership(ownership)
+            .with_vault_key_store(Arc::clone(&self.vault_key_store))
+            .with_presence(self.presence)
+            .with_retained_echoes(Arc::clone(&self.retained_echoes))
+            .with_broker_view(Arc::clone(&self.broker_view))
+            .into_shared();
         Ok(self.configure_broker_with_auth(
             event_handler,
             bridge_configs,
@@ -369,8 +368,10 @@ impl ClusteredAgent {
         });
 
         info!("waiting for broker ready signal");
-        let _ = ready_rx.changed().await;
-        info!("broker ready signal received");
+        match ready_rx.changed().await {
+            Ok(()) => info!("broker ready signal received"),
+            Err(e) => warn!(error = %e, "broker stopped before signalling ready"),
+        }
 
         let bridge_manager =
             if use_external_bridge_manager && let Some(executor) = &self.bridge_executor {
@@ -573,7 +574,9 @@ pub(super) async fn subscribe_admin_topics(
                     correlation_data: msg.properties.correlation_data.clone(),
                     payload: msg.payload.clone(),
                 };
-                let _ = tx.try_send(req);
+                if let Err(e) = tx.try_send(req) {
+                    warn!(topic = %e.into_inner().topic, "admin request queue unavailable, request dropped");
+                }
             })
             .await
             .map_err(|e| format!("failed to subscribe to {label}: {e}"))?;

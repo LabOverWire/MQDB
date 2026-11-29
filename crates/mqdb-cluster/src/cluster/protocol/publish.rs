@@ -28,6 +28,109 @@ pub struct ForwardedPublish {
     pub user_properties: Vec<(String, String)>,
     pub order_key: Option<String>,
     pub share_groups: Option<Vec<String>>,
+    pub properties: PublishProperties,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PublishProperties {
+    pub payload_format_indicator: Option<bool>,
+    pub message_expiry_interval: Option<u32>,
+    pub content_type: Option<String>,
+    pub response_topic: Option<String>,
+    pub correlation_data: Option<Vec<u8>>,
+}
+
+const FORMAT_PRESENT: u8 = 1;
+const FORMAT_UTF8: u8 = 1 << 1;
+const EXPIRY_PRESENT: u8 = 1 << 2;
+const CONTENT_TYPE_PRESENT: u8 = 1 << 3;
+const RESPONSE_TOPIC_PRESENT: u8 = 1 << 4;
+const CORRELATION_PRESENT: u8 = 1 << 5;
+
+impl PublishProperties {
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    fn encodable(value: Option<&str>) -> Option<&str> {
+        value.filter(|value| value.len() <= usize::from(u16::MAX))
+    }
+
+    fn encode(&self, buf: &mut Vec<u8>) {
+        let content_type = Self::encodable(self.content_type.as_deref());
+        let response_topic = Self::encodable(self.response_topic.as_deref());
+        let correlation_data = self
+            .correlation_data
+            .as_deref()
+            .filter(|data| data.len() <= usize::from(u16::MAX));
+        let flags = [
+            (self.payload_format_indicator.is_some(), FORMAT_PRESENT),
+            (self.payload_format_indicator == Some(true), FORMAT_UTF8),
+            (self.message_expiry_interval.is_some(), EXPIRY_PRESENT),
+            (content_type.is_some(), CONTENT_TYPE_PRESENT),
+            (response_topic.is_some(), RESPONSE_TOPIC_PRESENT),
+            (correlation_data.is_some(), CORRELATION_PRESENT),
+        ]
+        .into_iter()
+        .filter(|(present, _)| *present)
+        .fold(0u8, |flags, (_, bit)| flags | bit);
+        buf.push(flags);
+        if let Some(expiry) = self.message_expiry_interval {
+            buf.extend_from_slice(&expiry.to_be_bytes());
+        }
+        if let Some(content_type) = content_type {
+            put_str16(buf, content_type);
+        }
+        if let Some(response_topic) = response_topic {
+            put_str16(buf, response_topic);
+        }
+        if let Some(data) = correlation_data {
+            put_bytes16(buf, data);
+        }
+    }
+
+    fn decode(bytes: &[u8], offset: usize) -> Option<Self> {
+        let flags = *bytes.get(offset)?;
+        let mut offset = offset + 1;
+        let payload_format_indicator =
+            (flags & FORMAT_PRESENT != 0).then_some(flags & FORMAT_UTF8 != 0);
+        let message_expiry_interval = if flags & EXPIRY_PRESENT == 0 {
+            None
+        } else {
+            let expiry = bytes.get(offset..offset + 4)?;
+            offset += 4;
+            Some(u32::from_be_bytes([
+                expiry[0], expiry[1], expiry[2], expiry[3],
+            ]))
+        };
+        let content_type = if flags & CONTENT_TYPE_PRESENT == 0 {
+            None
+        } else {
+            let (value, next) = read_str16(bytes, offset)?;
+            offset = next;
+            Some(value)
+        };
+        let response_topic = if flags & RESPONSE_TOPIC_PRESENT == 0 {
+            None
+        } else {
+            let (value, next) = read_str16(bytes, offset)?;
+            offset = next;
+            Some(value)
+        };
+        let correlation_data = if flags & CORRELATION_PRESENT == 0 {
+            None
+        } else {
+            Some(read_bytes16(bytes, offset)?.0)
+        };
+        Some(Self {
+            payload_format_indicator,
+            message_expiry_interval,
+            content_type,
+            response_topic,
+            correlation_data,
+        })
+    }
 }
 
 impl ForwardedPublish {
@@ -58,6 +161,7 @@ impl ForwardedPublish {
             user_properties: Vec::new(),
             order_key: None,
             share_groups: None,
+            properties: PublishProperties::default(),
         }
     }
 
@@ -76,6 +180,12 @@ impl ForwardedPublish {
     #[must_use]
     pub fn with_share_groups(mut self, share_groups: Vec<String>) -> Self {
         self.share_groups = Some(share_groups);
+        self
+    }
+
+    #[must_use]
+    pub fn with_properties(mut self, properties: PublishProperties) -> Self {
+        self.properties = properties;
         self
     }
 
@@ -140,6 +250,9 @@ impl ForwardedPublish {
             buf.extend_from_slice(&group_count.to_be_bytes());
             for group in encodable_groups {
                 put_str16(&mut buf, group);
+            }
+            if !self.properties.is_empty() {
+                self.properties.encode(&mut buf);
             }
         }
 
@@ -245,7 +358,13 @@ impl ForwardedPublish {
             )
         };
 
-        let share_groups = read_share_groups(bytes, offset);
+        let (share_groups, properties) = match read_share_groups(bytes, offset) {
+            Some((groups, offset)) => (
+                Some(groups),
+                PublishProperties::decode(bytes, offset).unwrap_or_default(),
+            ),
+            None => (None, PublishProperties::default()),
+        };
 
         Some(Self {
             origin_node: NodeId::validated(origin_node)?,
@@ -258,11 +377,12 @@ impl ForwardedPublish {
             user_properties,
             order_key,
             share_groups,
+            properties,
         })
     }
 }
 
-fn read_share_groups(bytes: &[u8], offset: usize) -> Option<Vec<String>> {
+fn read_share_groups(bytes: &[u8], offset: usize) -> Option<(Vec<String>, usize)> {
     let count_bytes = bytes.get(offset..offset + 2)?;
     let group_count = usize::from(u16::from_be_bytes([count_bytes[0], count_bytes[1]]));
     let mut offset = offset + 2;
@@ -272,13 +392,27 @@ fn read_share_groups(bytes: &[u8], offset: usize) -> Option<Vec<String>> {
         offset = next;
         groups.push(group);
     }
-    Some(groups)
+    Some((groups, offset))
 }
 
 fn put_str16(buf: &mut Vec<u8>, value: &str) {
     let len = u16::try_from(value.len()).unwrap_or(0);
     buf.extend_from_slice(&len.to_be_bytes());
     buf.extend_from_slice(&value.as_bytes()[..usize::from(len)]);
+}
+
+fn put_bytes16(buf: &mut Vec<u8>, value: &[u8]) {
+    let len = u16::try_from(value.len()).unwrap_or(0);
+    buf.extend_from_slice(&len.to_be_bytes());
+    buf.extend_from_slice(&value[..usize::from(len)]);
+}
+
+fn read_bytes16(bytes: &[u8], offset: usize) -> Option<(Vec<u8>, usize)> {
+    let len_bytes = bytes.get(offset..offset + 2)?;
+    let len = usize::from(u16::from_be_bytes([len_bytes[0], len_bytes[1]]));
+    let start = offset + 2;
+    let value = bytes.get(start..start + len)?;
+    Some((value.to_vec(), start + len))
 }
 
 fn read_str16(bytes: &[u8], offset: usize) -> Option<(String, usize)> {
