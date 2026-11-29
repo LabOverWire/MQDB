@@ -581,6 +581,44 @@ mod tests {
     }
 
     #[test]
+    fn a_node_that_cannot_be_spawned_leaves_no_pid_file() {
+        let root = tempfile::TempDir::new().expect("temp dir");
+        let prefix = root.path().join("e2e").display().to_string();
+        let options = StartClusterOptions {
+            nodes: 1,
+            clean: false,
+            quic_cert: PathBuf::new(),
+            quic_key: PathBuf::new(),
+            quic_ca: PathBuf::new(),
+            no_quic: true,
+            db_prefix: prefix.clone(),
+            base_port: 34600,
+            bind_host: "127.0.0.1".to_string(),
+            topology: None,
+            bridge: BridgeDirection::TopologyDefault,
+            passwd: None,
+            ownership: None,
+            presence: false,
+            license: None,
+        };
+        let error = start_node(
+            &root.path().join("missing-mqdb"),
+            &options,
+            &prefix,
+            1,
+            "passwd",
+        )
+        .err()
+        .expect("a missing binary cannot be spawned")
+        .to_string();
+        assert!(error.starts_with("start node 1:"), "{error}");
+        assert!(
+            !Path::new(&format!("{prefix}-1/{NODE_PID_FILE}")).exists(),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn a_port_held_on_the_probed_bind_address_is_refused() {
         let held = std::net::TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).expect("bind [::1]");
         let port = held.local_addr().expect("held address").port();
