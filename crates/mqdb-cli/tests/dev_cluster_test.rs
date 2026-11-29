@@ -133,7 +133,7 @@ fn dev_kill_with_db_prefix_stops_only_the_nodes_of_that_cluster() {
 }
 
 #[test]
-fn dev_start_cluster_numbers_nodes_from_the_base_port_and_records_their_pids() {
+fn dev_start_cluster_fails_naming_a_node_that_exits_and_starts_no_more() {
     let dir = TempDir::new().expect("temp dir");
     let prefix = dir.path().join("e2e");
     let prefix_arg = prefix.display().to_string();
@@ -155,42 +155,29 @@ fn dev_start_cluster_numbers_nodes_from_the_base_port_and_records_their_pids() {
     .env_remove("MQDB_LICENSE_FILE")
     .output()
     .expect("run mqdb");
-    let pids = [1, 2].map(|node_id| std::fs::read_to_string(pid_file(&prefix, node_id)).ok());
-    let killed = kill_cluster(&prefix);
 
     let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        output.status.success(),
-        "dev start-cluster must succeed: {stdout} {}",
-        String::from_utf8_lossy(&output.stderr)
+        !output.status.success(),
+        "an unlicensed node exits, so the start must fail: {stdout} {stderr}"
     );
     assert!(
         stdout.contains(&format!("Starting node 1 on port {}", block.port)),
         "{stdout}"
     );
+    assert!(!stdout.contains("Starting node 2"), "{stdout}");
+    assert!(!stdout.contains("Cluster started"), "{stdout}");
+    let log = prefix.with_file_name("e2e-1").join("mqdb.log");
     assert!(
-        stdout.contains(&format!("Starting node 2 on port {}", block.port + 1)),
-        "{stdout}"
+        stderr.contains(&format!(
+            "node 1 exited (exit status: 1); see {}",
+            log.display()
+        )),
+        "{stderr}"
     );
-    assert!(
-        killed.status.success(),
-        "dev kill --db-prefix must succeed: {}",
-        String::from_utf8_lossy(&killed.stderr)
-    );
-    let killed_stdout = String::from_utf8_lossy(&killed.stdout);
-    for (node_id, pid) in [1, 2].into_iter().zip(pids) {
-        let pid = pid.expect("every started node has a pid file");
-        let pid = pid.trim();
-        assert!(pid.parse::<u32>().is_ok(), "pid file holds a pid: {pid}");
-        let node_line = format!("Node {node_id} (pid {pid}) ");
-        assert!(
-            killed_stdout
-                .lines()
-                .any(|line| line.starts_with(&node_line)),
-            "dev kill reports node {node_id} with its recorded pid: {killed_stdout}"
-        );
-        assert!(!pid_file(&prefix, node_id).exists());
-    }
+    assert!(!pid_file(&prefix, 1).exists());
+    assert!(!pid_file(&prefix, 2).exists());
 }
 
 fn mqdb_command(args: &[&str]) -> Command {
@@ -718,18 +705,18 @@ fn dev_start_cluster_treats_a_trailing_slash_as_the_same_prefix() {
 
     let block = free_port_block(1);
     let output = start_one_node(&format!("{}/", prefix.display()), block.port);
-    let killed = kill_cluster(&prefix);
 
-    assert!(output.status.success(), "{}", output_text(&output));
     assert!(
         !dir.path().join("foo").join("-1").exists(),
         "a trailing slash must not create node dirs inside the prefix: {}",
         output_text(&output)
     );
+    let log = dir.path().join("foo-1").join("mqdb.log");
+    assert!(log.is_file(), "{}", output_text(&output));
     assert!(
-        String::from_utf8_lossy(&killed.stdout).contains("Node 1 (pid"),
-        "kill without the slash finds the node: {}",
-        output_text(&killed)
+        output_text(&output).contains(&format!("see {}", log.display())),
+        "the node is reported under the prefix without the slash: {}",
+        output_text(&output)
     );
 }
 
@@ -860,61 +847,6 @@ fn dev_logs_follow_tails_every_node_of_the_prefix() {
     assert!(
         seen.contains("line from node 2"),
         "follow must tail node 2 too: {seen}"
-    );
-}
-
-#[test]
-fn dev_start_cluster_leaves_no_pid_file_for_a_node_it_could_not_spawn() {
-    let dir = TempDir::new().expect("temp dir");
-    let prefix = dir.path().join("e2e");
-    let block = free_port_block(2);
-    let base_port = block.port.to_string();
-    let linked_exe = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("mqdb-spawn-failure-{}", std::process::id()));
-    std::fs::hard_link(env!("CARGO_BIN_EXE_mqdb"), &linked_exe).expect("link the mqdb binary");
-    let start = Command::new(&linked_exe)
-        .args([
-            "dev",
-            "start-cluster",
-            "--nodes",
-            "2",
-            "--base-port",
-            &base_port,
-            "--no-quic",
-            "--db-prefix",
-            &prefix.display().to_string(),
-        ])
-        .env_remove("MQDB_LICENSE")
-        .env_remove("MQDB_LICENSE_FILE")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .expect("spawn dev start-cluster");
-
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
-    while std::fs::read_to_string(pid_file(&prefix, 1))
-        .unwrap_or_default()
-        .is_empty()
-    {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "node 1 was never recorded"
-        );
-        std::thread::sleep(std::time::Duration::from_millis(10));
-    }
-    std::fs::remove_file(&linked_exe).expect("remove the linked binary");
-    let output = start
-        .wait_with_output()
-        .expect("wait for dev start-cluster");
-
-    assert!(
-        !output.status.success(),
-        "node 2 cannot be spawned once the binary is gone"
-    );
-    assert!(
-        !pid_file(&prefix, 2).exists(),
-        "a node that never started leaves no pid file: {}",
-        String::from_utf8_lossy(&output.stderr)
     );
 }
 
