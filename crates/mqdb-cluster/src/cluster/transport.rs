@@ -610,6 +610,7 @@ pub struct RoutedPublish {
     pub user_properties: Vec<(String, String)>,
     pub order_key: Option<String>,
     pub share_groups: Option<Vec<String>>,
+    pub properties: super::PublishProperties,
 }
 
 pub trait ClusterTransport: Send + Sync + Debug + Clone {

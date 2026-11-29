@@ -3,6 +3,7 @@
 
 mod broker_events;
 mod routing;
+mod will;
 
 use super::db_handler::DbRequestHandler;
 use super::node_controller::NodeController;
@@ -11,10 +12,7 @@ use super::share_routing::{
     served_locally, share_members,
 };
 use super::transport::{ClusterMessage, ClusterTransport};
-use super::{
-    ForwardTarget, LwtPublisher, NodeId, RetainedEchoes, TopicSubscriptionBroadcast,
-    WildcardBroadcast,
-};
+use super::{ForwardTarget, NodeId, RetainedEchoes, TopicSubscriptionBroadcast, WildcardBroadcast};
 use mqdb_vault::VaultKeyStore;
 use mqtt5::QoS;
 use std::collections::{HashMap, HashSet};
@@ -40,6 +38,7 @@ pub struct ClusterEventHandler<T: ClusterTransport + 'static> {
     local_shares: Arc<Mutex<LocalShareMembers>>,
     share_rotation: Arc<Mutex<HashMap<ShareKey, usize>>>,
     broker_view: Arc<OnceLock<BrokerView>>,
+    wills: will::LocalWills,
 }
 
 impl<T: ClusterTransport + 'static> ClusterEventHandler<T> {
@@ -55,6 +54,7 @@ impl<T: ClusterTransport + 'static> ClusterEventHandler<T> {
             local_shares: Arc::new(Mutex::new(LocalShareMembers::default())),
             share_rotation: Arc::new(Mutex::new(HashMap::new())),
             broker_view: Arc::new(OnceLock::new()),
+            wills: will::LocalWills::default(),
         }
     }
 
@@ -246,10 +246,10 @@ async fn clear_client_subscriptions<T: ClusterTransport + 'static>(
                 if result.is_ok() {
                     let broadcast = WildcardBroadcast::unsubscribe(topic, client_id);
                     let msg = ClusterMessage::WildcardBroadcast(broadcast);
-                    let _ = ctrl.transport().broadcast(msg).await;
+                    broadcast_or_warn(ctrl.transport(), msg).await;
                 }
             } else {
-                let _ = ctrl.stores_mut().topics.unsubscribe(topic, client_id);
+                unsubscribe_topic(ctrl, topic, client_id);
                 let is_response_topic = crate::cluster::is_response_topic(topic);
                 if !is_response_topic {
                     let broadcast = TopicSubscriptionBroadcast::unsubscribe(topic, client_id);
@@ -277,6 +277,28 @@ async fn clear_client_subscriptions<T: ClusterTransport + 'static>(
     }
 }
 
+async fn broadcast_or_warn<T: ClusterTransport>(transport: &T, message: ClusterMessage) {
+    if let Err(error) = transport.broadcast(message).await {
+        warn!(%error, "failed to broadcast to the cluster");
+    }
+}
+
+fn unsubscribe_topic<T: ClusterTransport + 'static>(
+    ctrl: &NodeController<T>,
+    topic: &str,
+    client_id: &str,
+) {
+    if let Err(error) = ctrl.stores().topics.unsubscribe(topic, client_id) {
+        debug!(topic, client_id, %error, "topic subscription already gone");
+    }
+}
+
+fn remove_session<T: ClusterTransport + 'static>(ctrl: &NodeController<T>, client_id: &str) {
+    if let Err(error) = ctrl.stores().remove_session_replicated(client_id) {
+        debug!(client_id, %error, "no local session to remove");
+    }
+}
+
 async fn handle_clean_session_cleanup<T: ClusterTransport + 'static>(
     ctrl: &mut NodeController<T>,
     client_id: &str,
@@ -289,7 +311,7 @@ async fn handle_clean_session_cleanup<T: ClusterTransport + 'static>(
                 "clean_session disconnect - clearing subscriptions"
             );
             clear_client_subscriptions(ctrl, client_id).await;
-            let _ = ctrl.stores_mut().remove_session_replicated(client_id);
+            remove_session(ctrl, client_id);
         } else {
             debug!(
                 client_id,

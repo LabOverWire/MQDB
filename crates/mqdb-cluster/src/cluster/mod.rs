@@ -95,11 +95,12 @@ pub use offset_store::{ConsumerOffset, OffsetStore, OffsetStoreError, offset_key
 pub use partition_storage::PartitionStorage;
 pub use protocol::{
     AckStatus, BatchReadRequest, BatchReadResponse, CatchupRequest, CatchupResponse, ForwardTarget,
-    ForwardedPublish, Heartbeat, JsonDbOp, JsonDbRequest, JsonDbResponse, Operation, QueryRequest,
-    QueryResponse, QueryStatus, ReplicationAck, ReplicationWrite, TopicSubscriptionBroadcast,
-    UniqueCommitRequest, UniqueCommitResponse, UniqueReassertRequest, UniqueReleaseRequest,
-    UniqueReleaseResponse, UniqueReplicateAck, UniqueReserveRequest, UniqueReserveResponse,
-    UniqueReserveStatus, UniqueSealRequest, UniqueSealResponse, WildcardBroadcast, WildcardOp,
+    ForwardedPublish, Heartbeat, JsonDbOp, JsonDbRequest, JsonDbResponse, Operation,
+    PublishProperties, QueryRequest, QueryResponse, QueryStatus, ReplicationAck, ReplicationWrite,
+    TopicSubscriptionBroadcast, UniqueCommitRequest, UniqueCommitResponse, UniqueReassertRequest,
+    UniqueReleaseRequest, UniqueReleaseResponse, UniqueReplicateAck, UniqueReserveRequest,
+    UniqueReserveResponse, UniqueReserveStatus, UniqueSealRequest, UniqueSealResponse,
+    WildcardBroadcast, WildcardOp,
 };
 pub use publish_router::{PublishRouteResult, PublishRouter, RoutingTarget, effective_qos};
 pub use qos2_store::{

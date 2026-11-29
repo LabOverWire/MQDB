@@ -6,7 +6,7 @@ use super::redial_backoff::RedialBackoff;
 use super::transport::{
     ClusterMessage, ClusterTransport, InboundMessage, RoutedPublish, TransportError,
 };
-use super::{NodeId, PartitionId};
+use super::{NodeId, PartitionId, PublishProperties};
 use quinn::{Connection, Endpoint, RecvStream, SendStream, ServerConfig, VarInt};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -72,7 +72,7 @@ pub struct LocalPublishRequest {
     pub qos: u8,
     pub kind: LocalPublishKind,
     pub user_properties: Vec<(String, String)>,
-    pub correlation_data: Option<Vec<u8>>,
+    pub properties: PublishProperties,
     pub order_key: Option<String>,
     pub share_groups: Option<Vec<String>>,
 }
@@ -670,7 +670,7 @@ impl ClusterTransport for QuicDirectTransport {
             qos,
             kind: LocalPublishKind::Plain,
             user_properties: Vec::new(),
-            correlation_data: None,
+            properties: PublishProperties::default(),
             order_key: None,
             share_groups: None,
         });
@@ -689,7 +689,7 @@ impl ClusterTransport for QuicDirectTransport {
             qos,
             kind: LocalPublishKind::Plain,
             user_properties,
-            correlation_data: None,
+            properties: PublishProperties::default(),
             order_key: None,
             share_groups: None,
         });
@@ -708,7 +708,10 @@ impl ClusterTransport for QuicDirectTransport {
             qos,
             kind: LocalPublishKind::Response,
             user_properties: Vec::new(),
-            correlation_data,
+            properties: PublishProperties {
+                correlation_data,
+                ..PublishProperties::default()
+            },
             order_key: None,
             share_groups: None,
         });
@@ -721,7 +724,7 @@ impl ClusterTransport for QuicDirectTransport {
             qos: publish.qos,
             kind: LocalPublishKind::Routed,
             user_properties: publish.user_properties,
-            correlation_data: None,
+            properties: publish.properties,
             order_key: publish.order_key,
             share_groups: publish.share_groups,
         });
@@ -734,7 +737,7 @@ impl ClusterTransport for QuicDirectTransport {
             qos: publish.qos,
             kind: LocalPublishKind::Routed,
             user_properties: publish.user_properties,
-            correlation_data: None,
+            properties: publish.properties,
             order_key: publish.order_key,
             share_groups: publish.share_groups,
         };
@@ -758,7 +761,7 @@ impl ClusterTransport for QuicDirectTransport {
             qos,
             kind: LocalPublishKind::Retained,
             user_properties: Vec::new(),
-            correlation_data: None,
+            properties: PublishProperties::default(),
             order_key: None,
             share_groups: None,
         });
@@ -771,7 +774,7 @@ impl ClusterTransport for QuicDirectTransport {
             qos: 0,
             kind: LocalPublishKind::RetainedRefresh,
             user_properties: Vec::new(),
-            correlation_data: None,
+            properties: PublishProperties::default(),
             order_key: None,
             share_groups: None,
         });
@@ -1441,7 +1444,7 @@ mod tests {
         let queued: Vec<(String, Option<Vec<u8>>)> = transport
             .local_publish_rx
             .drain()
-            .map(|request| (request.topic, request.correlation_data))
+            .map(|request| (request.topic, request.properties.correlation_data))
             .collect();
         assert_eq!(
             queued,

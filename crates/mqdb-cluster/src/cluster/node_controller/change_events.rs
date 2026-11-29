@@ -20,6 +20,7 @@ fn routed(record: ChangeEventRecord) -> RoutedPublish {
         user_properties: record.user_properties,
         order_key: Some(record.order_key),
         share_groups: None,
+        properties: crate::cluster::PublishProperties::default(),
     }
 }
 
@@ -240,13 +241,16 @@ impl<T: ClusterTransport> NodeController<T> {
         {
             return;
         }
-        let _ = self
+        if let Err(e) = self
             .transport
             .send(
                 from,
                 ClusterMessage::ChangeEventAck(ChangeEventMark::new(partition, id)),
             )
-            .await;
+            .await
+        {
+            tracing::warn!(to = from.get(), error = %e, "failed to ack change event");
+        }
     }
 
     pub(super) async fn handle_change_event_ack(&mut self, from: NodeId, mark: ChangeEventMark) {
@@ -280,8 +284,8 @@ impl<T: ClusterTransport> NodeController<T> {
             }
             let replicas: Vec<NodeId> = self.partition_map.replicas(partition).to_vec();
             for replica in replicas {
-                if self.heartbeat.delivers_acked_events(replica) {
-                    let _ = self
+                if self.heartbeat.delivers_acked_events(replica)
+                    && let Err(e) = self
                         .transport
                         .send(
                             replica,
@@ -289,7 +293,9 @@ impl<T: ClusterTransport> NodeController<T> {
                                 partition, through,
                             )),
                         )
-                        .await;
+                        .await
+                {
+                    tracing::warn!(to = replica.get(), error = %e, "failed to send change event prune");
                 }
             }
         }
@@ -413,10 +419,13 @@ impl<T: ClusterTransport> NodeController<T> {
                 }
             }
             other => {
-                let _ = self
+                if let Err(e) = self
                     .transport
                     .send(primary, ClusterMessage::WriteRequest(write))
-                    .await;
+                    .await
+                {
+                    tracing::warn!(to = primary.get(), error = %e, "failed to forward write to primary");
+                }
                 if let Some(record) = other {
                     self.deliver_change_event(routed(record)).await;
                 }

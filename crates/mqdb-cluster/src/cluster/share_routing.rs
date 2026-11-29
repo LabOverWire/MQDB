@@ -5,7 +5,7 @@ use super::{
     ForwardTarget, NodeId, SubscriberLocation, TopicIndex, WildcardStore, is_wildcard_pattern,
 };
 use mqtt5::broker::router::MessageRouter;
-use mqtt5::broker::storage::{DynamicStorage, StorageBackend};
+use mqtt5::broker::storage::{ClientSession, DynamicStorage, StorageBackend};
 use mqtt5::{parse_shared_subscription, topic_matches_filter};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
@@ -300,6 +300,17 @@ impl BrokerView {
             }
         }
         HeldShares { held, stale }
+    }
+
+    #[instrument(err, skip(self))]
+    pub(crate) async fn stored_session(
+        &self,
+        client_id: &str,
+    ) -> mqtt5::error::Result<Option<ClientSession>> {
+        match &self.storage {
+            Some(storage) => storage.get_session(client_id).await,
+            None => Ok(None),
+        }
     }
 
     #[instrument(err, skip(self))]
@@ -694,7 +705,7 @@ mod tests {
     async fn the_broker_view_counts_an_offline_member_only_while_its_session_keeps_the_subscription()
      {
         use mqtt5::QoS;
-        use mqtt5::broker::storage::{ClientSession, MemoryBackend, StoredSubscription};
+        use mqtt5::broker::storage::{MemoryBackend, StoredSubscription};
 
         let storage = Arc::new(DynamicStorage::Memory(MemoryBackend::new()));
         let mut kept = ClientSession::new("kept", true, Some(300));

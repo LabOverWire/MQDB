@@ -369,8 +369,10 @@ impl ClusteredAgent {
         });
 
         info!("waiting for broker ready signal");
-        let _ = ready_rx.changed().await;
-        info!("broker ready signal received");
+        match ready_rx.changed().await {
+            Ok(()) => info!("broker ready signal received"),
+            Err(e) => warn!(error = %e, "broker stopped before signalling ready"),
+        }
 
         let bridge_manager =
             if use_external_bridge_manager && let Some(executor) = &self.bridge_executor {
@@ -573,7 +575,9 @@ pub(super) async fn subscribe_admin_topics(
                     correlation_data: msg.properties.correlation_data.clone(),
                     payload: msg.payload.clone(),
                 };
-                let _ = tx.try_send(req);
+                if let Err(e) = tx.try_send(req) {
+                    warn!(topic = %e.into_inner().topic, "admin request queue unavailable, request dropped");
+                }
             })
             .await
             .map_err(|e| format!("failed to subscribe to {label}: {e}"))?;
