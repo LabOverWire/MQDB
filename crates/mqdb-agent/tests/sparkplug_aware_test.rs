@@ -1,43 +1,25 @@
 // Copyright 2025-2026 LabOverWire. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-mod common;
+mod running_agent;
 
-use common::next_test_port;
 use mqdb_agent::{Database, MqdbAgent};
 use mqtt5::client::MqttClient;
 use mqtt5::types::PublishOptions;
-use std::net::SocketAddr;
+use running_agent::RunningAgent;
 use std::time::Duration;
 use tempfile::TempDir;
 
 const NODE_BIRTH_TOPIC: &str = "$sparkplug/certificates/spBv1.0/plant/NBIRTH/edge-1";
 const DEVICE_BIRTH_TOPIC: &str = "$sparkplug/certificates/spBv1.0/plant/DBIRTH/edge-1/press-4";
 
-async fn start_agent(port: u16, sparkplug_aware: bool) -> (TempDir, tokio::task::JoinHandle<()>) {
+async fn start_agent(sparkplug_aware: bool) -> RunningAgent {
     let tmp = TempDir::new().unwrap();
     let db = Database::open(tmp.path()).await.unwrap();
-    let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
     let agent = MqdbAgent::new(db)
-        .with_bind_address(addr)
         .with_anonymous(true)
         .with_sparkplug_aware(sparkplug_aware);
-    let (handle, ready_rx, _shutdown) = agent.start().await.unwrap();
-    wait_until_ready(ready_rx).await;
-    (tmp, handle)
-}
-
-async fn wait_until_ready(mut ready_rx: tokio::sync::watch::Receiver<bool>) {
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while !*ready_rx.borrow() {
-            ready_rx
-                .changed()
-                .await
-                .expect("the agent stopped before it became ready");
-        }
-    })
-    .await
-    .expect("agent did not become ready");
+    RunningAgent::start(agent, tmp).await
 }
 
 async fn connect(port: u16, client_id: &str) -> MqttClient {
@@ -68,7 +50,9 @@ async fn watch_stored_births(
     let host = connect(port, client_id).await;
     let (tx, rx) = flume::unbounded();
     host.subscribe("$sparkplug/certificates/#", move |msg| {
-        let _ = tx.try_send((msg.topic.to_string(), msg.payload.to_vec(), msg.retain));
+        if let Err(e) = tx.try_send((msg.topic.to_string(), msg.payload.to_vec(), msg.retain)) {
+            tracing::warn!(error = %e, "test subscriber could not queue a message");
+        }
     })
     .await
     .expect("a host application must be allowed to subscribe to certificates");
@@ -124,8 +108,8 @@ async fn wait_until_stored(port: u16, topic: &str, payload: &[u8]) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn births_are_retained_on_certificate_topics() {
-    let port = next_test_port();
-    let (_tmp, agent_handle) = start_agent(port, true).await;
+    let agent = start_agent(true).await;
+    let port = agent.port;
 
     let edge = connect(port, "edge-1").await;
     let node_birth = [0x08, 0x00, 0xff, 0x12, 0x03];
@@ -151,13 +135,13 @@ async fn births_are_retained_on_certificate_topics() {
 
     host.disconnect().await.unwrap();
     edge.disconnect().await.unwrap();
-    agent_handle.abort();
+    agent.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_latest_birth_replaces_the_stored_certificate() {
-    let port = next_test_port();
-    let (_tmp, agent_handle) = start_agent(port, true).await;
+    let agent = start_agent(true).await;
+    let port = agent.port;
 
     let edge = connect(port, "edge-1").await;
     publish_birth(&edge, "spBv1.0/plant/NBIRTH/edge-1", b"bdseq-0").await;
@@ -174,13 +158,13 @@ async fn the_latest_birth_replaces_the_stored_certificate() {
 
     host.disconnect().await.unwrap();
     edge.disconnect().await.unwrap();
-    agent_handle.abort();
+    agent.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn data_and_death_messages_are_not_stored() {
-    let port = next_test_port();
-    let (_tmp, agent_handle) = start_agent(port, true).await;
+    let agent = start_agent(true).await;
+    let port = agent.port;
     let (host, rx) = watch_stored_births(port, "scada-host").await;
 
     let edge = connect(port, "edge-1").await;
@@ -204,13 +188,13 @@ async fn data_and_death_messages_are_not_stored() {
 
     host.disconnect().await.unwrap();
     edge.disconnect().await.unwrap();
-    agent_handle.abort();
+    agent.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn clients_cannot_forge_certificates() {
-    let port = next_test_port();
-    let (_tmp, agent_handle) = start_agent(port, true).await;
+    let agent = start_agent(true).await;
+    let port = agent.port;
 
     let attacker = connect(port, "attacker").await;
     let options = PublishOptions {
@@ -247,13 +231,13 @@ async fn clients_cannot_forge_certificates() {
     host.disconnect().await.unwrap();
     edge.disconnect().await.unwrap();
     attacker.disconnect().await.unwrap();
-    agent_handle.abort();
+    agent.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_node_rebirth_clears_certificates_of_devices_it_no_longer_has() {
-    let port = next_test_port();
-    let (_tmp, agent_handle) = start_agent(port, true).await;
+    let agent = start_agent(true).await;
+    let port = agent.port;
     let removed_device = "$sparkplug/certificates/spBv1.0/plant/DBIRTH/edge-1/press-9";
 
     let edge = connect(port, "edge-1").await;
@@ -282,13 +266,13 @@ async fn a_node_rebirth_clears_certificates_of_devices_it_no_longer_has() {
 
     host.disconnect().await.unwrap();
     edge.disconnect().await.unwrap();
-    agent_handle.abort();
+    agent.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_certificate_namespace_stays_open_when_the_feature_is_off() {
-    let port = next_test_port();
-    let (_tmp, agent_handle) = start_agent(port, false).await;
+    let agent = start_agent(false).await;
+    let port = agent.port;
 
     let bridge = connect(port, "external-aware-bridge").await;
     publish_birth(&bridge, "spBv1.0/plant/NBIRTH/edge-2", b"unstored-birth").await;
@@ -318,7 +302,7 @@ async fn the_certificate_namespace_stays_open_when_the_feature_is_off() {
 
     host.disconnect().await.unwrap();
     bridge.disconnect().await.unwrap();
-    agent_handle.abort();
+    agent.stop().await;
 }
 
 struct Account {
@@ -370,16 +354,13 @@ async fn a_restrictive_acl_does_not_stop_certificates() {
     )
     .unwrap();
 
-    let port = next_test_port();
     let db = Database::open(tmp.path().join("db")).await.unwrap();
-    let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
     let agent = MqdbAgent::new(db)
-        .with_bind_address(addr)
         .with_password_file(password_file)
         .with_acl_file(acl_file)
         .with_sparkplug_aware(true);
-    let (agent_handle, ready_rx, _shutdown) = agent.start().await.unwrap();
-    wait_until_ready(ready_rx).await;
+    let agent = RunningAgent::start(agent, tmp).await;
+    let port = agent.port;
 
     let edge = edge_account.connect(port).await;
     publish_birth(&edge, "spBv1.0/plant/NBIRTH/edge-1", b"acl-birth").await;
@@ -387,7 +368,9 @@ async fn a_restrictive_acl_does_not_stop_certificates() {
     let host = host_account.connect(port).await;
     let (tx, rx) = flume::unbounded();
     host.subscribe("$sparkplug/certificates/#", move |msg| {
-        let _ = tx.try_send((msg.topic.to_string(), msg.payload.to_vec(), msg.retain));
+        if let Err(e) = tx.try_send((msg.topic.to_string(), msg.payload.to_vec(), msg.retain)) {
+            tracing::warn!(error = %e, "test subscriber could not queue a message");
+        }
     })
     .await
     .unwrap();
@@ -401,5 +384,5 @@ async fn a_restrictive_acl_does_not_stop_certificates() {
 
     host.disconnect().await.unwrap();
     edge.disconnect().await.unwrap();
-    agent_handle.abort();
+    agent.stop().await;
 }

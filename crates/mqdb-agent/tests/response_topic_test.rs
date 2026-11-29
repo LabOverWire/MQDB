@@ -1,10 +1,8 @@
 // Copyright 2025-2026 LabOverWire. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-mod common;
 mod running_agent;
 
-use common::next_test_port;
 use mqdb_agent::{Database, MqdbAgent};
 use mqdb_core::types::OwnershipConfig;
 use mqtt5::broker::PasswordAuthProvider;
@@ -64,7 +62,9 @@ async fn request(client: &MqttClient, topic: &str, payload: &Value) -> Value {
     let (tx, rx) = flume::bounded::<Vec<u8>>(1);
     client
         .subscribe(&response_topic, move |msg| {
-            let _ = tx.try_send(msg.payload.clone());
+            if let Err(e) = tx.try_send(msg.payload.clone()) {
+                tracing::warn!(error = %e, "test subscriber could not queue a message");
+            }
         })
         .await
         .unwrap();
@@ -100,14 +100,16 @@ async fn start_agent(users: &[&User]) -> RunningAgent {
                 .unwrap()
                 .with_admin_users(admins),
         );
-    RunningAgent::start(agent, next_test_port(), tmp).await
+    RunningAgent::start(agent, tmp).await
 }
 
 async fn watch(client: &MqttClient, topic: &str) -> flume::Receiver<Vec<u8>> {
     let (tx, rx) = flume::unbounded();
     client
         .subscribe(topic, move |msg| {
-            let _ = tx.try_send(msg.payload.clone());
+            if let Err(e) = tx.try_send(msg.payload.clone()) {
+                tracing::warn!(error = %e, "test subscriber could not queue a message");
+            }
         })
         .await
         .unwrap();

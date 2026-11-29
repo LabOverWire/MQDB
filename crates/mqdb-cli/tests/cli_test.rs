@@ -1,11 +1,9 @@
 // Copyright 2027 LabOverWire. All rights reserved.
 // SPDX-License-Identifier: AGPL-3.0-only
 
-mod common;
 #[path = "../../mqdb-agent/tests/running_agent/mod.rs"]
 mod running_agent;
 
-use common::next_test_port;
 use mqdb_agent::{Database, MqdbAgent};
 use running_agent::RunningAgent;
 use serde_json::Value;
@@ -21,19 +19,19 @@ async fn open_db() -> (TempDir, Database) {
     (dir, db)
 }
 
-async fn start_agent_background(port: u16) -> RunningAgent {
+async fn start_agent_background() -> RunningAgent {
     let (dir, db) = open_db().await;
-    RunningAgent::start(MqdbAgent::new(db).with_anonymous(true), port, dir).await
+    RunningAgent::start(MqdbAgent::new(db).with_anonymous(true), dir).await
 }
 
-async fn start_agent_with_ownership(port: u16, passwd: &std::path::Path) -> RunningAgent {
+async fn start_agent_with_ownership(passwd: &std::path::Path) -> RunningAgent {
     let (dir, db) = open_db().await;
     let ownership = mqdb_core::types::OwnershipConfig::parse("diagrams=userId")
         .expect("valid ownership config");
     let agent = MqdbAgent::new(db)
         .with_password_file(passwd.to_path_buf())
         .with_ownership_config(ownership);
-    RunningAgent::start(agent, port, dir).await
+    RunningAgent::start(agent, dir).await
 }
 
 fn mqdb_bin() -> String {
@@ -65,7 +63,6 @@ fn parse_json(stdout: &str, stderr: &str) -> Value {
 
 #[tokio::test]
 async fn test_cli_share_lifecycle() {
-    let port = next_test_port();
     let pw_dir = TempDir::new().expect("password file dir");
     let pw_path = pw_dir.path().join("passwd");
     let pw_str = pw_path.to_str().expect("utf-8 password file path");
@@ -73,8 +70,8 @@ async fn test_cli_share_lifecycle() {
         let (added, out, err) = run_mqdb(&["passwd", user, "-b", pass, "-f", pw_str]).await;
         assert!(added, "passwd {user} should succeed: {out}{err}");
     }
-    let agent = start_agent_with_ownership(port, &pw_path).await;
-    let broker = format!("127.0.0.1:{port}");
+    let agent = start_agent_with_ownership(&pw_path).await;
+    let broker = format!("127.0.0.1:{}", agent.port);
 
     let (created, create_out, create_err) = run_mqdb(&[
         "create",
@@ -183,8 +180,8 @@ async fn test_cli_share_lifecycle() {
 
 #[tokio::test]
 async fn test_cli_create_and_read() {
-    let port = next_test_port();
-    let agent = start_agent_background(port).await;
+    let agent = start_agent_background().await;
+    let port = agent.port;
 
     let (success, stdout, stderr) = run_mqdb(&[
         "create",
@@ -232,8 +229,8 @@ async fn test_cli_create_and_read() {
 
 #[tokio::test]
 async fn test_cli_list() {
-    let port = next_test_port();
-    let agent = start_agent_background(port).await;
+    let agent = start_agent_background().await;
+    let port = agent.port;
 
     for i in 1..=3 {
         let data = format!(r#"{{"name":"User{i}","status":"active"}}"#);
@@ -271,8 +268,8 @@ async fn test_cli_list() {
 
 #[tokio::test]
 async fn test_cli_update_and_delete() {
-    let port = next_test_port();
-    let agent = start_agent_background(port).await;
+    let agent = start_agent_background().await;
+    let port = agent.port;
 
     let (success, stdout, stderr) = run_mqdb(&[
         "create",
@@ -358,7 +355,9 @@ async fn test_cli_connect_timeout_against_silent_listener() {
     let (accepted_tx, accepted_rx) = mpsc::channel();
     std::thread::spawn(move || {
         if let Ok((stream, _)) = listener.accept() {
-            accepted_tx.send(Instant::now()).ok();
+            accepted_tx
+                .send(Instant::now())
+                .expect("the test waits for the accept time");
             std::thread::sleep(silent_hold);
             drop(stream);
         }
@@ -413,8 +412,8 @@ async fn test_cli_connect_timeout_against_silent_listener() {
 
 #[tokio::test]
 async fn test_cli_bench_db() {
-    let port = next_test_port();
-    let agent = start_agent_background(port).await;
+    let agent = start_agent_background().await;
+    let port = agent.port;
 
     let (success, stdout, stderr) = run_mqdb(&[
         "bench",

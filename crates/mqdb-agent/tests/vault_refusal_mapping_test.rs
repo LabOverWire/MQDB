@@ -1,10 +1,8 @@
 // Copyright 2025-2026 LabOverWire. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-mod common;
 mod running_agent;
 
-use common::next_test_port;
 use mqdb_agent::vault_backend::{
     DbAccess, EncryptRequestOutput, NoopVaultBackend, VaultAdminOutcome, VaultBackend, VaultError,
     VaultFuture, VaultResult,
@@ -142,7 +140,7 @@ async fn a_vault_refusal_reaches_the_mqtt_client_as_forbidden_with_its_message()
         .with_vault_backend(Arc::new(RefusingVault {
             inner: NoopVaultBackend,
         }));
-    let running = RunningAgent::start(agent, next_test_port(), tmp).await;
+    let running = RunningAgent::start(agent, tmp).await;
 
     let client = MqttClient::new("vault-refusal-client");
     client
@@ -152,7 +150,9 @@ async fn a_vault_refusal_reaches_the_mqtt_client_as_forbidden_with_its_message()
     let (tx, rx) = flume::bounded::<Vec<u8>>(1);
     client
         .subscribe("resp/vault-refusal", move |msg| {
-            let _ = tx.try_send(msg.payload.clone());
+            if let Err(e) = tx.try_send(msg.payload.clone()) {
+                tracing::warn!(error = %e, "test subscriber could not queue a message");
+            }
         })
         .await
         .unwrap();

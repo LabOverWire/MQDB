@@ -1,10 +1,8 @@
 // Copyright 2025-2026 LabOverWire. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-mod common;
 mod running_agent;
 
-use common::next_test_port;
 use mqdb_agent::{Database, MqdbAgent};
 use mqtt5::MqttError;
 use mqtt5::broker::PasswordAuthProvider;
@@ -46,10 +44,7 @@ async fn start_agent(jwt: bool) -> (RunningAgent, String) {
     } else {
         agent
     };
-    (
-        RunningAgent::start(agent, next_test_port(), dir).await,
-        password,
-    )
+    (RunningAgent::start(agent, dir).await, password)
 }
 
 async fn login(agent: &RunningAgent, password: &str) -> Result<(), MqttError> {

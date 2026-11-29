@@ -1,7 +1,7 @@
 // Copyright 2025-2026 LabOverWire. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use mqdb_agent::MqdbAgent;
+use mqdb_agent::{MqdbAgent, StartedAgent};
 use std::net::SocketAddr;
 use std::time::Duration;
 use tempfile::TempDir;
@@ -19,23 +19,30 @@ pub struct RunningAgent {
 }
 
 impl RunningAgent {
-    pub async fn launch(agent: MqdbAgent, port: u16, dir: TempDir) -> Self {
-        let (handle, ready, shutdown) = agent
-            .with_bind_address(SocketAddr::from(([127, 0, 0, 1], port)))
-            .start()
+    pub async fn launch(agent: MqdbAgent, dir: TempDir) -> Self {
+        let StartedAgent {
+            task,
+            ready,
+            shutdown,
+            mqtt_addr,
+            ..
+        } = agent
+            .with_bind_address(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .start_bound()
             .await
-            .unwrap_or_else(|e| panic!("the agent on port {port} failed to start: {e}"));
+            .unwrap_or_else(|e| panic!("the agent failed to start: {e}"));
         Self {
-            port,
-            handle,
+            port: mqtt_addr.port(),
+            handle: task,
             ready,
             shutdown,
             dir,
         }
     }
 
-    pub async fn start(agent: MqdbAgent, port: u16, dir: TempDir) -> Self {
-        let mut running = Self::launch(agent, port, dir).await;
+    pub async fn start(agent: MqdbAgent, dir: TempDir) -> Self {
+        let mut running = Self::launch(agent, dir).await;
+        let port = running.port;
         tokio::time::timeout(AGENT_TIMEOUT, running.ready.wait_for(|ready| *ready))
             .await
             .unwrap_or_else(|_| panic!("the agent on port {port} did not become ready in time"))

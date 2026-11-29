@@ -3,6 +3,9 @@
 
 #![cfg(feature = "cluster")]
 
+mod common;
+
+use common::free_port_block;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output};
 use tempfile::TempDir;
@@ -50,9 +53,10 @@ impl StandInNode {
 
 impl Drop for StandInNode {
     fn drop(&mut self) {
-        if let Ok(None) = self.child.try_wait() {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
+        if let Ok(None) = self.child.try_wait()
+            && let Err(e) = self.child.kill().and_then(|()| self.child.wait())
+        {
+            tracing::warn!(pid = self.child.id(), error = %e, "stop the stand-in node");
         }
     }
 }
@@ -133,6 +137,8 @@ fn dev_start_cluster_numbers_nodes_from_the_base_port_and_records_their_pids() {
     let dir = TempDir::new().expect("temp dir");
     let prefix = dir.path().join("e2e");
     let prefix_arg = prefix.display().to_string();
+    let block = free_port_block(2);
+    let base_port = block.port.to_string();
 
     let output = mqdb_command(&[
         "dev",
@@ -140,7 +146,7 @@ fn dev_start_cluster_numbers_nodes_from_the_base_port_and_records_their_pids() {
         "--nodes",
         "2",
         "--base-port",
-        "32040",
+        &base_port,
         "--no-quic",
         "--db-prefix",
         &prefix_arg,
@@ -158,8 +164,14 @@ fn dev_start_cluster_numbers_nodes_from_the_base_port_and_records_their_pids() {
         "dev start-cluster must succeed: {stdout} {}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert!(stdout.contains("Starting node 1 on port 32040"), "{stdout}");
-    assert!(stdout.contains("Starting node 2 on port 32041"), "{stdout}");
+    assert!(
+        stdout.contains(&format!("Starting node 1 on port {}", block.port)),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(&format!("Starting node 2 on port {}", block.port + 1)),
+        "{stdout}"
+    );
     assert!(
         killed.status.success(),
         "dev kill --db-prefix must succeed: {}",
@@ -355,7 +367,8 @@ fn dev_start_cluster_spawns_nothing_when_it_cannot_record_the_pid() {
     let node_dir = prefix.with_file_name("e2e-1");
     std::fs::create_dir_all(node_dir.join("mqdb.pid").join("blocker")).expect("block the pid file");
 
-    let output = start_one_node(&prefix.display().to_string(), "32056");
+    let block = free_port_block(1);
+    let output = start_one_node(&prefix.display().to_string(), block.port);
 
     assert!(!output.status.success(), "{}", output_text(&output));
     assert!(
@@ -372,7 +385,8 @@ fn dev_start_cluster_leaves_no_pid_file_when_it_cannot_open_the_log() {
     let node_dir = prefix.with_file_name("e2e-1");
     std::fs::create_dir_all(node_dir.join("mqdb.log").join("blocker")).expect("block the log");
 
-    let output = start_one_node(&prefix.display().to_string(), "32060");
+    let block = free_port_block(1);
+    let output = start_one_node(&prefix.display().to_string(), block.port);
 
     assert!(!output.status.success(), "{}", output_text(&output));
     assert!(
@@ -394,7 +408,8 @@ fn dev_start_cluster_reports_a_stale_passwd_it_cannot_remove() {
     std::fs::create_dir_all(prefix.with_file_name("e2e-passwd").join("blocker"))
         .expect("block the passwd file");
 
-    let output = start_one_node(&prefix.display().to_string(), "32058");
+    let block = free_port_block(1);
+    let output = start_one_node(&prefix.display().to_string(), block.port);
 
     assert!(!output.status.success(), "{}", output_text(&output));
     assert!(
@@ -458,7 +473,10 @@ fn dev_logs_follow_with_a_pattern_leaves_no_tail_behind() {
     let leftover_tails = String::from_utf8_lossy(&tails.stdout).trim().to_string();
     let followed = std::fs::read_to_string(&matched).unwrap_or_default();
     for pid in leftover_tails.lines() {
-        let _ = Command::new("kill").arg(pid).status();
+        let killed = Command::new("kill").arg(pid).status();
+        if !killed.as_ref().is_ok_and(std::process::ExitStatus::success) {
+            tracing::warn!(pid, ?killed, "stop a leftover tail");
+        }
     }
     assert!(
         leftover_tails.is_empty(),
@@ -563,14 +581,14 @@ fn tool_dir(dir: &Path, tools: &[(&str, &str)]) -> PathBuf {
     bin
 }
 
-fn start_one_node(prefix_arg: &str, base_port: &str) -> Output {
+fn start_one_node(prefix_arg: &str, base_port: u16) -> Output {
     mqdb_command(&[
         "dev",
         "start-cluster",
         "--nodes",
         "1",
         "--base-port",
-        base_port,
+        &base_port.to_string(),
         "--no-quic",
         "--db-prefix",
         prefix_arg,
@@ -675,7 +693,8 @@ fn dev_start_cluster_refuses_while_a_recorded_node_runs() {
     let log = prefix.with_file_name("e2e-1").join("mqdb.log");
     std::fs::write(&log, "running node log\n").expect("write the node log");
 
-    let output = start_one_node(&prefix.display().to_string(), "32050");
+    let block = free_port_block(1);
+    let output = start_one_node(&prefix.display().to_string(), block.port);
 
     assert!(
         !output.status.success(),
@@ -697,7 +716,8 @@ fn dev_start_cluster_treats_a_trailing_slash_as_the_same_prefix() {
     let dir = TempDir::new().expect("temp dir");
     let prefix = dir.path().join("foo");
 
-    let output = start_one_node(&format!("{}/", prefix.display()), "32052");
+    let block = free_port_block(1);
+    let output = start_one_node(&format!("{}/", prefix.display()), block.port);
     let killed = kill_cluster(&prefix);
 
     assert!(output.status.success(), "{}", output_text(&output));
@@ -747,7 +767,8 @@ fn dev_start_cluster_without_clean_refuses_a_running_node_without_waiting() {
     let node = StandInNode::spawn(&prefix.with_file_name("e2e-1"));
     write_pid_file(&prefix, 1, node.pid());
 
-    let output = start_one_node(&prefix.display().to_string(), "32054");
+    let block = free_port_block(1);
+    let output = start_one_node(&prefix.display().to_string(), block.port);
 
     assert!(!output.status.success(), "{}", output_text(&output));
     assert!(
@@ -782,8 +803,13 @@ impl Drop for ProcessGroup {
     fn drop(&mut self) {
         if let Ok(None) = self.child.try_wait() {
             let group = format!("-{}", self.child.id());
-            let _ = Command::new("kill").args(["--", &group]).status();
-            let _ = self.child.wait();
+            let killed = Command::new("kill").args(["--", &group]).status();
+            if !killed.as_ref().is_ok_and(std::process::ExitStatus::success) {
+                tracing::warn!(group, ?killed, "stop the process group");
+            }
+            if let Err(e) = self.child.wait() {
+                tracing::warn!(group, error = %e, "reap the process group leader");
+            }
         }
     }
 }
@@ -841,6 +867,8 @@ fn dev_logs_follow_tails_every_node_of_the_prefix() {
 fn dev_start_cluster_leaves_no_pid_file_for_a_node_it_could_not_spawn() {
     let dir = TempDir::new().expect("temp dir");
     let prefix = dir.path().join("e2e");
+    let block = free_port_block(2);
+    let base_port = block.port.to_string();
     let linked_exe = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
         .join(format!("mqdb-spawn-failure-{}", std::process::id()));
     std::fs::hard_link(env!("CARGO_BIN_EXE_mqdb"), &linked_exe).expect("link the mqdb binary");
@@ -851,7 +879,7 @@ fn dev_start_cluster_leaves_no_pid_file_for_a_node_it_could_not_spawn() {
             "--nodes",
             "2",
             "--base-port",
-            "32060",
+            &base_port,
             "--no-quic",
             "--db-prefix",
             &prefix.display().to_string(),
@@ -1058,7 +1086,8 @@ fn dev_start_cluster_keeps_a_passwd_file_a_running_node_uses() {
         ],
     );
 
-    let output = start_one_node(&prefix.display().to_string(), "32062");
+    let block = free_port_block(1);
+    let output = start_one_node(&prefix.display().to_string(), block.port);
 
     assert!(
         !output.status.success(),
