@@ -493,6 +493,7 @@ impl<T: ClusterTransport + 'static> ClusterEventHandler<T> {
             return;
         };
         drop(ctrl);
+        let will = will.filter(|will| will.is_for(&lwt_data.topic, &lwt_data.payload));
 
         Self::forward_publish_to_remotes(
             &lwt_data.transport,

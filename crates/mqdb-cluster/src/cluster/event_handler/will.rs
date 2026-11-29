@@ -12,14 +12,23 @@ const CLIENT_ID_PROPERTY: &str = "x-mqtt-client-id";
 
 #[derive(Debug, Clone)]
 pub(super) struct ConnectedWill {
+    topic: String,
+    payload: Vec<u8>,
     properties: WillProperties,
 }
 
 impl ConnectedWill {
     pub(super) fn from_session(session: &ClientSession) -> Option<Self> {
+        let will = session.will_message.as_ref()?;
         Some(Self {
-            properties: session.will_message.as_ref()?.properties.clone(),
+            topic: will.topic.clone(),
+            payload: will.payload.clone(),
+            properties: will.properties.clone(),
         })
+    }
+
+    pub(super) fn is_for(&self, topic: &str, payload: &[u8]) -> bool {
+        self.topic == topic && self.payload == payload
     }
 
     pub(super) fn publish_properties(&self) -> PublishProperties {
@@ -388,6 +397,47 @@ mod takeover_race {
                 false,
                 Some("ct-w1".to_string()),
                 Some("ct-w2".to_string())
+            )
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_will_replaced_by_a_reconnect_is_forwarded_without_the_old_properties() {
+        let (handler, outbox, storage) = setup();
+        store(&storage, "w1").await;
+        handler.on_client_connect(connect_event("w1")).await;
+
+        let guard = handler.controller.write().await;
+        let mut old = handler.on_client_disconnect(drop_event());
+        let old_done = poll_once(&mut old).await;
+        store(&storage, "w2").await;
+        let mut new = handler.on_client_connect(connect_event("w2"));
+        let new_done = poll_once(&mut new).await;
+        drop(guard);
+        let mut done = (false, false);
+        for _ in 0..64 {
+            if !done.0 {
+                done.0 = poll_once(&mut new).await;
+            }
+            if !done.1 {
+                done.1 = poll_once(&mut old).await;
+            }
+            tokio::task::yield_now().await;
+        }
+
+        let sent = forwarded(&outbox).first().map(|f| {
+            (
+                String::from_utf8_lossy(&f.payload).to_string(),
+                f.properties().and_then(|p| p.content_type.clone()),
+            )
+        });
+        assert_eq!(
+            (old_done, new_done, done, sent),
+            (
+                false,
+                false,
+                (true, true),
+                Some(("payload-w2".to_string(), None))
             )
         );
     }
