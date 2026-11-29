@@ -1,31 +1,35 @@
 #![cfg(feature = "cluster")]
 
+mod common;
+
+use common::free_port_block;
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
-const PORT: u16 = 32094;
-
 struct Guard(Child);
 
 impl Drop for Guard {
     fn drop(&mut self) {
-        if let Ok(None) = self.0.try_wait() {
-            self.0.kill().expect("kill the stand-in");
-            self.0.wait().expect("reap the stand-in");
+        if let Ok(None) = self.0.try_wait()
+            && let Err(e) = self.0.kill().and_then(|()| self.0.wait().map(drop))
+        {
+            tracing::warn!(pid = self.0.id(), error = %e, "stop the stand-in");
         }
     }
 }
 
 #[test]
 fn a_leftover_suite_node_is_reported_as_in_use_not_as_a_busy_port() {
+    let block = free_port_block(1);
+    let port = block.port;
     let dir = TempDir::new().expect("temp dir");
     let prefix = dir.path().join("e2e");
-    let node_dir = dir.path().join(format!("e2e-own-{PORT}-1"));
+    let node_dir = dir.path().join(format!("e2e-own-{port}-1"));
     std::fs::create_dir_all(&node_dir).expect("node dir");
     let code = format!(
-        "import socket,time; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind((\"127.0.0.1\", {PORT})); s.listen(); time.sleep(60)"
+        "import socket,time; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind((\"127.0.0.1\", {port})); s.listen(); time.sleep(60)"
     );
     let node = Guard(
         Command::new("python3")
@@ -34,12 +38,12 @@ fn a_leftover_suite_node_is_reported_as_in_use_not_as_a_busy_port() {
             .spawn()
             .expect("spawn the stand-in node"),
     );
-    let local = SocketAddr::from((Ipv4Addr::LOCALHOST, PORT));
+    let local = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
     let deadline = Instant::now() + Duration::from_secs(10);
     while TcpStream::connect_timeout(&local, Duration::from_millis(200)).is_err() {
         assert!(
             Instant::now() < deadline,
-            "the stand-in never listened on {PORT}"
+            "the stand-in never listened on {port}"
         );
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -52,7 +56,7 @@ fn a_leftover_suite_node_is_reported_as_in_use_not_as_a_busy_port() {
             "--nodes",
             "1",
             "--base-port",
-            &PORT.to_string(),
+            &port.to_string(),
             "--db-prefix",
             &prefix.display().to_string(),
         ])

@@ -1,11 +1,12 @@
 #![cfg(feature = "cluster")]
 
+mod common;
+
+use common::free_port_block;
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
-
-const PORT: u16 = 32070;
 
 struct Guard(Child);
 
@@ -16,9 +17,10 @@ impl Drop for Guard {
             while Instant::now() < deadline && matches!(self.0.try_wait(), Ok(None)) {
                 std::thread::sleep(Duration::from_millis(100));
             }
-            if let Ok(None) = self.0.try_wait() {
-                self.0.kill().expect("kill the stand-in");
-                self.0.wait().expect("reap the stand-in");
+            if let Ok(None) = self.0.try_wait()
+                && let Err(e) = self.0.kill().and_then(|()| self.0.wait().map(drop))
+            {
+                tracing::warn!(pid = self.0.id(), error = %e, "stop the stand-in");
             }
         }
     }
@@ -26,12 +28,14 @@ impl Drop for Guard {
 
 #[test]
 fn start_cluster_clean_waits_for_a_stopping_node_before_refusing_its_port() {
+    let block = free_port_block(1);
+    let port = block.port;
     let dir = TempDir::new().expect("temp dir");
     let prefix = dir.path().join("e2e");
     let node_dir = prefix.with_file_name("e2e-1");
     std::fs::create_dir_all(&node_dir).expect("node dir");
     let listener = format!(
-        "python3 -c 'import socket,time; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind((\"127.0.0.1\", {PORT})); s.listen(); time.sleep(30)' & L=$!; trap 'sleep 3; kill $L; wait $L; exit 0' TERM; touch \"$4/trap-set\"; while :; do sleep 1; done"
+        "python3 -c 'import socket,time; s=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1); s.bind((\"127.0.0.1\", {port})); s.listen(); time.sleep(30)' & L=$!; trap 'sleep 3; kill $L; wait $L; exit 0' TERM; touch \"$4/trap-set\"; while :; do sleep 1; done"
     );
     let node = Guard(
         Command::new("sh")
@@ -41,14 +45,14 @@ fn start_cluster_clean_waits_for_a_stopping_node_before_refusing_its_port() {
             .expect("spawn the stand-in node"),
     );
     std::fs::write(node_dir.join("mqdb.pid"), node.0.id().to_string()).expect("pid file");
-    let local = SocketAddr::from((Ipv4Addr::LOCALHOST, PORT));
+    let local = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
     let deadline = Instant::now() + Duration::from_secs(10);
     while !(node_dir.join("trap-set").exists()
         && TcpStream::connect_timeout(&local, Duration::from_millis(200)).is_ok())
     {
         assert!(
             Instant::now() < deadline,
-            "the stand-in never listened on {PORT}"
+            "the stand-in never listened on {port}"
         );
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -66,7 +70,7 @@ fn start_cluster_clean_waits_for_a_stopping_node_before_refusing_its_port() {
             "1",
             "--clean",
             "--base-port",
-            &PORT.to_string(),
+            &port.to_string(),
             "--no-quic",
             "--db-prefix",
             &prefix.display().to_string(),
