@@ -1806,16 +1806,23 @@ impl<T: ClusterTransport> NodeController<T> {
         request: &JsonDbRequest,
         from: NodeId,
     ) -> (Vec<u8>, Option<super::PendingConstraintWork>) {
-        let mut data: serde_json::Value = match serde_json::from_slice(payload) {
+        let parsed: serde_json::Value = match serde_json::from_slice(payload) {
             Ok(v) => v,
             Err(_) => return (Self::json_error(400, "invalid JSON payload"), None),
         };
 
-        if let Some(message) = super::db::refused_create_message(entity, &data) {
+        if let Some(message) = super::db::refused_create_message(entity, &parsed) {
             return (Self::json_error(400, &message), None);
         }
 
-        Self::apply_ttl_expiry(&mut data);
+        let mut data =
+            match mqdb_core::ttl::resolve_ttl_expiry(parsed, std::time::SystemTime::now()) {
+                Ok(v) => v,
+                Err(e) => {
+                    tracing::error!(error = %e, "internal error in client request");
+                    return (Self::json_error(500, "internal error"), None);
+                }
+            };
 
         if let serde_json::Value::Object(ref mut obj) = data {
             obj.remove("_version");
@@ -1997,22 +2004,6 @@ impl<T: ClusterTransport> NodeController<T> {
         };
 
         (result, None)
-    }
-
-    pub(crate) fn apply_ttl_expiry(data: &mut serde_json::Value) {
-        if let serde_json::Value::Object(obj) = data
-            && let Some(ttl_secs) = obj.get("ttl_secs").and_then(serde_json::Value::as_u64)
-        {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs());
-            let expires_at = now.saturating_add(ttl_secs);
-            obj.insert(
-                "_expires_at".to_string(),
-                serde_json::Value::Number(expires_at.into()),
-            );
-            obj.remove("ttl_secs");
-        }
     }
 
     async fn reserve_unique_local(
