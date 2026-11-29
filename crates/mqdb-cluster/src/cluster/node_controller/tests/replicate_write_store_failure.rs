@@ -247,44 +247,56 @@ async fn an_ack_for_one_partition_does_not_complete_another_partitions_quorum() 
     );
 }
 
-async fn session_after_a_refusal_then_an_ok(
-    refusal: impl Fn(PartitionId, Epoch) -> crate::cluster::protocol::ReplicationAck,
-) -> Option<QuorumResult> {
+async fn sessions_after_refusing_the_older_one(
+    refusal: impl Fn(PartitionId, Epoch, u64) -> crate::cluster::protocol::ReplicationAck,
+) -> (Option<QuorumResult>, Option<QuorumResult>) {
     let backend = FaultyBackend::shared();
     let mut ctrl = primary_with_replica(&backend);
     let partition = session_partition("a1");
-    let (_, mut done) = ctrl.create_session_quorum("a1").await.unwrap();
+    let newer_client = (0..10_000)
+        .map(|i| format!("b{i}"))
+        .find(|client| session_partition(client) == partition)
+        .unwrap();
+    let (_, mut older_done) = ctrl.create_session_quorum("a1").await.unwrap();
+    let older = ctrl.sequence(partition).unwrap();
+    let (_, mut newer_done) = ctrl.create_session_quorum(&newer_client).await.unwrap();
     let epoch = ctrl.epoch(partition).unwrap();
-    let sequence = ctrl.sequence(partition).unwrap();
+    let newer = ctrl.sequence(partition).unwrap();
 
-    ctrl.handle_ack(refusal(partition, epoch)).await;
+    ctrl.handle_ack(refusal(partition, epoch, older)).await;
     ctrl.handle_ack(crate::cluster::protocol::ReplicationAck::ok(
         partition,
         epoch,
-        sequence,
+        newer,
         node(2),
     ))
     .await;
 
-    done.try_recv().ok()
+    (older_done.try_recv().ok(), newer_done.try_recv().ok())
 }
 
 #[tokio::test]
-async fn a_stale_epoch_ack_for_an_older_write_does_not_fail_a_session_the_replica_acks() {
-    let result = session_after_a_refusal_then_an_ok(|partition, epoch| {
-        crate::cluster::protocol::ReplicationAck::stale_epoch(partition, epoch, 0, node(2))
+async fn a_stale_epoch_ack_for_an_older_write_fails_only_that_write() {
+    let results = sessions_after_refusing_the_older_one(|partition, epoch, sequence| {
+        crate::cluster::protocol::ReplicationAck::stale_epoch(partition, epoch, sequence, node(2))
     })
     .await;
-    assert_eq!(result, Some(QuorumResult::Success));
+    assert_eq!(
+        results,
+        (Some(QuorumResult::Failed), Some(QuorumResult::Success))
+    );
 }
 
 #[tokio::test]
-async fn a_not_replica_ack_does_not_fail_a_session_the_replica_later_acks() {
-    let result = session_after_a_refusal_then_an_ok(|partition, _| {
-        crate::cluster::protocol::ReplicationAck::not_replica(partition, 0, node(2))
+async fn a_not_replica_ack_for_an_older_write_fails_only_that_write() {
+    let results = sessions_after_refusing_the_older_one(|partition, _, sequence| {
+        crate::cluster::protocol::ReplicationAck::not_replica(partition, sequence, node(2))
     })
     .await;
-    assert_eq!(result, Some(QuorumResult::Success));
+    assert_eq!(
+        results,
+        (Some(QuorumResult::Failed), Some(QuorumResult::Success))
+    );
 }
 
 #[tokio::test]
