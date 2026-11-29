@@ -654,13 +654,13 @@ impl<T: ClusterTransport> NodeController<T> {
         }
     }
 
-    fn has_handoff_work(&self) -> bool {
+    pub(super) fn has_handoff_work(&self) -> bool {
         !self.superseded_writes.is_empty()
             || !self.resync_after_demotion.is_empty()
             || !self.forwards_waiting.is_empty()
     }
 
-    async fn settle_handoff(&mut self) {
+    pub(super) async fn settle_handoff(&mut self) {
         self.forward_superseded_writes().await;
         self.send_waiting_forwards().await;
         self.start_due_resyncs().await;

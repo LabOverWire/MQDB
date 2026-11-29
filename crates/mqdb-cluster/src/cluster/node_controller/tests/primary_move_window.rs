@@ -605,3 +605,69 @@ async fn an_update_held_for_a_gap_is_forwarded_after_the_create_it_follows() {
         "new primary, old primary hold the acked update"
     );
 }
+
+#[tokio::test]
+async fn a_session_removed_behind_a_write_settled_by_snapshot_stays_removed() {
+    let partition = crate::cluster::session::session_partition("c1");
+    let (mut old, mut new) = pair_in_epoch_one(partition).await;
+    Box::pin(new.await_snapshot(partition, Epoch::new(1), node(OLD), false)).await;
+    let (_, created) = old.stores().create_session_replicated("c1").unwrap();
+    Box::pin(old.write_or_forward(created)).await;
+    deliver(&mut old, OLD, &mut new, NEW).await;
+    deliver(&mut new, NEW, &mut old, OLD).await;
+    let waiting_after_refusal = old.holds_unanswered(partition);
+    apply_moved_map(&mut old, partition).await;
+    let (_, removed) = old.stores().remove_session_replicated("c1").unwrap();
+    Box::pin(old.write_or_forward(removed)).await;
+    let queued = old.forwards_waiting.len();
+    apply_moved_map(&mut new, partition).await;
+    settle(&mut old, &mut new).await;
+
+    assert_eq!(
+        (
+            waiting_after_refusal,
+            queued,
+            new.role(partition),
+            old.holds_unanswered(partition),
+            old.forwards_waiting.len(),
+            new.stores().sessions.get("c1").is_some()
+        ),
+        (true, 1, ReplicaRole::Primary, false, 0, false),
+        "waiting before the move, removal queued, role, still waiting, still queued, new primary holds the session"
+    );
+}
+
+#[tokio::test]
+async fn a_session_created_while_taking_the_primary_back_is_not_removed_by_an_older_forward() {
+    let partition = crate::cluster::session::session_partition("c1");
+    let (mut old, mut new) = pair_in_epoch_one(partition).await;
+    let (_, created) = old.stores().create_session_replicated("c1").unwrap();
+    Box::pin(old.write_or_forward(created)).await;
+    old.transport.take_sent();
+    apply_moved_map(&mut new, partition).await;
+    apply_moved_map(&mut old, partition).await;
+    let (_, removed) = old.stores().remove_session_replicated("c1").unwrap();
+    Box::pin(old.write_or_forward(removed)).await;
+    let queued = old.forwards_waiting.len();
+    old.update_partition_map(map_with(partition, OLD, NEW, 3));
+    Box::pin(old.await_snapshot(partition, Epoch::new(3), node(NEW), true)).await;
+    let waiting = old.waits_for_primary_data(partition);
+    let (_, recreated) = old.stores().create_session_replicated("c1").unwrap();
+    Box::pin(old.write_or_forward(recreated)).await;
+    Box::pin(old.take_role_after_catchup(partition)).await;
+    Box::pin(new.apply_raft_partition_map(map_with(partition, OLD, NEW, 3))).await;
+    settle(&mut old, &mut new).await;
+
+    assert_eq!(
+        (
+            queued,
+            waiting,
+            old.role(partition),
+            old.forwards_waiting.len(),
+            old.stores().sessions.get("c1").is_some(),
+            new.stores().sessions.get("c1").is_some()
+        ),
+        (1, true, ReplicaRole::Primary, 0, true, true),
+        "removal queued, waiting to take, role, still queued, primary and replica hold the re-created session"
+    );
+}

@@ -741,6 +741,9 @@ impl<T: ClusterTransport> NodeController<T> {
             sequence,
             "primary now active after snapshot import"
         );
+        if self.has_handoff_work() {
+            Box::pin(self.settle_handoff()).await;
+        }
         self.release_held_writes().await;
         self.serve_deferred_snapshots().await;
     }
@@ -753,7 +756,11 @@ impl<T: ClusterTransport> NodeController<T> {
         incoming.wait.source.filter(|_| incoming.catching_up())
     }
 
-    pub(crate) fn handle_snapshot_complete(&mut self, from: NodeId, complete: &SnapshotComplete) {
+    pub(crate) async fn handle_snapshot_complete(
+        &mut self,
+        from: NodeId,
+        complete: &SnapshotComplete,
+    ) {
         let Some(partition) = complete.partition() else {
             tracing::warn!(?from, "received snapshot complete with invalid partition");
             return;
@@ -778,6 +785,9 @@ impl<T: ClusterTransport> NodeController<T> {
                     .advance_phase(partition, MigrationPhase::Overlapping)
             {
                 tracing::debug!(?partition, ?e, "could not advance migration phase");
+            }
+            if self.has_handoff_work() {
+                Box::pin(self.settle_handoff()).await;
             }
         } else {
             tracing::warn!(?partition, ?status, "snapshot transfer failed");

@@ -1393,7 +1393,7 @@ impl<T: ClusterTransport> NodeController<T> {
                 self.handle_snapshot_chunk(from, chunk).await;
             }
             ClusterMessage::SnapshotComplete(complete) => {
-                self.handle_snapshot_complete(from, complete);
+                self.handle_snapshot_complete(from, complete).await;
             }
             ClusterMessage::QueryRequest { partition, request } => {
                 self.handle_query_request_and_respond(from, *partition, request)
