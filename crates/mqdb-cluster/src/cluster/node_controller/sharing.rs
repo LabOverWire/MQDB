@@ -516,6 +516,20 @@ impl<T: ClusterTransport> NodeController<T> {
 
 #[cfg(feature = "http-api")]
 impl<T: ClusterTransport> NodeController<T> {
+    pub(crate) fn encrypt_grantee_email(
+        &self,
+        crypto: &mqdb_agent::http::identity_crypto::IdentityCrypto,
+        email: &str,
+    ) -> Result<String, mqdb_agent::http::identity_crypto::CryptoError> {
+        #[cfg(test)]
+        if self.fail_grantee_email_encryption {
+            return Err(mqdb_agent::http::identity_crypto::CryptoError::Encryption(
+                "injected seal failure".into(),
+            ));
+        }
+        crypto.encrypt_field(SHARES_ENTITY, email)
+    }
+
     #[must_use]
     pub(crate) fn local_identity_canonical(&self, email_hash: &str) -> Option<String> {
         let payload = Self::email_hash_filter_payload(email_hash);
@@ -658,12 +672,10 @@ impl<T: ClusterTransport> NodeController<T> {
 
         let mut record = json!({
             "grantee_key": cont.grantee_key,
+            "grantee_email": cont.grantee_email,
             "permission": cont.permission,
             "cascade": cont.cascade,
         });
-        if let Some(ref email) = cont.grantee_email {
-            record["grantee_email"] = json!(email);
-        }
         if let Some(ref id) = canonical {
             record["grantee"] = json!(id);
         }
