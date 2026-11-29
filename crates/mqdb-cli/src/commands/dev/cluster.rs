@@ -606,15 +606,18 @@ mod tests {
             &options,
             &prefix,
             1,
-            "passwd",
+            "users.txt",
         )
         .err()
         .expect("a missing binary cannot be spawned")
         .to_string();
-        assert!(error.starts_with("start node 1:"), "{error}");
+        assert!(
+            error.starts_with("start node 1:"),
+            "the spawn error names node 1"
+        );
         assert!(
             !Path::new(&format!("{prefix}-1/{NODE_PID_FILE}")).exists(),
-            "{error}"
+            "a node that was never spawned leaves no pid file"
         );
     }
 
