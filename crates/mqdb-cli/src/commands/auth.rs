@@ -24,6 +24,11 @@ fn names_user(line: &str, username: &str) -> bool {
         .is_some_and(|(name, _)| name.trim() == username)
 }
 
+fn names_scram_user(line: &str, username: &str) -> bool {
+    let trimmed = line.trim();
+    !trimmed.starts_with('#') && trimmed.split(':').next() == Some(username)
+}
+
 fn read_user_file(path: &Path) -> Result<String, String> {
     match std::fs::read_to_string(path) {
         Ok(contents) => Ok(contents),
@@ -139,7 +144,7 @@ pub(crate) fn cmd_scram(
             .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
         let remaining: Vec<&str> = contents
             .lines()
-            .filter(|line| !names_user(line, username))
+            .filter(|line| !names_scram_user(line, username))
             .collect();
         write_user_lines(&path, &remaining)?;
         eprintln!("Deleted user '{username}' from {}", path.display());
@@ -290,6 +295,19 @@ mod tests {
         );
         cmd_passwd("alice", None, true, false, Some(path.clone()))?;
         assert_eq!(std::fs::read_to_string(&path)?, "bob:B\n");
+        Ok(())
+    }
+
+    #[test]
+    fn scram_delete_keeps_a_line_the_broker_loads_as_another_user() -> Result<(), Box<dyn Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("scram.txt");
+        std::fs::write(&path, "alice :s:1:k:k\nalice:s:1:k:k\nbob:s:1:k:k\n")?;
+        cmd_scram("alice", None, true, false, Some(path.clone()), 10000)?;
+        assert_eq!(
+            std::fs::read_to_string(&path)?,
+            "alice :s:1:k:k\nbob:s:1:k:k\n"
+        );
         Ok(())
     }
 
