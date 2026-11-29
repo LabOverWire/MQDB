@@ -289,9 +289,9 @@ impl ClientLocationStore {
         );
         self.observe(claim.order);
         if stamp.is_some()
-            && held
-                .iter()
-                .any(|newer| newer.node == node && newer.instance > claim.instance)
+            && held.iter().any(|newer| {
+                newer.node == node && (newer.instance, newer.order) > (claim.instance, claim.order)
+            })
         {
             return;
         }
@@ -849,6 +849,29 @@ mod tests {
         send(&[&receiver], Operation::Insert, 1, stamped(3, 40));
 
         assert_eq!(receiver.get("c"), Some(node(1)));
+    }
+
+    #[test]
+    fn a_late_copy_of_a_connect_before_its_rerank_keeps_the_reranked_order() {
+        let older_node = ClientLocationStore::new(node(3));
+        for _ in 0..5 {
+            older_node.connect_here("c");
+        }
+        send(&[&older_node], Operation::Insert, 1, stamped(1, 100));
+        send(&[&older_node], Operation::Insert, 1, stamped(6, 100));
+        send(&[&older_node], Operation::Insert, 1, stamped(1, 100));
+
+        let third = ClientLocationStore::new(node(2));
+        send(&[&third], Operation::Insert, 1, stamped(1, 100));
+        send(&[&third], Operation::Insert, 1, stamped(6, 100));
+        send(&[&third], Operation::Insert, 1, stamped(1, 100));
+        third.claim_listed("c", node(3), stamped(5, 900));
+
+        assert_eq!(
+            (older_node.get("c"), third.get("c")),
+            (Some(node(1)), Some(node(1))),
+            "older node, third node route to the reranked connection"
+        );
     }
 
     #[test]
