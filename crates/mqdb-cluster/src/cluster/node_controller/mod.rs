@@ -256,6 +256,7 @@ pub enum FkDeleteContinuation {
     DeleteFromDbHandler {
         entity: String,
         id: String,
+        expected_version: Option<u64>,
         sender: Option<String>,
         client_id: Option<String>,
         response_topic: String,
@@ -263,8 +264,10 @@ pub enum FkDeleteContinuation {
     },
     DeleteFromNodeController {
         from: NodeId,
+        response_request_id: u64,
         entity: String,
         id: String,
+        expected_version: Option<u64>,
         sender: Option<String>,
         client_id: Option<String>,
         response_topic: String,
@@ -277,6 +280,17 @@ impl FkDeleteContinuation {
         match self {
             Self::DeleteFromDbHandler { entity, id, .. }
             | Self::DeleteFromNodeController { entity, id, .. } => (entity, id),
+        }
+    }
+
+    pub fn expected_version(&self) -> Option<u64> {
+        match self {
+            Self::DeleteFromDbHandler {
+                expected_version, ..
+            }
+            | Self::DeleteFromNodeController {
+                expected_version, ..
+            } => *expected_version,
         }
     }
 
@@ -321,6 +335,7 @@ pub enum FkCheckContinuation {
     },
     CreateFromNodeController {
         from: NodeId,
+        response_request_id: u64,
         entity: String,
         id: String,
         data: serde_json::Value,
@@ -333,6 +348,7 @@ pub enum FkCheckContinuation {
     },
     UpdateFromNodeController {
         from: NodeId,
+        response_request_id: u64,
         entity: String,
         id: String,
         update: PendingUpdate,
@@ -353,7 +369,6 @@ pub enum UniqueCheckContinuation {
         id: String,
         data: serde_json::Value,
         constraint_data: serde_json::Value,
-        partition: PartitionId,
         request_id: String,
         now_ms: u64,
         sender: Option<String>,
@@ -377,11 +392,11 @@ pub enum UniqueCheckContinuation {
     },
     CreateFromNodeController {
         from: NodeId,
+        response_request_id: u64,
         entity: String,
         id: String,
         data: serde_json::Value,
         data_bytes: Vec<u8>,
-        partition: PartitionId,
         request_id: String,
         now_ms: u64,
         sender: Option<String>,
@@ -391,6 +406,7 @@ pub enum UniqueCheckContinuation {
     },
     UpdateFromNodeController {
         from: NodeId,
+        response_request_id: u64,
         entity: String,
         id: String,
         update: PendingUpdate,
@@ -1580,11 +1596,11 @@ impl<T: ClusterTransport> NodeController<T> {
         match continuation {
             UniqueCheckContinuation::CreateFromNodeController {
                 from,
+                response_request_id,
                 entity,
                 id,
                 data,
                 data_bytes,
-                partition,
                 request_id,
                 now_ms,
                 sender,
@@ -1617,15 +1633,8 @@ impl<T: ClusterTransport> NodeController<T> {
                             .await
                         {
                             Ok(db_entity) => {
-                                self.commit_unique_constraints(
-                                    &entity,
-                                    &id,
-                                    &data,
-                                    partition,
-                                    &request_id,
-                                    now_ms,
-                                )
-                                .await;
+                                self.commit_unique_constraints(&entity, &data, &request_id)
+                                    .await;
                                 crate::cluster::db_handler::helpers::json_ok_with_id(
                                     db_entity.id_str(),
                                     &data,
@@ -1647,15 +1656,20 @@ impl<T: ClusterTransport> NodeController<T> {
                     }
                 };
 
-                let response =
-                    JsonDbResponse::new(0, response_payload, response_topic, correlation_data);
-                let _ = self
-                    .transport
-                    .send(from, ClusterMessage::JsonDbResponse(response))
-                    .await;
+                self.send_json_db_reply(
+                    from,
+                    JsonDbResponse::new(
+                        response_request_id,
+                        response_payload,
+                        response_topic,
+                        correlation_data,
+                    ),
+                )
+                .await;
             }
             UniqueCheckContinuation::UpdateFromNodeController {
                 from,
+                response_request_id,
                 entity,
                 id,
                 update,
@@ -1708,15 +1722,8 @@ impl<T: ClusterTransport> NodeController<T> {
                             .await
                         {
                             Ok(db_entity) => {
-                                self.commit_unique_constraints(
-                                    &entity,
-                                    &id,
-                                    &new_diff,
-                                    partition,
-                                    &request_id,
-                                    now_ms,
-                                )
-                                .await;
+                                self.commit_unique_constraints(&entity, &new_diff, &request_id)
+                                    .await;
                                 self.release_unique_constraints(
                                     &entity, &id, &old_diff, partition, &id, now_ms,
                                 )
@@ -1742,12 +1749,16 @@ impl<T: ClusterTransport> NodeController<T> {
                     }
                 };
 
-                let response =
-                    JsonDbResponse::new(0, response_payload, response_topic, correlation_data);
-                let _ = self
-                    .transport
-                    .send(from, ClusterMessage::JsonDbResponse(response))
-                    .await;
+                self.send_json_db_reply(
+                    from,
+                    JsonDbResponse::new(
+                        response_request_id,
+                        response_payload,
+                        response_topic,
+                        correlation_data,
+                    ),
+                )
+                .await;
             }
             UniqueCheckContinuation::CreateFromDbHandler { .. }
             | UniqueCheckContinuation::UpdateFromDbHandler { .. } => {}

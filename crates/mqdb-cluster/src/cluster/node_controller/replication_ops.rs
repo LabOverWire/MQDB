@@ -5,7 +5,7 @@ use super::super::entity;
 use super::super::protocol::{self, ChangeEventRecord, ReplicationAck, ReplicationWrite};
 use super::super::quorum::{QuorumResult, QuorumTracker};
 use super::super::replication::{ReplicaRole, ReplicaState};
-use super::super::store_manager::{HeldPrimaries, StoreManager};
+use super::super::store_manager::{HeldPrimaries, StoreApplyError, StoreManager};
 use super::super::transport::{ClusterMessage, ClusterTransport};
 use super::super::{Epoch, NodeId, PartitionAssignment, PartitionId, PartitionMap};
 use super::{
@@ -105,7 +105,7 @@ impl<T: ClusterTransport> NodeController<T> {
                 self.apply_write_request(write).await;
                 return;
             }
-            if let Err(e) = self.stores.apply_write(&write) {
+            if let Err(e) = self.stores.apply_write_keeping_unrecovered(&write) {
                 tracing::error!(?partition, ?e, "failed to apply broadcast write to stores");
             }
             if let Some(record) = write.event {
@@ -249,8 +249,8 @@ impl<T: ClusterTransport> NodeController<T> {
             self.handle_sequence_gap_ack(&ack).await;
         }
 
-        for (seq, result) in self.pending.drain_completed() {
-            self.on_write_complete(ack.partition(), seq, result);
+        for (partition, seq, result) in self.pending.drain_completed() {
+            self.on_write_complete(partition, seq, result);
         }
     }
 
@@ -323,6 +323,7 @@ impl<T: ClusterTransport> NodeController<T> {
     /// # Errors
     /// Returns `NotPrimary` if this node is not the primary for the partition.
     /// Returns `TooManyPending` if the pending writes limit is reached.
+    /// Returns `StoreFailed` if this node cannot store the write.
     pub async fn replicate_write(
         &mut self,
         write: ReplicationWrite,
@@ -331,18 +332,17 @@ impl<T: ClusterTransport> NodeController<T> {
     ) -> Result<u64, ReplicationError> {
         let partition = write.partition;
 
-        let (sequence, epoch) = {
-            let state = self
-                .replicas
-                .get_mut(&partition.get())
-                .ok_or(ReplicationError::NotPrimary)?;
+        let state = self
+            .replicas
+            .get(&partition.get())
+            .filter(|state| state.role() == ReplicaRole::Primary)
+            .ok_or(ReplicationError::NotPrimary)?;
+        let sequence = state.sequence() + 1;
+        let epoch = state.epoch();
 
-            if state.role() != ReplicaRole::Primary {
-                return Err(ReplicationError::NotPrimary);
-            }
-
-            (state.advance_sequence(), state.epoch())
-        };
+        if !replicas.is_empty() && self.pending.is_full() {
+            return Err(ReplicationError::TooManyPending);
+        }
 
         let write_msg = ReplicationWrite::new(
             partition,
@@ -354,14 +354,24 @@ impl<T: ClusterTransport> NodeController<T> {
             write.data,
         );
 
+        self.apply_primary_write(&write_msg, None, &[])?;
+
+        if let Some(state) = self.replicas.get_mut(&partition.get()) {
+            state.advance_sequence();
+        }
         self.write_log
             .append(partition, sequence, write_msg.clone());
-        let _ = self.stores.apply_write(&write_msg);
 
-        let tracker = QuorumTracker::new(sequence, epoch, replicas, required_acks);
-
-        if !self.pending.add(tracker) {
-            return Err(ReplicationError::TooManyPending);
+        if !replicas.is_empty() {
+            self.pending
+                .add(QuorumTracker::new(
+                    partition,
+                    sequence,
+                    epoch,
+                    replicas,
+                    required_acks,
+                ))
+                .map_err(|_| ReplicationError::TooManyPending)?;
         }
 
         for &replica in replicas {
@@ -521,14 +531,28 @@ impl<T: ClusterTransport> NodeController<T> {
         }
     }
 
-    async fn broadcast_write(&self, write: &ReplicationWrite) {
-        if let Err(error) = self.stores.apply_write(write) {
-            tracing::error!(
-                entity = write.entity,
-                id = write.id,
-                %error,
-                "broadcast write not applied on this node"
-            );
+    pub(crate) async fn broadcast_write(
+        &self,
+        write: &ReplicationWrite,
+    ) -> Result<(), ReplicationError> {
+        match self.stores.apply_write_keeping_unrecovered(write) {
+            Ok(()) => {}
+            Err(StoreApplyError::PersistenceError) => {
+                tracing::error!(
+                    entity = write.entity,
+                    id = write.id,
+                    "broadcast write not stored on this node, not sent"
+                );
+                return Err(ReplicationError::StoreFailed);
+            }
+            Err(error) => {
+                tracing::warn!(
+                    entity = write.entity,
+                    id = write.id,
+                    %error,
+                    "broadcast write not applied in memory"
+                );
+            }
         }
         let alive = self.heartbeat.alive_nodes();
         let linked = self.transport.direct_peers().await.unwrap_or_default();
@@ -555,6 +579,7 @@ impl<T: ClusterTransport> NodeController<T> {
                 tracing::warn!(to = node.get(), %error, entity = write.entity, "broadcast write not sent");
             }
         }
+        Ok(())
     }
 
     fn believed_primary(&self, partition: PartitionId) -> Option<(NodeId, Epoch)> {
@@ -596,8 +621,7 @@ impl<T: ClusterTransport> NodeController<T> {
         }
 
         if is_broadcast_entity(&write.entity) {
-            self.broadcast_write(&write).await;
-            return Ok(());
+            return self.broadcast_write(&write).await;
         }
 
         if self.waiting_to_take(partition) && extra_outbox.is_empty() {

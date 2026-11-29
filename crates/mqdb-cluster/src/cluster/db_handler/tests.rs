@@ -1358,10 +1358,11 @@ async fn json_create_rejects_wrong_type_with_schema() {
         }
     });
     let schema_bytes = serde_json::to_vec(&schema_json).unwrap();
-    ctrl.stores_mut()
-        .db_schema
-        .register("users", &schema_bytes)
-        .unwrap();
+    crate::cluster::test_support::register_schema(
+        &ctrl.stores_mut().db_schema,
+        "users",
+        &schema_bytes,
+    );
 
     let payload = serde_json::to_vec(&serde_json::json!({"name": 123})).unwrap();
     let topic = "$DB/users/create";
@@ -1405,10 +1406,11 @@ async fn json_list_rejects_nonexistent_filter_field() {
         }
     });
     let schema_bytes = serde_json::to_vec(&schema_json).unwrap();
-    ctrl.stores_mut()
-        .db_schema
-        .register("users", &schema_bytes)
-        .unwrap();
+    crate::cluster::test_support::register_schema(
+        &ctrl.stores_mut().db_schema,
+        "users",
+        &schema_bytes,
+    );
 
     let data = serde_json::json!({"name": "Alice"});
     ctrl.db_create("users", "u-1", &serde_json::to_vec(&data).unwrap(), 1000)
@@ -4149,11 +4151,11 @@ async fn a_create_whose_primary_moves_during_its_unique_check_is_refused() {
         Ok(Vec::new()),
         super::super::node_controller::UniqueCheckContinuation::CreateFromNodeController {
             from: node2,
+            response_request_id: 1,
             entity: "nr".to_string(),
             id: "r1".to_string(),
             data_bytes: serde_json::to_vec(&data).unwrap(),
             data,
-            partition,
             request_id: "req-1".to_string(),
             now_ms: 1000,
             sender: None,
@@ -4886,4 +4888,111 @@ async fn a_stale_claim_from_another_node_does_not_suppress_the_presence_disconne
         1,
         "the only live connection closed but no presence disconnect was published"
     );
+}
+
+async fn local_list(payload: &serde_json::Value) -> serde_json::Value {
+    let handler = DbRequestHandler::new(NodeId::validated(1).unwrap());
+    let mut ctrl = setup_controller_all_partitions();
+    for (id, n) in [("a", 1), ("b", 3), ("c", 2)] {
+        let data = serde_json::json!({"n": n, "label": format!("row-{id}")});
+        ctrl.db_create("rows", id, &serde_json::to_vec(&data).unwrap(), 1000)
+            .await
+            .unwrap();
+    }
+    let response = handler
+        .handle_publish(
+            &mut ctrl,
+            "$DB/rows/list",
+            &serde_json::to_vec(payload).unwrap(),
+            &MqttRequestContext {
+                response_topic: Some("resp/t"),
+                correlation_data: None,
+                sender: None,
+                client_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    parse_json_response(&response.payload)
+}
+
+fn listed_ids(body: &serde_json::Value) -> Vec<String> {
+    body["data"]
+        .as_array()
+        .unwrap_or_else(|| panic!("no data in {body}"))
+        .iter()
+        .map(|item| item["id"].as_str().unwrap_or_default().to_string())
+        .collect()
+}
+
+#[tokio::test]
+async fn local_list_sorts_before_paging() {
+    let body = local_list(&serde_json::json!({
+        "sort": [{"field": "n", "direction": "desc"}],
+        "limit": 2
+    }))
+    .await;
+    assert_eq!(listed_ids(&body), ["b", "c"], "{body}");
+}
+
+#[tokio::test]
+async fn local_list_sorts_on_a_field_left_out_of_the_projection() {
+    let body = local_list(&serde_json::json!({
+        "sort": [{"field": "n", "direction": "asc"}],
+        "projection": ["label"]
+    }))
+    .await;
+    assert_eq!(listed_ids(&body), ["a", "c", "b"], "{body}");
+}
+
+#[tokio::test]
+async fn local_list_sorts_by_id() {
+    let body = local_list(&serde_json::json!({
+        "sort": [{"field": "id", "direction": "desc"}]
+    }))
+    .await;
+    assert_eq!(listed_ids(&body), ["c", "b", "a"], "{body}");
+}
+
+#[tokio::test]
+async fn local_list_filters_by_id() {
+    let body = local_list(&serde_json::json!({
+        "filters": [{"field": "id", "op": "eq", "value": "b"}]
+    }))
+    .await;
+    assert_eq!(listed_ids(&body), ["b"], "{body}");
+}
+
+#[tokio::test]
+async fn list_filters_by_the_record_key_after_an_update_writes_an_id_field() {
+    let handler = DbRequestHandler::new(NodeId::validated(1).unwrap());
+    let mut ctrl = setup_controller_all_partitions();
+    let ctx = MqttRequestContext {
+        response_topic: Some("resp/t"),
+        correlation_data: None,
+        sender: None,
+        client_id: None,
+    };
+    let mut last = serde_json::Value::Null;
+    for (topic, payload) in [
+        ("$DB/rows/create", serde_json::json!({"id": "a", "n": 1})),
+        ("$DB/rows/a/update", serde_json::json!({"id": "zzz"})),
+        (
+            "$DB/rows/list",
+            serde_json::json!({"filters": [{"field": "id", "op": "eq", "value": "a"}]}),
+        ),
+    ] {
+        if let super::DbPublishResult::Response(response) = handler
+            .handle_publish(
+                &mut ctrl,
+                topic,
+                &serde_json::to_vec(&payload).unwrap(),
+                &ctx,
+            )
+            .await
+        {
+            last = parse_json_response(&response.payload);
+        }
+    }
+    assert_eq!(listed_ids(&last), ["a"], "{last}");
 }

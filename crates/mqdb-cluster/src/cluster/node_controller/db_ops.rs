@@ -13,7 +13,9 @@ use crate::cluster::replication::{ReplicaRole, ReplicaState};
 use crate::cluster::store_manager::outbox::{
     CascadeOutboxPayload, CascadePendingEntry, CascadeRemoteOp,
 };
+use crate::cluster::transport::TransportError;
 use crate::cluster::{PublishRouter, RoutedPublish};
+use mqdb_agent::response_limit::{fit_write_reply, too_large_response};
 use mqdb_core::events::ChangeEvent;
 use mqdb_core::types::{AccessLevel, MAX_LIST_RESULTS, OwnershipDecision, owner_change_refusal};
 use serde_json::Value;
@@ -78,6 +80,19 @@ fn change_event_user_properties(event: &ChangeEvent) -> Vec<(String, String)> {
         .as_ref()
         .map(|cid| vec![("x-origin-client-id".to_string(), cid.clone())])
         .unwrap_or_default()
+}
+
+fn without_fk_expected(op: JsonDbOp, payload: &[u8]) -> Vec<u8> {
+    match serde_json::from_slice::<Value>(payload) {
+        Ok(fields @ Value::Object(_))
+            if matches!(op, JsonDbOp::Create | JsonDbOp::Update)
+                && fields.get(mqdb_core::protocol::FK_EXPECTED_FIELD).is_some() =>
+        {
+            serde_json::to_vec(&mqdb_core::protocol::without_internal_fields(fields))
+                .unwrap_or_else(|_| payload.to_vec())
+        }
+        _ => payload.to_vec(),
+    }
 }
 
 pub(crate) struct ForwardedJsonRequest<'a> {
@@ -419,8 +434,10 @@ impl<T: ClusterTransport> NodeController<T> {
         entity: &str,
         schema_data: &[u8],
     ) -> Result<super::db::ClusterSchema, super::db::SchemaStoreError> {
-        let schema = self.stores.db_schema.register(entity, schema_data)?;
-        let serialized = super::db::SchemaStore::serialize(&schema);
+        let schema = self
+            .stores
+            .db_schema
+            .prepare_register(entity, schema_data)?;
         let write = ReplicationWrite::new(
             PartitionId::ZERO,
             super::protocol::Operation::Insert,
@@ -428,9 +445,11 @@ impl<T: ClusterTransport> NodeController<T> {
             0,
             entity::DB_SCHEMA.to_string(),
             entity.to_string(),
-            serialized,
+            super::db::SchemaStore::serialize(&schema),
         );
-        self.write_or_forward(write).await;
+        self.broadcast_write(&write)
+            .await
+            .map_err(|_| super::db::SchemaStoreError::StoreFailed)?;
         Ok(schema)
     }
 
@@ -439,8 +458,7 @@ impl<T: ClusterTransport> NodeController<T> {
         entity: &str,
         schema_data: &[u8],
     ) -> Result<super::db::ClusterSchema, super::db::SchemaStoreError> {
-        let schema = self.stores.db_schema.update(entity, schema_data)?;
-        let serialized = super::db::SchemaStore::serialize(&schema);
+        let schema = self.stores.db_schema.prepare_update(entity, schema_data)?;
         let write = ReplicationWrite::new(
             PartitionId::ZERO,
             super::protocol::Operation::Update,
@@ -448,9 +466,11 @@ impl<T: ClusterTransport> NodeController<T> {
             0,
             entity::DB_SCHEMA.to_string(),
             entity.to_string(),
-            serialized,
+            super::db::SchemaStore::serialize(&schema),
         );
-        self.write_or_forward(write).await;
+        self.broadcast_write(&write)
+            .await
+            .map_err(|_| super::db::SchemaStoreError::StoreFailed)?;
         Ok(schema)
     }
 
@@ -474,8 +494,9 @@ impl<T: ClusterTransport> NodeController<T> {
         constraint: &super::db::ClusterConstraint,
     ) -> Result<(), super::db::ConstraintStoreError> {
         let write = self.stores.constraint_add_replicated(constraint)?;
-        self.write_or_forward(write).await;
-        Ok(())
+        self.broadcast_write(&write)
+            .await
+            .map_err(|_| super::db::ConstraintStoreError::StoreFailed)
     }
 
     pub async fn constraint_remove(
@@ -484,8 +505,9 @@ impl<T: ClusterTransport> NodeController<T> {
         name: &str,
     ) -> Result<(), super::db::ConstraintStoreError> {
         let write = self.stores.constraint_remove_replicated(entity, name)?;
-        self.write_or_forward(write).await;
-        Ok(())
+        self.broadcast_write(&write)
+            .await
+            .map_err(|_| super::db::ConstraintStoreError::StoreFailed)
     }
 
     #[must_use]
@@ -515,10 +537,7 @@ impl<T: ClusterTransport> NodeController<T> {
             request.response_topic.clone(),
             request.correlation_data.clone(),
         );
-        let _ = self
-            .transport
-            .send(from, ClusterMessage::JsonDbResponse(response))
-            .await;
+        self.send_json_db_reply(from, response).await;
     }
 
     pub(crate) async fn handle_json_db_request(
@@ -649,16 +668,37 @@ impl<T: ClusterTransport> NodeController<T> {
         }
 
         if !request.response_topic.is_empty() {
-            let response = JsonDbResponse::new(
-                request.request_id,
-                response_payload,
-                request.response_topic.clone(),
-                request.correlation_data.clone(),
-            );
-            let _ = self
-                .transport
-                .send(from, ClusterMessage::JsonDbResponse(response))
-                .await;
+            let reply = |payload| {
+                ClusterMessage::JsonDbResponse(JsonDbResponse::new(
+                    request.request_id,
+                    payload,
+                    request.response_topic.clone(),
+                    request.correlation_data.clone(),
+                ))
+            };
+            let response_payload = match request.op {
+                JsonDbOp::Create
+                | JsonDbOp::Update
+                | JsonDbOp::Delete
+                | JsonDbOp::Share
+                | JsonDbOp::Unshare => fit_write_reply(
+                    response_payload,
+                    &request.response_topic,
+                    request.correlation_data.as_deref(),
+                ),
+                JsonDbOp::Read | JsonDbOp::List | JsonDbOp::Shares | JsonDbOp::Shared => {
+                    response_payload
+                }
+            };
+            if let Err(TransportError::MessageTooLarge { size, max }) =
+                self.transport.send(from, reply(response_payload)).await
+            {
+                tracing::warn!(to = from.get(), size, max, "reply too large for one frame");
+                let _ = self
+                    .transport
+                    .send(from, reply(too_large_response(size, max)))
+                    .await;
+            }
         }
 
         None
@@ -679,12 +719,17 @@ impl<T: ClusterTransport> NodeController<T> {
             && let Ok(request_id) = request_id_str.parse::<u64>()
         {
             tracing::debug!(request_id, "matched scatter response");
-            let items: Vec<serde_json::Value> =
+            let items: Option<Vec<serde_json::Value>> =
                 serde_json::from_slice::<serde_json::Value>(&response.payload)
                     .ok()
-                    .and_then(|parsed| parsed.get("data").and_then(|d| d.as_array()).cloned())
-                    .unwrap_or_default();
-            self.handle_scatter_list_response(request_id, items).await;
+                    .and_then(|parsed| parsed.get("data").and_then(|d| d.as_array()).cloned());
+            match items {
+                Some(items) => self.handle_scatter_list_response(request_id, items).await,
+                None => {
+                    self.fail_scatter_list_request(request_id, response.payload.clone())
+                        .await;
+                }
+            }
             return;
         }
 
@@ -886,7 +931,8 @@ impl<T: ClusterTransport> NodeController<T> {
 
         let fk_expected = data
             .as_object_mut()
-            .and_then(|obj| obj.remove("__mqdb_fk_expected"))
+            .and_then(|obj| obj.remove(mqdb_core::protocol::FK_EXPECTED_FIELD))
+            .filter(|_| request.response_topic.starts_with("_mqdb/cascade_ack/"))
             .and_then(|v| v.as_str().map(String::from));
 
         let expected_version = match mqdb_core::protocol::take_expected_version(&mut data) {
@@ -952,6 +998,7 @@ impl<T: ClusterTransport> NodeController<T> {
                     pending_checks: fk_result.pending_remote,
                     continuation: FkCheckContinuation::UpdateFromNodeController {
                         from,
+                        response_request_id: request.request_id,
                         entity: entity.to_string(),
                         id: id.to_string(),
                         update,
@@ -997,6 +1044,7 @@ impl<T: ClusterTransport> NodeController<T> {
                                 phase1,
                                 continuation: UniqueCheckContinuation::UpdateFromNodeController {
                                     from,
+                                    response_request_id: request.request_id,
                                     entity: entity.to_string(),
                                     id: id.to_string(),
                                     update,
@@ -1032,15 +1080,8 @@ impl<T: ClusterTransport> NodeController<T> {
         {
             Ok(db_entity) => {
                 if has_unique_changes {
-                    self.commit_unique_constraints(
-                        entity,
-                        id,
-                        &new_diff,
-                        partition,
-                        &request_id,
-                        now_ms,
-                    )
-                    .await;
+                    self.commit_unique_constraints(entity, &new_diff, &request_id)
+                        .await;
                     self.release_unique_constraints(entity, id, &old_diff, partition, id, now_ms)
                         .await;
                 }
@@ -1079,26 +1120,8 @@ impl<T: ClusterTransport> NodeController<T> {
             Ok(v) => v,
             Err(msg) => return (Self::json_error(400, &msg), None),
         };
-        let Some(existing) = self.db_get(entity, id) else {
-            return (
-                Self::json_error(404, &format!("entity not found: {entity} id={id}")),
-                None,
-            );
-        };
-        if let Some(expected) = expected_version {
-            let current = serde_json::from_slice::<Value>(&existing.data)
-                .ok()
-                .and_then(|d| d.get("_version").and_then(Value::as_u64))
-                .unwrap_or(0);
-            if current != expected {
-                return (
-                    Self::json_error(
-                        412,
-                        &format!("{entity}/{id}: expected _version {expected}, found {current}"),
-                    ),
-                    None,
-                );
-            }
+        if let Err(refusal) = self.delete_precondition(entity, id, expected_version) {
+            return (refusal, None);
         }
 
         let (local_results, pending_remote) = match self
@@ -1118,8 +1141,10 @@ impl<T: ClusterTransport> NodeController<T> {
                         pending_lookups: pending_remote,
                         continuation: FkDeleteContinuation::DeleteFromNodeController {
                             from,
+                            response_request_id: request.request_id,
                             entity: entity.to_string(),
                             id: id.to_string(),
+                            expected_version,
                             sender: request.sender.clone(),
                             client_id: request.client_id.clone(),
                             response_topic: request.response_topic.clone(),
@@ -1567,7 +1592,7 @@ impl<T: ClusterTransport> NodeController<T> {
             );
             return None;
         }
-        let request_id = self.pending_constraints.allocate_cascade_id();
+        let request_id = self.pending_constraints.allocate_request_id();
         let (tx, rx) = oneshot::channel();
         self.pending_constraints.insert_cascade_ack(request_id, tx);
 
@@ -1621,14 +1646,14 @@ impl<T: ClusterTransport> NodeController<T> {
             );
             return None;
         }
-        let request_id = self.pending_constraints.allocate_cascade_id();
+        let request_id = self.pending_constraints.allocate_request_id();
         let (tx, rx) = oneshot::channel();
         self.pending_constraints.insert_cascade_ack(request_id, tx);
 
         let response_topic = format!("_mqdb/cascade_ack/{}/{request_id}", self.node_id.get());
         let payload = serde_json::json!({
             field: serde_json::Value::Null,
-            "__mqdb_fk_expected": format!("{field}={expected_value}"),
+            mqdb_core::protocol::FK_EXPECTED_FIELD: format!("{field}={expected_value}"),
         });
         let bytes = serde_json::to_vec(&payload).unwrap_or_default();
         let request = JsonDbRequest {
@@ -1794,7 +1819,7 @@ impl<T: ClusterTransport> NodeController<T> {
 
         if let serde_json::Value::Object(ref mut obj) = data {
             obj.remove("_version");
-            obj.remove("__mqdb_fk_expected");
+            obj.remove(mqdb_core::protocol::FK_EXPECTED_FIELD);
             obj.insert("_version".to_string(), serde_json::Value::Number(1.into()));
         }
 
@@ -1818,6 +1843,7 @@ impl<T: ClusterTransport> NodeController<T> {
                     pending_checks: fk_result.pending_remote,
                     continuation: FkCheckContinuation::CreateFromNodeController {
                         from,
+                        response_request_id: request.request_id,
                         entity: entity.to_string(),
                         id,
                         data,
@@ -1900,7 +1926,15 @@ impl<T: ClusterTransport> NodeController<T> {
                 self.release_all_reservations(entity, &request_id, &local_reserved)
                     .await;
                 for pending in pending_remote_reserves {
-                    drop(pending.receiver);
+                    self.send_unique_release_fire_and_forget(
+                        pending.target_node,
+                        entity,
+                        &pending.field,
+                        &pending.value,
+                        &request_id,
+                        None,
+                    )
+                    .await;
                 }
                 return (
                     Self::json_error(failure.http_code(), &failure.message()),
@@ -1921,11 +1955,11 @@ impl<T: ClusterTransport> NodeController<T> {
                     },
                     continuation: UniqueCheckContinuation::CreateFromNodeController {
                         from,
+                        response_request_id: request.request_id,
                         entity: entity.to_string(),
                         id,
                         data,
                         data_bytes,
-                        partition,
                         request_id,
                         now_ms,
                         sender: request.sender.clone(),
@@ -2065,6 +2099,36 @@ impl<T: ClusterTransport> NodeController<T> {
         }
     }
 
+    pub(super) async fn send_json_db_reply(&self, from: NodeId, response: JsonDbResponse) {
+        if response.response_topic.is_empty() {
+            return;
+        }
+        let JsonDbResponse {
+            request_id,
+            payload,
+            response_topic,
+            correlation_data,
+        } = response;
+        let payload = fit_write_reply(payload, &response_topic, correlation_data.as_deref());
+        let reply = |payload| {
+            ClusterMessage::JsonDbResponse(JsonDbResponse::new(
+                request_id,
+                payload,
+                response_topic.clone(),
+                correlation_data.clone(),
+            ))
+        };
+        if let Err(TransportError::MessageTooLarge { size, max }) =
+            self.transport.send(from, reply(payload)).await
+        {
+            tracing::warn!(to = from.get(), size, max, "reply too large for one frame");
+            let _ = self
+                .transport
+                .send(from, reply(too_large_response(size, max)))
+                .await;
+        }
+    }
+
     pub(crate) async fn complete_pending_fk_work(
         &mut self,
         fk_ok: bool,
@@ -2076,12 +2140,14 @@ impl<T: ClusterTransport> NodeController<T> {
             let payload = Self::json_error(409, &msg);
             let (FkCheckContinuation::CreateFromNodeController {
                 from,
+                response_request_id,
                 response_topic,
                 correlation_data,
                 ..
             }
             | FkCheckContinuation::UpdateFromNodeController {
                 from,
+                response_request_id,
                 response_topic,
                 correlation_data,
                 ..
@@ -2089,17 +2155,23 @@ impl<T: ClusterTransport> NodeController<T> {
             else {
                 return super::FkThenUniqueOutcome::Done;
             };
-            let response = JsonDbResponse::new(0, payload, response_topic, correlation_data);
-            let _ = self
-                .transport
-                .send(from, ClusterMessage::JsonDbResponse(response))
-                .await;
+            self.send_json_db_reply(
+                from,
+                JsonDbResponse::new(
+                    response_request_id,
+                    payload,
+                    response_topic,
+                    correlation_data,
+                ),
+            )
+            .await;
             return super::FkThenUniqueOutcome::Done;
         }
 
         match continuation {
             FkCheckContinuation::CreateFromNodeController {
                 from,
+                response_request_id,
                 entity,
                 id,
                 data,
@@ -2126,12 +2198,16 @@ impl<T: ClusterTransport> NodeController<T> {
                     Ok(p) => p,
                     Err(failure) => {
                         let payload = Self::json_error(failure.http_code(), &failure.message());
-                        let response =
-                            JsonDbResponse::new(0, payload, response_topic, correlation_data);
-                        let _ = self
-                            .transport
-                            .send(from, ClusterMessage::JsonDbResponse(response))
-                            .await;
+                        self.send_json_db_reply(
+                            from,
+                            JsonDbResponse::new(
+                                response_request_id,
+                                payload,
+                                response_topic,
+                                correlation_data,
+                            ),
+                        )
+                        .await;
                         return super::FkThenUniqueOutcome::Done;
                     }
                 };
@@ -2139,11 +2215,11 @@ impl<T: ClusterTransport> NodeController<T> {
                     phase1,
                     continuation: super::UniqueCheckContinuation::CreateFromNodeController {
                         from,
+                        response_request_id,
                         entity,
                         id,
                         data,
                         data_bytes,
-                        partition,
                         request_id,
                         now_ms,
                         sender,
@@ -2155,6 +2231,7 @@ impl<T: ClusterTransport> NodeController<T> {
             }
             FkCheckContinuation::UpdateFromNodeController {
                 from,
+                response_request_id,
                 entity,
                 id,
                 update,
@@ -2182,12 +2259,16 @@ impl<T: ClusterTransport> NodeController<T> {
                     Ok(p) => p,
                     Err(failure) => {
                         let payload = Self::json_error(failure.http_code(), &failure.message());
-                        let response =
-                            JsonDbResponse::new(0, payload, response_topic, correlation_data);
-                        let _ = self
-                            .transport
-                            .send(from, ClusterMessage::JsonDbResponse(response))
-                            .await;
+                        self.send_json_db_reply(
+                            from,
+                            JsonDbResponse::new(
+                                response_request_id,
+                                payload,
+                                response_topic,
+                                correlation_data,
+                            ),
+                        )
+                        .await;
                         return super::FkThenUniqueOutcome::Done;
                     }
                 };
@@ -2195,6 +2276,7 @@ impl<T: ClusterTransport> NodeController<T> {
                     phase1,
                     continuation: super::UniqueCheckContinuation::UpdateFromNodeController {
                         from,
+                        response_request_id,
                         entity,
                         id,
                         update,
@@ -2220,16 +2302,50 @@ impl<T: ClusterTransport> NodeController<T> {
         }
     }
 
+    pub(crate) fn delete_precondition(
+        &self,
+        entity: &str,
+        id: &str,
+        expected_version: Option<u64>,
+    ) -> Result<(), Vec<u8>> {
+        let Some(existing) = self.db_get(entity, id) else {
+            return Err(Self::json_error(
+                404,
+                &format!("entity not found: {entity} id={id}"),
+            ));
+        };
+        let Some(expected) = expected_version else {
+            return Ok(());
+        };
+        let current = serde_json::from_slice::<Value>(&existing.data)
+            .ok()
+            .and_then(|d| d.get("_version").and_then(Value::as_u64))
+            .unwrap_or(0);
+        if current == expected {
+            Ok(())
+        } else {
+            Err(Self::json_error(
+                412,
+                &format!("{entity}/{id}: expected _version {expected}, found {current}"),
+            ))
+        }
+    }
+
     pub(crate) async fn complete_pending_fk_delete_work(
         &mut self,
         restrict_error: Option<String>,
         side_effects: Vec<super::fk::FkReverseLookupResult>,
         continuation: FkDeleteContinuation,
     ) {
-        if let Some(msg) = restrict_error {
-            let payload = Self::json_error(409, &msg);
+        let (entity, id) = continuation.entity_id();
+        let refusal = self
+            .delete_precondition(entity, id, continuation.expected_version())
+            .err()
+            .or_else(|| restrict_error.map(|msg| Self::json_error(409, &msg)));
+        if let Some(payload) = refusal {
             let FkDeleteContinuation::DeleteFromNodeController {
                 from,
+                response_request_id,
                 response_topic,
                 correlation_data,
                 ..
@@ -2237,24 +2353,29 @@ impl<T: ClusterTransport> NodeController<T> {
             else {
                 return;
             };
-            if !response_topic.is_empty() {
-                let response = JsonDbResponse::new(0, payload, response_topic, correlation_data);
-                let _ = self
-                    .transport
-                    .send(from, ClusterMessage::JsonDbResponse(response))
-                    .await;
-            }
+            self.send_json_db_reply(
+                from,
+                JsonDbResponse::new(
+                    response_request_id,
+                    payload,
+                    response_topic,
+                    correlation_data,
+                ),
+            )
+            .await;
             return;
         }
 
         let FkDeleteContinuation::DeleteFromNodeController {
             from,
+            response_request_id,
             entity,
             id,
             sender,
             client_id,
             response_topic,
             correlation_data,
+            ..
         } = continuation
         else {
             return;
@@ -2264,26 +2385,30 @@ impl<T: ClusterTransport> NodeController<T> {
         let plan = match self.plan_fk_delete(&entity, &id, &side_effects, origin) {
             Ok(plan) => plan,
             Err(payload) => {
-                if !response_topic.is_empty() {
-                    let response =
-                        JsonDbResponse::new(0, payload, response_topic, correlation_data);
-                    let _ = self
-                        .transport
-                        .send(from, ClusterMessage::JsonDbResponse(response))
-                        .await;
-                }
+                self.send_json_db_reply(
+                    from,
+                    JsonDbResponse::new(
+                        response_request_id,
+                        payload,
+                        response_topic,
+                        correlation_data,
+                    ),
+                )
+                .await;
                 return;
             }
         };
         let response_payload = self.execute_json_delete(&entity, &id, &plan, origin).await;
-        if !response_topic.is_empty() {
-            let response =
-                JsonDbResponse::new(0, response_payload, response_topic, correlation_data);
-            let _ = self
-                .transport
-                .send(from, ClusterMessage::JsonDbResponse(response))
-                .await;
-        }
+        self.send_json_db_reply(
+            from,
+            JsonDbResponse::new(
+                response_request_id,
+                response_payload,
+                response_topic,
+                correlation_data,
+            ),
+        )
+        .await;
     }
 
     pub(crate) fn handle_json_list_local(&self, entity: &str, payload: &[u8]) -> Vec<u8> {
@@ -2306,7 +2431,7 @@ impl<T: ClusterTransport> NodeController<T> {
         let mut items: Vec<serde_json::Value> = entities
             .iter()
             .filter_map(|e| {
-                let data: serde_json::Value = serde_json::from_slice(&e.data).ok()?;
+                let data = Self::with_record_id(serde_json::from_slice(&e.data).ok()?, e.id_str());
                 if !Self::matches_filters(&data, &filters) {
                     return None;
                 }
@@ -2316,8 +2441,10 @@ impl<T: ClusterTransport> NodeController<T> {
                             .get("resource_id")
                             .and_then(serde_json::Value::as_str)?;
                         let resource = self.db_get(resource_entity, resource_id)?;
-                        let resource_data: serde_json::Value =
-                            serde_json::from_slice(&resource.data).ok()?;
+                        let resource_data = Self::with_record_id(
+                            serde_json::from_slice(&resource.data).ok()?,
+                            resource_id,
+                        );
                         Some(serde_json::json!({
                             "id": resource_id,
                             "data": resource_data
@@ -2412,16 +2539,14 @@ impl<T: ClusterTransport> NodeController<T> {
             return false;
         }
 
-        let request_id = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
+        let request_id = self.pending_constraints.allocate_request_id();
 
         let request = JsonDbRequest {
             request_id,
             op,
             entity: entity.to_string(),
             id: id.map(String::from),
-            payload: payload.to_vec(),
+            payload: without_fk_expected(op, payload),
             response_topic: response_topic.to_string(),
             correlation_data: correlation_data.map(<[u8]>::to_vec),
             sender: origin.sender.map(String::from),
@@ -2461,7 +2586,7 @@ impl<T: ClusterTransport> NodeController<T> {
                         entity: entity.to_string(),
                         sender: sender_id.to_string(),
                         op: op_str.to_string(),
-                        created_at_ms: request_id / 1_000_000,
+                        created_at_ms: Self::current_time_ms(),
                     },
                 );
             }
@@ -2506,7 +2631,7 @@ impl<T: ClusterTransport> NodeController<T> {
             entity: entity.to_string(),
             id: Some(id.to_string()),
             payload: payload.to_vec(),
-            response_topic: String::new(),
+            response_topic: format!("_mqdb/cascade_ack/{}/0", self.node_id.get()),
             correlation_data: None,
             sender: None,
             client_id: None,

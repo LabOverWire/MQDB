@@ -132,6 +132,14 @@ impl ClusterTransport for MockTransport {
         {
             return Err(super::super::transport::TransportError::SendQueueFull(to));
         }
+        let mut encoded = Vec::new();
+        message.encode_payload(&mut encoded);
+        if encoded.len() > crate::cluster::quic_transport::MAX_MESSAGE_SIZE {
+            return Err(super::super::transport::TransportError::MessageTooLarge {
+                size: encoded.len(),
+                max: crate::cluster::quic_transport::MAX_MESSAGE_SIZE,
+            });
+        }
         self.outbox.lock().unwrap().push((to, message));
         Ok(())
     }
@@ -828,6 +836,7 @@ async fn fk_then_unique_defers_reserve_to_async_completion() {
 
     let continuation = FkCheckContinuation::CreateFromNodeController {
         from: node1,
+        response_request_id: 1,
         entity: "users".to_string(),
         id: "u1".to_string(),
         data: serde_json::json!({ "id": "u1", "email": "a@x.com" }),
@@ -857,15 +866,26 @@ async fn unsealed_partition_fails_reserve_closed() {
     let mut ctrl = create_test_controller(node1, MockTransport::new(node1));
     ctrl.register_peer(node2);
     ctrl.register_peer(node3);
-    set_unique_group(&mut ctrl, node1, &[node2, node3]);
 
     let entity = "users";
     ctrl.stores()
         .db_constraints
         .add(crate::cluster::db::ClusterConstraint::unique(entity, "uniq_email", "email").unwrap())
         .unwrap();
-    let value = b"a@x.com";
-    let unique_part = crate::cluster::db::unique_partition(entity, "email", value);
+    let value = serde_json::to_vec(&serde_json::json!("a@x.com")).unwrap();
+    let unique_part = crate::cluster::db::unique_partition(entity, "email", &value);
+    let mut map = crate::cluster::PartitionMap::default();
+    map.set(
+        unique_part,
+        crate::cluster::PartitionAssignment {
+            primary: Some(node1),
+            replicas: vec![node2, node3],
+            epoch: Epoch::new(1),
+            primary_since: Epoch::new(1),
+        },
+    );
+    ctrl.update_partition_map(map);
+    ctrl.seed_unique_voters([node1, node2, node3].into_iter().collect());
     ctrl.become_primary(unique_part, Epoch::new(1));
     assert!(
         !ctrl.unique_partition_sealed(unique_part),
@@ -874,7 +894,7 @@ async fn unsealed_partition_fails_reserve_closed() {
 
     let data = serde_json::json!({ "email": "a@x.com" });
     let result = ctrl
-        .check_unique_constraints(
+        .start_unique_constraint_check(
             entity,
             "u1",
             &data,
@@ -885,11 +905,11 @@ async fn unsealed_partition_fails_reserve_closed() {
         .await;
 
     assert!(
-        result.is_err(),
+        matches!(&result, Err(super::ReserveFailure::NotDurable(field)) if field == "email"),
         "reserve must fail closed while the value partition is unsealed"
     );
     assert!(
-        ctrl.stores().unique_get(entity, "email", value).is_none(),
+        ctrl.stores().unique_get(entity, "email", &value).is_none(),
         "no reservation should be recorded for a fail-closed reserve"
     );
 }
@@ -1719,10 +1739,13 @@ async fn setup_unique_entity_with_constraint(
 
     let request_id = uuid::Uuid::new_v4().to_string();
     let entity_data: serde_json::Value = serde_json::from_slice(data).unwrap();
-    ctrl.check_unique_constraints("users", id, &entity_data, partition, &request_id, timestamp)
+    let phase1 = ctrl
+        .start_unique_constraint_check("users", id, &entity_data, partition, &request_id, timestamp)
         .await
+        .map_err(|failure| failure.field().to_string())
         .unwrap();
-    ctrl.commit_unique_constraints("users", id, &entity_data, partition, &request_id, timestamp)
+    assert!(phase1.pending_remote.is_empty());
+    ctrl.commit_unique_constraints("users", &entity_data, &request_id)
         .await;
 }
 
@@ -1854,7 +1877,7 @@ async fn db_update_releases_old_unique_value() {
     let create_data_b: serde_json::Value =
         serde_json::from_slice(br#"{"email":"alice@example.com"}"#).unwrap();
     let check_result = ctrl
-        .check_unique_constraints(
+        .start_unique_constraint_check(
             "users",
             "user-b",
             &create_data_b,
@@ -1864,7 +1887,7 @@ async fn db_update_releases_old_unique_value() {
         )
         .await;
     assert!(
-        check_result.is_ok(),
+        check_result.is_ok_and(|phase1| phase1.pending_remote.is_empty()),
         "old unique value should be available after update changed it"
     );
 }
@@ -3139,11 +3162,11 @@ async fn forwarded_writes_completed_after_a_unique_check_publish_their_events() 
         Ok(Vec::new()),
         UniqueCheckContinuation::CreateFromNodeController {
             from: node2,
+            response_request_id: 1,
             entity: "users".to_string(),
             id: "u1".to_string(),
             data_bytes: serde_json::to_vec(&data).unwrap(),
             data,
-            partition,
             request_id: "req-1".to_string(),
             now_ms: 1000,
             sender: Some("alice".to_string()),
@@ -3158,6 +3181,7 @@ async fn forwarded_writes_completed_after_a_unique_check_publish_their_events() 
         Ok(Vec::new()),
         UniqueCheckContinuation::UpdateFromNodeController {
             from: node2,
+            response_request_id: 2,
             entity: "users".to_string(),
             id: "u1".to_string(),
             update,
@@ -3237,23 +3261,29 @@ async fn forwarded_delete_cascade_events_carry_the_deleters_origin() {
     assert_written_by_editor(&events);
 }
 
+mod admin_store_failure;
 mod cascade_share;
 mod change_events;
+mod deferred_reply;
+mod forwarded_unique_quorum;
 mod forwarded_write;
 mod location_claims;
 mod lost_snapshot_request;
 mod missing_record;
+mod oversize_list;
 mod owner_field;
 mod partition_map;
 mod pending_update;
 mod primary_role_wait;
 mod promoted_transfer;
 mod remote_fk_unique;
+mod replicate_write_store_failure;
 mod reply_correlation;
 mod snapshot;
 mod snapshot_replace;
 mod stale_log;
 mod store_failure;
+mod unique_release;
 
 #[tokio::test]
 async fn forwarded_create_refuses_an_id_longer_than_the_record_id_limit() {

@@ -697,7 +697,7 @@ impl DbRequestHandler {
         let correlation_data = ctx.correlation_data;
 
         if let Some(obj) = data.as_object_mut() {
-            obj.remove("__mqdb_fk_expected");
+            obj.remove(mqdb_core::protocol::FK_EXPECTED_FIELD);
         }
         let request_id = uuid::Uuid::new_v4().to_string();
 
@@ -768,7 +768,6 @@ impl DbRequestHandler {
                     id: id.to_string(),
                     data,
                     constraint_data,
-                    partition,
                     request_id,
                     now_ms,
                     sender: sender.map(str::to_string),
@@ -820,14 +819,7 @@ impl DbRequestHandler {
             {
                 Ok(db_entity) => {
                     controller
-                        .commit_unique_constraints(
-                            entity,
-                            id,
-                            constraint_data,
-                            partition,
-                            request_id,
-                            now_ms,
-                        )
+                        .commit_unique_constraints(entity, constraint_data, request_id)
                         .await;
                     helpers::json_ok_with_id(db_entity.id_str(), data)
                 }
@@ -988,7 +980,7 @@ impl DbRequestHandler {
         let correlation_data = ctx.correlation_data;
 
         if let Some(obj) = updates.as_object_mut() {
-            obj.remove("__mqdb_fk_expected");
+            obj.remove(mqdb_core::protocol::FK_EXPECTED_FIELD);
         }
         let expected_version = match mqdb_core::protocol::take_expected_version(&mut updates) {
             Ok(v) => v,
@@ -1181,9 +1173,7 @@ impl DbRequestHandler {
                 Ok(db_entity) => {
                     if has_unique_changes {
                         controller
-                            .commit_unique_constraints(
-                                entity, id, new_diff, partition, request_id, now_ms,
-                            )
+                            .commit_unique_constraints(entity, new_diff, request_id)
                             .await;
                         controller
                             .release_unique_constraints(entity, id, old_diff, partition, id, now_ms)
@@ -1218,23 +1208,8 @@ impl DbRequestHandler {
         let response_topic = mqtt_ctx.response_topic.unwrap_or("");
         let correlation_data = mqtt_ctx.correlation_data;
 
-        let Some(existing) = controller.db_get(entity, id) else {
-            return JsonOpResult::Response(Self::json_error(
-                404,
-                &format!("entity not found: {entity} id={id}"),
-            ));
-        };
-        if let Some(expected) = expected_version {
-            let current = serde_json::from_slice::<Value>(&existing.data)
-                .ok()
-                .and_then(|d| d.get("_version").and_then(Value::as_u64))
-                .unwrap_or(0);
-            if current != expected {
-                return JsonOpResult::Response(Self::json_error(
-                    412,
-                    &format!("{entity}/{id}: expected _version {expected}, found {current}"),
-                ));
-            }
+        if let Err(refusal) = controller.delete_precondition(entity, id, expected_version) {
+            return JsonOpResult::Response(refusal);
         }
 
         let (local_results, pending_remote) =
@@ -1250,6 +1225,7 @@ impl DbRequestHandler {
                 continuation: FkDeleteContinuation::DeleteFromDbHandler {
                     entity: entity.to_string(),
                     id: id.to_string(),
+                    expected_version,
                     sender: sender.map(str::to_string),
                     client_id: client_id.map(str::to_string),
                     response_topic: response_topic.to_string(),
@@ -1435,7 +1411,7 @@ impl DbRequestHandler {
                     } else {
                         filters.clone()
                     },
-                    sorts,
+                    sorts.clone(),
                     projection.clone(),
                     pagination.clone(),
                     sender,
@@ -1466,6 +1442,7 @@ impl DbRequestHandler {
                         skip,
                     );
                 }
+                let data = NodeController::<T>::with_record_id(data, e.id_str());
                 if !filters.is_empty() && !NodeController::<T>::matches_filters(&data, &filters) {
                     return None;
                 }
@@ -1473,15 +1450,13 @@ impl DbRequestHandler {
                     Some(resource_entity) => {
                         let resource_id = data.get("resource_id").and_then(Value::as_str)?;
                         let resource = controller.db_get(resource_entity, resource_id)?;
-                        let resource_data: Value = serde_json::from_slice(&resource.data).ok()?;
+                        let resource_data = NodeController::<T>::with_record_id(
+                            serde_json::from_slice(&resource.data).ok()?,
+                            resource_id,
+                        );
                         (resource_id.to_string(), resource_data)
                     }
                     None => (e.id_str().to_string(), data),
-                };
-                let item_data = if let Some(ref fields) = projection {
-                    mqdb_core::types::project_fields(item_data, fields)
-                } else {
-                    item_data
                 };
                 Some(json!({
                     "id": item_id,
@@ -1489,6 +1464,7 @@ impl DbRequestHandler {
                 }))
             })
             .collect();
+        NodeController::<T>::sort_list_items(&mut items, &sorts);
         if let Some(ref pagination) = pagination {
             items = items
                 .into_iter()
@@ -1497,7 +1473,8 @@ impl DbRequestHandler {
                 .collect();
         }
         items.truncate(MAX_LIST_RESULTS);
-        let flattened = helpers::flatten_list_items(items);
+        let projected = NodeController::<T>::apply_list_projection(items, projection.as_deref());
+        let flattened = helpers::flatten_list_items(projected);
 
         let result = json!({
             "status": "ok",
@@ -1520,7 +1497,6 @@ impl DbRequestHandler {
                 id,
                 data,
                 constraint_data,
-                partition,
                 request_id,
                 now_ms,
                 sender,
@@ -1558,11 +1534,8 @@ impl DbRequestHandler {
                                 controller
                                     .commit_unique_constraints(
                                         &entity,
-                                        &id,
                                         &constraint_data,
-                                        partition,
                                         &request_id,
-                                        now_ms,
                                     )
                                     .await;
                                 helpers::json_ok_with_id(db_entity.id_str(), &data)
@@ -1650,14 +1623,7 @@ impl DbRequestHandler {
                         {
                             Ok(db_entity) => {
                                 controller
-                                    .commit_unique_constraints(
-                                        &entity,
-                                        &id,
-                                        &new_diff,
-                                        partition,
-                                        &request_id,
-                                        now_ms,
-                                    )
+                                    .commit_unique_constraints(&entity, &new_diff, &request_id)
                                     .await;
                                 controller
                                     .release_unique_constraints(
@@ -1708,8 +1674,12 @@ impl DbRequestHandler {
         side_effects: Vec<crate::cluster::node_controller::fk::FkReverseLookupResult>,
         continuation: FkDeleteContinuation,
     ) -> Option<super::super::db_handler::DbPublishResponse> {
-        if let Some(msg) = restrict_error {
-            let payload = Self::json_error(409, &msg);
+        let (entity, id) = continuation.entity_id();
+        let refusal = controller
+            .delete_precondition(entity, id, continuation.expected_version())
+            .err()
+            .or_else(|| restrict_error.map(|msg| Self::json_error(409, &msg)));
+        if let Some(payload) = refusal {
             return match continuation {
                 FkDeleteContinuation::DeleteFromDbHandler {
                     response_topic,
@@ -1732,6 +1702,7 @@ impl DbRequestHandler {
                 client_id,
                 response_topic,
                 correlation_data,
+                ..
             } => {
                 let plan = match controller.plan_fk_delete(
                     &entity,

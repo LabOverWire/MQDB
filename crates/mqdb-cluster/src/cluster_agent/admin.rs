@@ -3,6 +3,8 @@
 
 use super::{AdminRequest, ClusteredAgent};
 use crate::cluster::{NUM_PARTITIONS, NodeId, PartitionId};
+use mqdb_agent::response_limit::{ReplyKind, publish_reply};
+use mqdb_core::protocol::parse_admin_topic;
 use mqdb_core::transport::{ErrorCode, Response};
 use mqtt5::broker::auth::ComprehensiveAuthProvider;
 use mqtt5::broker::{AclRule, Permission};
@@ -87,12 +89,8 @@ impl ClusteredAgent {
             properties: props,
             ..Default::default()
         };
-        if let Err(e) = client
-            .publish_with_options(&response_topic, payload, options)
-            .await
-        {
-            warn!(error = %e, "failed to send admin response");
-        }
+        let kind = parse_admin_topic(&req.topic).map_or(ReplyKind::Read, |op| ReplyKind::from(&op));
+        publish_reply(client, &response_topic, payload, options, kind).await;
     }
 
     async fn handle_constraint_request(&self, rest: &str, payload: &[u8]) -> Response {
@@ -935,4 +933,19 @@ async fn handle_acl_assignment_list(
     };
     let roles = auth.acl_manager().get_user_roles(user).await;
     Response::ok(json!(roles))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_constraint_the_node_cannot_store_answers_500() {
+        let response = super::ClusteredAgent::constraint_add_response(
+            Err(crate::cluster::db::ConstraintStoreError::StoreFailed),
+            "x",
+        );
+        assert!(matches!(
+            response,
+            mqdb_core::transport::Response::Error { code: 500, .. }
+        ));
+    }
 }

@@ -103,10 +103,8 @@ fn written_by_normal_paths(backend: &Arc<dyn StorageBackend>) -> StoreManager {
         store.commit_idempotency(session_part, IDEMPOTENCY_KEY, b"{\"ok\":true}"),
     );
 
-    let schema = store
-        .db_schema
-        .register(ENTITY, b"{\"fields\":[]}")
-        .unwrap();
+    let schema =
+        crate::cluster::test_support::register_schema(&store.db_schema, ENTITY, b"{\"fields\":[]}");
     persist(
         &store,
         ReplicationWrite::new(
@@ -278,6 +276,96 @@ fn an_imported_snapshot_is_recovered_after_a_restart() {
     import_every_partition(&source, &with_storage(2, &joiner_disk));
 
     assert_holds_everything(&recovered(&joiner_disk));
+}
+
+#[test]
+fn an_imported_offset_for_a_consumer_id_containing_a_colon_survives_a_restart() {
+    let consumer = "dev:1";
+    let offset_partition = PartitionId::new(10).unwrap();
+    let source_disk: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    let source = with_storage(1, &source_disk);
+    persist(
+        &source,
+        source
+            .commit_offset_replicated(consumer, offset_partition, 42, 1)
+            .1,
+    );
+
+    let joiner_disk: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    let joiner = with_storage(2, &joiner_disk);
+    let consumer_partition = session_partition(consumer);
+    joiner
+        .import_partition(
+            consumer_partition,
+            &source.export_partition(consumer_partition).unwrap(),
+        )
+        .unwrap();
+
+    assert_eq!(
+        joiner.offsets.get_sequence(consumer, offset_partition),
+        Some(42)
+    );
+    assert_eq!(disk(&joiner_disk), disk(&source_disk));
+    assert_eq!(
+        recovered(&joiner_disk)
+            .offsets
+            .get_sequence(consumer, offset_partition),
+        Some(42)
+    );
+}
+
+#[test]
+fn a_stale_offset_cleaned_up_is_not_recovered_after_a_restart() {
+    let consumer = "dev:1";
+    let offset_partition = PartitionId::new(10).unwrap();
+    let store_disk: Arc<dyn StorageBackend> = Arc::new(MemoryBackend::new());
+    let store = with_storage(1, &store_disk);
+    persist(
+        &store,
+        store
+            .commit_offset_replicated(consumer, offset_partition, 42, 1)
+            .1,
+    );
+
+    assert_eq!(store.cleanup_stale_offsets(u64::MAX), Ok(1));
+
+    assert!(store.offsets.get(consumer, offset_partition).is_none());
+    assert!(
+        recovered(&store_disk)
+            .offsets
+            .get(consumer, offset_partition)
+            .is_none()
+    );
+}
+
+#[test]
+fn a_failed_stale_offset_removal_is_retried() {
+    let consumer = "dev:1";
+    let offset_partition = PartitionId::new(10).unwrap();
+    let faulty = FaultyBackend::shared();
+    let store_disk: Arc<dyn StorageBackend> = faulty.clone();
+    let store = with_storage(1, &store_disk);
+    persist(
+        &store,
+        store
+            .commit_offset_replicated(consumer, offset_partition, 42, 1)
+            .1,
+    );
+
+    faulty.fail_writes(true);
+    let first = store.cleanup_stale_offsets(u64::MAX);
+    faulty.fail_writes(false);
+    let second = store.cleanup_stale_offsets(u64::MAX);
+
+    let in_memory = store.offsets.get(consumer, offset_partition).is_some();
+    let on_disk_after_restart = recovered(&store_disk)
+        .offsets
+        .get(consumer, offset_partition)
+        .is_some();
+    assert!(
+        in_memory == on_disk_after_restart,
+        "first={first:?} second={second:?} in_memory={in_memory} recovered={on_disk_after_restart}"
+    );
 }
 
 #[test]
