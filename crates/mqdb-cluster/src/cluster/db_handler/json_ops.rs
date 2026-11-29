@@ -605,7 +605,10 @@ impl DbRequestHandler {
         let mut data =
             match mqdb_core::ttl::resolve_ttl_expiry(parsed, std::time::SystemTime::now()) {
                 Ok(v) => v,
-                Err(e) => return JsonOpResult::Response(Self::json_error(500, &e.to_string())),
+                Err(e) => {
+                    tracing::error!(error = %e, "internal error in client request");
+                    return JsonOpResult::Response(Self::json_error(500, "internal error"));
+                }
             };
 
         if let Value::Object(ref mut obj) = data {

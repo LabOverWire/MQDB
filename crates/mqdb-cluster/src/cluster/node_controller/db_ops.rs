@@ -1818,7 +1818,10 @@ impl<T: ClusterTransport> NodeController<T> {
         let mut data =
             match mqdb_core::ttl::resolve_ttl_expiry(parsed, std::time::SystemTime::now()) {
                 Ok(v) => v,
-                Err(e) => return (Self::json_error(500, &e.to_string()), None),
+                Err(e) => {
+                    tracing::error!(error = %e, "internal error in client request");
+                    return (Self::json_error(500, "internal error"), None);
+                }
             };
 
         if let serde_json::Value::Object(ref mut obj) = data {
