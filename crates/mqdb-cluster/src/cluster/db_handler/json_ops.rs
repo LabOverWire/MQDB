@@ -32,6 +32,7 @@ pub(super) enum JsonOpResult {
 enum ShareResolution {
     Rewrite(Vec<u8>),
     Suspended,
+    Refused(Vec<u8>),
 }
 
 struct JsonOpContext<'a> {
@@ -406,6 +407,7 @@ impl DbRequestHandler {
                     .await
                 {
                     Some(ShareResolution::Suspended) => return JsonOpResult::NoResponse,
+                    Some(ShareResolution::Refused(err)) => return JsonOpResult::Response(err),
                     Some(ShareResolution::Rewrite(p)) => Some(p),
                     None => None,
                 }
@@ -495,15 +497,22 @@ impl DbRequestHandler {
             }
             JsonDbOp::Share => {
                 let grantee_key = crypto.blind_index(SHARES_ENTITY, &email);
-                let grantee_email = crypto.encrypt_field(SHARES_ENTITY, &email).ok();
+                let grantee_email = match controller.encrypt_grantee_email(&crypto, &email) {
+                    Ok(ciphertext) => ciphertext,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "share grantee email not encrypted");
+                        return Some(ShareResolution::Refused(Self::json_error(
+                            500,
+                            "failed to encrypt grantee",
+                        )));
+                    }
+                };
                 let email_hash = crypto.blind_index(crate::cluster::entity::IDENTITY_LINKS, &raw);
                 let local = controller.local_identity_canonical(&email_hash);
                 if local.is_some() || !controller.has_remote_nodes() {
                     let mut rewritten = value;
                     rewritten["grantee_key"] = json!(grantee_key);
-                    if let Some(ref email_ct) = grantee_email {
-                        rewritten["grantee_email"] = json!(email_ct);
-                    }
+                    rewritten["grantee_email"] = json!(grantee_email);
                     rewritten["grantee"] = json!(local);
                     Some(ShareResolution::Rewrite(
                         serde_json::to_vec(&rewritten).ok()?,

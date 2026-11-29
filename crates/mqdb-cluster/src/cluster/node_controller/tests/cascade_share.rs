@@ -399,7 +399,7 @@ async fn a_superseded_share_reports_the_same_counts_as_any_share() {
         entity: "diagrams".to_string(),
         id: "alice-d".to_string(),
         grantee_key: "carol-email-hash".to_string(),
-        grantee_email: None,
+        grantee_email: "ciphertext".into(),
         permission: "edit".to_string(),
         cascade: true,
         granted_by: "alice".to_string(),

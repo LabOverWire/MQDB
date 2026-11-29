@@ -3025,6 +3025,32 @@ async fn cluster_identity_share_resolves_canonical_grantee() {
 
 #[cfg(feature = "http-api")]
 #[tokio::test]
+async fn cluster_identity_share_refused_when_grantee_email_not_encrypted() {
+    let (handler, mut ctrl, crypto) = identity_share_setup().await;
+    seed_identity_link(&mut ctrl, &crypto, "user@example.com", "canon-1").await;
+    ctrl.fail_grantee_email_encryption = true;
+
+    let out = resp_json(
+        &handler,
+        &mut ctrl,
+        "$DB/diagrams/d1/share",
+        &grant_payload("user@example.com", "view"),
+        "alice",
+    )
+    .await;
+    assert_eq!(out["status"], "error");
+    assert_eq!(out["code"], 500);
+
+    let shares = resp_json(&handler, &mut ctrl, "$DB/diagrams/d1/shares", &[], "alice").await;
+    assert_eq!(shares["data"], serde_json::json!([]));
+    assert_eq!(
+        resp_json(&handler, &mut ctrl, "$DB/diagrams/d1", &[], "canon-1").await["code"],
+        403
+    );
+}
+
+#[cfg(feature = "http-api")]
+#[tokio::test]
 async fn cluster_identity_share_unresolved_is_pending() {
     let (handler, mut ctrl, _) = identity_share_setup().await;
 
@@ -3089,7 +3115,9 @@ fn suspended_resolution(
         entity: "diagrams".into(),
         id: "d1".into(),
         grantee_key: grantee_key.clone(),
-        grantee_email: None,
+        grantee_email: crypto
+            .encrypt_field(mqdb_core::types::SHARES_ENTITY, email)
+            .unwrap(),
         permission: "view".into(),
         cascade: false,
         granted_by: "alice".into(),
@@ -3176,6 +3204,8 @@ async fn cluster_identity_inflight_resolution_completes_when_not_unshared() {
         resp_json(&handler, &mut ctrl, "$DB/diagrams/d1", &[], "canon-1").await["status"],
         "ok"
     );
+    let shares = resp_json(&handler, &mut ctrl, "$DB/diagrams/d1/shares", &[], "alice").await;
+    assert_eq!(shares["data"][0]["grantee_email"], "user@example.com");
 }
 
 fn presence_handler_with_transport() -> PresenceHarness {
