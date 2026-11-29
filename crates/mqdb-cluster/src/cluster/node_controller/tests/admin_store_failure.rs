@@ -121,6 +121,7 @@ async fn a_client_location_the_node_cannot_store_is_kept_and_broadcast() {
     let backend = FaultyBackend::shared();
     let mut ctrl = controller_with_peers(&backend);
     backend.fail_writes(true);
+    let order = ctrl.stores().client_locations.connect_here("c1");
     let location = ReplicationWrite::new(
         crate::cluster::session_partition("c1"),
         Operation::Insert,
@@ -128,7 +129,7 @@ async fn a_client_location_the_node_cannot_store_is_kept_and_broadcast() {
         0,
         entity::CLIENT_LOCATIONS.to_string(),
         client_location_key("c1"),
-        ClientLocationEntry::create("c1", node(1)).to_be_bytes(),
+        ClientLocationEntry::create("c1", node(1)).encode_ordered(order),
     );
 
     let written = ctrl.write_or_forward_with_event(location, None, &[]).await;
@@ -177,6 +178,7 @@ async fn a_peer_that_cannot_store_a_client_location_still_keeps_it_in_memory() {
     let failing = FaultyBackend::shared();
     let mut peer = ctrl_with(2, &failing, &[1]);
     failing.fail_writes(true);
+    let order = origin.stores().client_locations.connect_here("c1");
     let location = ReplicationWrite::new(
         crate::cluster::session_partition("c1"),
         Operation::Insert,
@@ -184,7 +186,7 @@ async fn a_peer_that_cannot_store_a_client_location_still_keeps_it_in_memory() {
         0,
         entity::CLIENT_LOCATIONS.to_string(),
         client_location_key("c1"),
-        ClientLocationEntry::create("c1", node(1)).to_be_bytes(),
+        ClientLocationEntry::create("c1", node(1)).encode_ordered(order),
     );
     origin.write_or_forward(location).await;
     for write in sent_write_requests(&origin, node(2)) {
