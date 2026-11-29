@@ -3,6 +3,21 @@
 
 use std::path::{Path, PathBuf};
 
+fn check_username(username: &str) -> Result<(), String> {
+    let refused = username.is_empty()
+        || username.contains(':')
+        || username.starts_with('#')
+        || username.trim() != username
+        || username.chars().any(char::is_control);
+    if refused {
+        Err(format!(
+            "invalid username {username:?}: it must be non-empty, without ':' or control characters, not start with '#' and not start or end with whitespace"
+        ))
+    } else {
+        Ok(())
+    }
+}
+
 fn read_user_file(path: &Path) -> Result<String, String> {
     match std::fs::read_to_string(path) {
         Ok(contents) => Ok(contents),
@@ -32,9 +47,7 @@ pub(crate) fn cmd_passwd(
     stdout: bool,
     file: Option<PathBuf>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    if username.is_empty() || username.contains(':') {
-        return Err("username must be non-empty and cannot contain ':' character".into());
-    }
+    check_username(username)?;
     if delete {
         let path = file.ok_or("--file is required for --delete")?;
         let contents = std::fs::read_to_string(&path)
@@ -107,9 +120,7 @@ pub(crate) fn cmd_scram(
     };
     use std::collections::HashMap;
 
-    if username.contains(':') {
-        return Err("username cannot contain ':' character".into());
-    }
+    check_username(username)?;
     if iterations < 10000 {
         return Err("iteration count must be at least 10000".into());
     }
@@ -241,9 +252,18 @@ mod tests {
     }
 
     #[test]
-    fn passwd_refuses_a_username_with_a_colon() {
-        let refused = cmd_passwd("alice:x", Some("pw".into()), false, true, None);
-        assert!(refused.is_err());
+    fn usernames_the_broker_cannot_load_are_refused_by_both_commands() {
+        for name in ["", "alice:x", "#alice", " alice", "alice ", "a\nb"] {
+            assert!(
+                cmd_passwd(name, Some("pw".into()), false, true, None).is_err(),
+                "passwd {name:?}"
+            );
+            assert!(
+                cmd_scram(name, Some("pw".into()), false, true, None, 10000).is_err(),
+                "scram {name:?}"
+            );
+        }
+        assert!(cmd_passwd("alice.smith@example", Some("pw".into()), false, true, None).is_ok());
     }
 
     #[test]
