@@ -862,7 +862,7 @@ fn start_suite_cluster(
     ports: &[u16],
     setup: SuiteSetup,
 ) -> Result<SuiteCluster, String> {
-    let busy = busy_ports(ports);
+    let busy = busy_ports(std::net::Ipv4Addr::LOCALHOST.into(), ports);
     if !busy.is_empty() {
         return Err(format!(
             "ports {busy:?} are already in use; this suite starts its own cluster, so pick a free block with --base-port"

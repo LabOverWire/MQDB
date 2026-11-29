@@ -39,24 +39,24 @@ fn ensure_dev_passwd(exe: &Path, db_prefix: &str) -> Result<PathBuf, Box<dyn std
 pub(crate) const TRANSPORT_PORT_OFFSET: u8 = 50;
 const NODE_READY_TIMEOUT: Duration = Duration::from_secs(30);
 
-pub(crate) fn port_in_use(port: u16) -> bool {
-    let local = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-    TcpStream::connect_timeout(&local, Duration::from_millis(300)).is_ok()
-        || UdpSocket::bind(local).is_err()
+pub(crate) fn port_in_use(ip: IpAddr, port: u16) -> bool {
+    let addr = SocketAddr::new(ip, port);
+    TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_ok()
+        || UdpSocket::bind(addr).is_err()
 }
 
-pub(crate) fn busy_ports(ports: &[u16]) -> Vec<u16> {
+pub(crate) fn busy_ports(ip: IpAddr, ports: &[u16]) -> Vec<u16> {
     ports
         .iter()
         .flat_map(|&port| [port, port + u16::from(TRANSPORT_PORT_OFFSET)])
-        .filter(|&port| port_in_use(port))
+        .filter(|&port| port_in_use(ip, port))
         .collect()
 }
 
-fn refuse_busy_node_ports(base_port: u16, nodes: u8) -> Result<(), String> {
+fn refuse_busy_node_ports(ip: IpAddr, base_port: u16, nodes: u8) -> Result<(), String> {
     let busy: Vec<String> = (1..=nodes)
         .flat_map(|node_id| {
-            busy_ports(&[node_port(base_port, node_id)])
+            busy_ports(ip, &[node_port(base_port, node_id)])
                 .into_iter()
                 .map(move |port| format!("node {node_id} port {port}"))
         })
@@ -285,7 +285,7 @@ pub(crate) fn cmd_dev_start_cluster(
 ) -> Result<Vec<StartedNode>, Box<dyn std::error::Error>> {
     let nodes = options.nodes;
     check_port_block(options.base_port, nodes)?;
-    refuse_busy_node_ports(options.base_port, nodes)?;
+    let probe_ip = probe_addr(&options.bind_host, options.base_port)?.ip();
     let db_prefix = absolute_prefix(&options.db_prefix)?;
 
     if options.clean {
@@ -301,6 +301,7 @@ pub(crate) fn cmd_dev_start_cluster(
                 .then_some(generated_passwd.as_path()),
         )?;
     }
+    refuse_busy_node_ports(probe_ip, options.base_port, nodes)?;
 
     let exe = std::env::current_exe()?;
     let passwd_path = match &options.passwd {
@@ -315,7 +316,6 @@ pub(crate) fn cmd_dev_start_cluster(
         options.bind_host
     );
 
-    let probe_ip = probe_addr(&options.bind_host, options.base_port)?.ip();
     let mut started: Vec<StartedNode> = Vec::with_capacity(usize::from(nodes));
     for node_id in 1..=nodes {
         let addr = SocketAddr::new(probe_ip, node_port(options.base_port, node_id));
@@ -486,10 +486,8 @@ mod tests {
         }
     }
 
-    fn free_addr() -> SocketAddr {
-        std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-            .and_then(|listener| listener.local_addr())
-            .expect("free port")
+    fn unlistened_addr() -> SocketAddr {
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 1))
     }
 
     fn reap(node: &mut StartedNode) {
@@ -501,7 +499,7 @@ mod tests {
     fn a_node_that_exits_before_listening_is_named() {
         let root = tempfile::TempDir::new().expect("temp dir");
         let mut node = stand_in(2, "exit 3", root.path());
-        let outcome = wait_until_listening(&mut node, free_addr(), Duration::from_secs(10));
+        let outcome = wait_until_listening(&mut node, unlistened_addr(), Duration::from_secs(10));
         let error = outcome.expect_err("an exited node is not ready");
         assert!(error.starts_with("node 2 exited"), "{error}");
         assert!(error.contains("mqdb.log"), "{error}");
@@ -511,7 +509,8 @@ mod tests {
     fn a_node_that_never_listens_times_out_by_name() {
         let root = tempfile::TempDir::new().expect("temp dir");
         let mut node = stand_in(3, "sleep 30", root.path());
-        let outcome = wait_until_listening(&mut node, free_addr(), Duration::from_millis(300));
+        let outcome =
+            wait_until_listening(&mut node, unlistened_addr(), Duration::from_millis(300));
         reap(&mut node);
         let error = outcome.expect_err("a silent node is not ready");
         assert!(
@@ -555,9 +554,19 @@ mod tests {
         let listener =
             std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind listener");
         let port = listener.local_addr().expect("local addr").port();
-        let error = refuse_busy_node_ports(port - 1, 2).expect_err("node 2's port is held");
+        let error = refuse_busy_node_ports(Ipv4Addr::LOCALHOST.into(), port - 1, 2)
+            .expect_err("node 2's port is held");
         assert!(error.contains(&format!("node 2 port {port}")), "{error}");
         assert!(!error.contains(&format!("node 1 port {port}")), "{error}");
+    }
+
+    #[test]
+    fn a_port_held_on_the_bind_host_is_refused_even_when_loopback_v4_is_free() {
+        let held = std::net::TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).expect("bind [::1]");
+        let port = held.local_addr().expect("held address").port();
+        let probe = probe_addr("::1", port).expect("probe address");
+        let error = refuse_busy_node_ports(probe.ip(), port, 1).expect_err("[::1] port is held");
+        assert!(error.contains(&format!("node 1 port {port}")), "{error}");
     }
 
     #[test]
@@ -595,7 +604,7 @@ mod tests {
         let listener =
             std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind listener");
         let port = listener.local_addr().expect("local addr").port();
-        assert!(port_in_use(port));
+        assert!(port_in_use(Ipv4Addr::LOCALHOST.into(), port));
         drop(listener);
     }
 
@@ -603,7 +612,7 @@ mod tests {
     fn a_bound_udp_port_is_reported_busy() {
         let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind udp");
         let port = socket.local_addr().expect("local addr").port();
-        assert!(port_in_use(port));
+        assert!(port_in_use(Ipv4Addr::LOCALHOST.into(), port));
         drop(socket);
     }
 
