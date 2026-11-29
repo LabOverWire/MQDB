@@ -7,6 +7,7 @@ use mqdb_core::entity::Entity;
 use mqdb_core::error::{Error, Result};
 use mqdb_core::events::ChangeEvent;
 use mqdb_core::keys;
+use mqdb_core::ttl::resolve_ttl_expiry;
 use mqdb_core::types::ScopeConfig;
 use mqdb_core::{Filter, FilterOp};
 use serde_json::Value;
@@ -154,21 +155,6 @@ impl Database {
             .await
     }
 
-    pub fn resolve_ttl_expiry(mut data: Value) -> Result<Value> {
-        if let Value::Object(ref mut obj) = data
-            && let Some(ttl_secs) = obj.get("ttl_secs").and_then(Value::as_u64)
-        {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_err(|e| Error::SystemTime(format!("failed to get system time: {e}")))?
-                .as_secs();
-            let expires_at = now.saturating_add(ttl_secs);
-            obj.insert("_expires_at".to_string(), Value::Number(expires_at.into()));
-            obj.remove("ttl_secs");
-        }
-        Ok(data)
-    }
-
     async fn insert_new_record(
         &self,
         entity_name: String,
@@ -187,7 +173,7 @@ impl Database {
             generated
         };
 
-        let mut data = Self::resolve_ttl_expiry(data)?;
+        let mut data = resolve_ttl_expiry(data, std::time::SystemTime::now())?;
 
         if let Value::Object(ref mut obj) = data {
             obj.remove("_version");

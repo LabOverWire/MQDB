@@ -471,9 +471,13 @@ impl ClusteredAgent {
     }
 
     async fn handle_ttl_cleanup(&self) {
-        let now_secs = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
+        let now_secs = match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+            Ok(duration) => duration.as_secs(),
+            Err(e) => {
+                warn!("TTL cleanup: failed to get system time: {e}");
+                return;
+            }
+        };
         let mut ctrl = self.controller.write().await;
         let reaped = ctrl.reap_expired_ttl(now_secs).await;
         if reaped > 0 {
