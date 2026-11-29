@@ -242,3 +242,153 @@ mod tests {
         assert_eq!(decoded.user_properties, fwd.user_properties);
     }
 }
+
+#[cfg(test)]
+mod takeover_race {
+    use super::super::ClusterEventHandler;
+    use crate::cluster::db_handler::tests::{MockTransport, create_test_controller};
+    use crate::cluster::share_routing::BrokerView;
+    use crate::cluster::transport::ClusterMessage;
+    use crate::cluster::{ForwardedPublish, NodeId, PartitionId};
+    use mqtt5::broker::events::{BrokerEventHandler, ClientConnectEvent, ClientDisconnectEvent};
+    use mqtt5::broker::router::MessageRouter;
+    use mqtt5::broker::storage::{ClientSession, DynamicStorage, MemoryBackend, StorageBackend};
+    use mqtt5::{QoS, WillMessage, WillProperties};
+    use std::future::Future;
+    use std::sync::{Arc, Mutex, OnceLock};
+    use std::task::Poll;
+
+    const HOLDER: &str = "holder";
+    const WILL_TOPIC: &str = "allowed/will-b";
+    type Outbox = Arc<Mutex<Vec<(NodeId, ClusterMessage)>>>;
+
+    fn node(id: u16) -> NodeId {
+        NodeId::validated(id).unwrap()
+    }
+
+    fn will(tag: &str) -> WillMessage {
+        WillMessage {
+            topic: WILL_TOPIC.to_string(),
+            payload: format!("payload-{tag}").into_bytes(),
+            qos: QoS::AtLeastOnce,
+            retain: false,
+            properties: WillProperties {
+                content_type: Some(format!("ct-{tag}")),
+                ..WillProperties::default()
+            },
+        }
+    }
+
+    fn connect_event(tag: &str) -> ClientConnectEvent {
+        ClientConnectEvent {
+            client_id: HOLDER.into(),
+            user_id: Some("alice".into()),
+            clean_start: true,
+            session_expiry_interval: 0,
+            will_topic: Some(WILL_TOPIC.into()),
+            will_payload: Some(format!("payload-{tag}").into_bytes().into()),
+            will_qos: Some(QoS::AtLeastOnce),
+            will_retain: Some(false),
+        }
+    }
+
+    fn drop_event() -> ClientDisconnectEvent {
+        ClientDisconnectEvent {
+            client_id: HOLDER.into(),
+            user_id: Some("alice".into()),
+            reason: mqtt5::types::ReasonCode::UnspecifiedError,
+            unexpected: true,
+        }
+    }
+
+    fn forwarded(outbox: &Outbox) -> Vec<ForwardedPublish> {
+        outbox
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(_, m)| match m {
+                ClusterMessage::ForwardedPublish(f) if f.topic == WILL_TOPIC => Some(f.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn setup() -> (
+        ClusterEventHandler<MockTransport>,
+        Outbox,
+        Arc<DynamicStorage>,
+    ) {
+        let transport = MockTransport::new(node(1));
+        let outbox = Arc::clone(&transport.outbox);
+        let ctrl = create_test_controller(node(1), transport);
+        ctrl.stores()
+            .topics
+            .subscribe(WILL_TOPIC, "watcher", PartitionId::ZERO, 1)
+            .unwrap();
+        ctrl.stores()
+            .client_locations
+            .claim("watcher", node(2), None);
+        let storage = Arc::new(DynamicStorage::Memory(MemoryBackend::new()));
+        let view = Arc::new(OnceLock::new());
+        assert!(
+            view.set(BrokerView::new(
+                Arc::new(MessageRouter::new()),
+                Some(Arc::clone(&storage))
+            ))
+            .is_ok()
+        );
+        let handler = ClusterEventHandler::new(node(1), Arc::new(tokio::sync::RwLock::new(ctrl)))
+            .with_broker_view(view)
+            .with_presence(true);
+        (handler, outbox, storage)
+    }
+
+    async fn store(storage: &DynamicStorage, tag: &str) {
+        let mut session = ClientSession::new_with_will(HOLDER, true, Some(0), Some(will(tag)));
+        session.mark_connected(1);
+        storage.store_session(session).await.unwrap();
+    }
+
+    async fn poll_once<F: Future + ?Sized>(fut: &mut std::pin::Pin<Box<F>>) -> bool {
+        std::future::poll_fn(|cx| Poll::Ready(fut.as_mut().poll(cx).is_ready())).await
+    }
+
+    fn cached(handler: &ClusterEventHandler<MockTransport>) -> Option<String> {
+        handler
+            .wills
+            .connected
+            .lock()
+            .unwrap()
+            .get(HOLDER)
+            .and_then(|w| w.properties.content_type.clone())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_reconnect_during_the_last_disconnect_keeps_each_will_its_own_properties() {
+        let (handler, outbox, storage) = setup();
+        store(&storage, "w1").await;
+        handler.on_client_connect(connect_event("w1")).await;
+
+        let guard = handler.controller.write().await;
+        let mut old = handler.on_client_disconnect(drop_event());
+        let old_done = poll_once(&mut old).await;
+        store(&storage, "w2").await;
+        let mut new = handler.on_client_connect(connect_event("w2"));
+        let new_done = poll_once(&mut new).await;
+        drop(guard);
+        tokio::join!(old, new);
+
+        let old_will_type = forwarded(&outbox)
+            .first()
+            .and_then(|f| f.properties().and_then(|p| p.content_type.clone()));
+        assert_eq!(
+            (old_done, new_done, old_will_type, cached(&handler)),
+            (
+                false,
+                false,
+                Some("ct-w1".to_string()),
+                Some("ct-w2".to_string())
+            )
+        );
+    }
+}

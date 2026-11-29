@@ -137,6 +137,11 @@ impl<T: ClusterTransport + 'static> BrokerEventHandler for ClusterEventHandler<T
             }
 
             let last_connection = self.live_connections.is_last(&event.client_id);
+            let will = if last_connection {
+                self.wills.disconnected(&event.client_id)
+            } else {
+                None
+            };
             if self.presence
                 && last_connection
                 && !self.client_is_live_elsewhere(&event.client_id).await
@@ -163,7 +168,6 @@ impl<T: ClusterTransport + 'static> BrokerEventHandler for ClusterEventHandler<T
 
             self.reconcile_local_shares(&event.client_id, false).await;
 
-            let will = self.wills.disconnected(&event.client_id);
             let will_shares = if event.unexpected {
                 self.will_shares(&event.client_id).await
             } else {
