@@ -29,7 +29,7 @@ pub use subscription_resync::{
     ListingDigest, ResyncRequest, ResyncedClient, ResyncedPattern, ResyncedTopic,
     SubscriptionResync,
 };
-pub use types::{AckStatus, JsonDbOp, MessageType, Operation, QueryStatus};
+pub use types::{AckStatus, JsonDbOp, Operation, QueryStatus};
 pub use unique::{
     UniqueCommitRequest, UniqueCommitResponse, UniqueReassertRequest, UniqueReleaseRequest,
     UniqueReleaseResponse, UniqueReplicateAck, UniqueReserveRequest, UniqueReserveResponse,

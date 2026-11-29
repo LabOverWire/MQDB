@@ -1008,7 +1008,7 @@ QUIC preferred for multi-node clusters:
 
 ### 2.1 Wire Format
 
-All cluster messages follow this format (`crates/mqdb-cluster/src/cluster/mqtt_transport.rs:318-389`):
+All cluster messages follow this format, written by `serialize_message` in `crates/mqdb-cluster/src/cluster/quic_transport.rs` and read by `InboundMessage::parse_from_payload` in `crates/mqdb-cluster/src/cluster/transport.rs`:
 
 ```
 [sender_node_id: 2 bytes BE][message_type: 1 byte][serialized_data: variable]
@@ -1019,7 +1019,7 @@ All cluster messages follow this format (`crates/mqdb-cluster/src/cluster/mqtt_t
 | Code | Type | Purpose |
 |------|------|---------|
 | 0 | `Heartbeat` | Node liveness and partition claims |
-| 1 | `DetailedHeartbeat` | Reserved (defined in `protocol.rs` but unused in wire format) |
+| 1 | — | Unused; not decoded |
 | 2 | `DeathNotice` | Node declared dead |
 | 3 | `DrainNotification` | Node draining for shutdown |
 | 10 | `Write` | ReplicationWrite to replicas |
@@ -1031,7 +1031,11 @@ All cluster messages follow this format (`crates/mqdb-cluster/src/cluster/mqtt_t
 | 21 | `RequestVoteResponse` | Raft election response |
 | 22 | `AppendEntries` | Raft log replication |
 | 23 | `AppendEntriesResponse` | Raft log replication ack |
+| 24 | `InstallSnapshot` | Raft snapshot install |
 | 30 | `ForwardedPublish` | Client publish to remote subscriber |
+| 31 | `ChangeEvent` | Change event sent between nodes |
+| 32 | `ChangeEventAck` | Change event delivery ack |
+| 33 | `ChangeEventPrune` | Prune acknowledged change events |
 | 40 | `SnapshotRequest` | Request partition snapshot |
 | 41 | `SnapshotChunk` | Snapshot data chunk |
 | 42 | `SnapshotComplete` | Snapshot transfer complete |
@@ -1043,6 +1047,9 @@ All cluster messages follow this format (`crates/mqdb-cluster/src/cluster/mqtt_t
 | 55 | `JsonDbResponse` | JSON database operation response |
 | 60 | `WildcardBroadcast` | Wildcard subscription broadcast |
 | 61 | `TopicSubscriptionBroadcast` | Individual topic subscription broadcast |
+| 62 | `PresenceBroadcast` | Presence feed broadcast |
+| 63 | `SubscriptionResyncRequest` | Ask a peer for its clients' subscriptions and locations |
+| 64 | `SubscriptionResync` | Subscription resync listing |
 | 70 | `PartitionUpdate` | Copy of an applied assignment; no longer sent, ignored when an older node sends it |
 | 80 | `UniqueReserveRequest` | Reserve unique constraint value |
 | 81 | `UniqueReserveResponse` | Unique reservation response |
