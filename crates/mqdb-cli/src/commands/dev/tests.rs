@@ -7,8 +7,7 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use super::cluster::{
-    BridgeDirection, StartClusterOptions, busy_ports, check_port_block, cmd_dev_start_cluster,
-    exited_node,
+    BridgeDirection, StartClusterOptions, check_port_block, cmd_dev_start_cluster, exited_node,
 };
 use super::helpers::{StartedNode, absolute_prefix, cmd_dev_clean, stop_started_nodes};
 
@@ -862,13 +861,6 @@ fn start_suite_cluster(
     ports: &[u16],
     setup: SuiteSetup,
 ) -> Result<SuiteCluster, String> {
-    let busy = busy_ports(std::net::Ipv4Addr::LOCALHOST.into(), ports);
-    if !busy.is_empty() {
-        return Err(format!(
-            "ports {busy:?} are already in use; this suite starts its own cluster, so pick a free block with --base-port"
-        ));
-    }
-
     let prefix = absolute_prefix(&format!(
         "{}-{}-{}",
         options.db_prefix, setup.dir, options.base_port

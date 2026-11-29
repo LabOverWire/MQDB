@@ -39,21 +39,25 @@ fn ensure_dev_passwd(exe: &Path, db_prefix: &str) -> Result<PathBuf, Box<dyn std
 pub(crate) const TRANSPORT_PORT_OFFSET: u8 = 50;
 const NODE_READY_TIMEOUT: Duration = Duration::from_secs(30);
 
-pub(crate) fn port_in_use(ip: IpAddr, port: u16) -> bool {
+fn port_in_use(ip: IpAddr, port: u16) -> bool {
     let addr = SocketAddr::new(ip, port);
     TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_ok()
-        || UdpSocket::bind(addr).is_err()
+        || matches!(UdpSocket::bind(addr), Err(e) if e.kind() == std::io::ErrorKind::AddrInUse)
 }
 
-pub(crate) fn busy_ports(ip: IpAddr, ports: &[u16]) -> Vec<u16> {
+fn busy_ports(ip: IpAddr, ports: &[u16]) -> Vec<u16> {
     ports
         .iter()
-        .flat_map(|&port| [port, port + u16::from(TRANSPORT_PORT_OFFSET)])
+        .flat_map(|&port| {
+            std::iter::once(port).chain(port.checked_add(u16::from(TRANSPORT_PORT_OFFSET)))
+        })
         .filter(|&port| port_in_use(ip, port))
         .collect()
 }
 
 fn refuse_busy_node_ports(ip: IpAddr, base_port: u16, nodes: u8) -> Result<(), String> {
+    UdpSocket::bind((ip, 0))
+        .map_err(|e| format!("--bind-host {ip} cannot be bound on this machine: {e}"))?;
     let busy: Vec<String> = (1..=nodes)
         .flat_map(|node_id| {
             busy_ports(ip, &[node_port(base_port, node_id)])
@@ -561,7 +565,23 @@ mod tests {
     }
 
     #[test]
-    fn a_port_held_on_the_bind_host_is_refused_even_when_loopback_v4_is_free() {
+    fn a_port_whose_transport_port_would_overflow_is_probed_without_panicking() {
+        let busy = busy_ports(Ipv4Addr::LOCALHOST.into(), &[65500]);
+        assert!(busy.iter().all(|&port| port == 65500), "{busy:?}");
+    }
+
+    #[test]
+    fn a_bind_host_that_is_not_a_local_address_is_named_not_reported_busy() {
+        let error = refuse_busy_node_ports("192.0.2.1".parse().expect("test-net ip"), 34600, 1)
+            .expect_err("a non-local bind host is refused");
+        assert!(
+            error.starts_with("--bind-host 192.0.2.1 cannot be bound"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_port_held_on_the_probed_bind_address_is_refused() {
         let held = std::net::TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).expect("bind [::1]");
         let port = held.local_addr().expect("held address").port();
         let probe = probe_addr("::1", port).expect("probe address");
