@@ -3480,7 +3480,7 @@ async fn connects_and_disconnects_broadcast_their_connect_order() {
             ),
             (
                 crate::cluster::protocol::Operation::Insert,
-                Some(crate::cluster::LocationOrder(1))
+                Some(crate::cluster::LocationOrder(2))
             ),
         ]
     );

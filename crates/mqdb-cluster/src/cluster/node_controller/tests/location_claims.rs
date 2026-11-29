@@ -1553,7 +1553,7 @@ async fn a_late_copy_of_an_older_disconnect_keeps_the_nodes_reconnect() {
     let first_order = first.stores().client_locations.connect_here(client);
     first.stores().client_locations.disconnect_here(client);
     let second_order = first.stores().client_locations.connect_here(client);
-    assert!(second_order.order.0 <= first_order.order.0);
+    assert!(second_order.instance > first_order.instance);
 
     let mut ctrl = controller(2);
     ctrl.transport.inject_message(

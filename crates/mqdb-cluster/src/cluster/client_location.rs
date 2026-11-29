@@ -163,6 +163,7 @@ pub struct ClientLocationStore {
     claims: RwLock<HashMap<String, Vec<Claim>>>,
     down: RwLock<HashSet<NodeId>>,
     next_instance: AtomicU64,
+    highest_order: AtomicU64,
 }
 
 impl ClientLocationStore {
@@ -173,7 +174,22 @@ impl ClientLocationStore {
             claims: RwLock::new(HashMap::new()),
             down: RwLock::new(HashSet::new()),
             next_instance: AtomicU64::new(boot_seeded_counter()),
+            highest_order: AtomicU64::new(0),
         }
+    }
+
+    fn observe(&self, order: u64) {
+        self.highest_order.fetch_max(order, AtomicOrdering::Relaxed);
+    }
+
+    fn next_order(&self, held: &[Claim]) -> u64 {
+        let order = self
+            .highest_order
+            .load(AtomicOrdering::Relaxed)
+            .max(newest_order(held))
+            .saturating_add(1);
+        self.observe(order);
+        order
     }
 
     pub fn mark_down(&self, node: NodeId) {
@@ -217,7 +233,7 @@ impl ClientLocationStore {
         let mut claims = self.claims.write().unwrap_or_else(PoisonError::into_inner);
         let held = claims.entry(client_id.to_string()).or_default();
         let claim = Claim {
-            order: newest_order(held) + 1,
+            order: self.next_order(held),
             node: self.owner,
             instance,
             listed: false,
@@ -240,7 +256,7 @@ impl ClientLocationStore {
             return None;
         }
         let claim = Claim {
-            order: newest_order(held) + 1,
+            order: self.next_order(held),
             ..own
         };
         place(held, claim);
@@ -259,7 +275,7 @@ impl ClientLocationStore {
         let held = claims.entry(client_id.to_string()).or_default();
         let claim = stamp.map_or_else(
             || Claim {
-                order: newest_order(held) + 1,
+                order: newest_order(held).saturating_add(1),
                 node,
                 instance: 0,
                 listed: false,
@@ -271,6 +287,7 @@ impl ClientLocationStore {
                 listed: false,
             },
         );
+        self.observe(claim.order);
         let down = self.down_nodes();
         let sender_live = !down.contains(&node);
         held.retain(|older| {
@@ -292,10 +309,12 @@ impl ClientLocationStore {
             instance: stamp.instance,
             listed: true,
         };
-        if held
-            .iter()
-            .any(|claim| claim.node == node && claim.key() >= listed.key())
-        {
+        self.observe(listed.order);
+        if held.iter().any(|claim| {
+            claim.node == node
+                && (claim.instance > listed.instance
+                    || (claim.instance == listed.instance && claim.key() >= listed.key()))
+        }) {
             return;
         }
         place(held, listed);
@@ -789,6 +808,88 @@ mod tests {
         store.mark_up(node(3));
         assert!(!store.is_authority_here("c"));
         assert_eq!(store.claimants("c"), [node(1), node(3)]);
+    }
+
+    fn send(stores: &[&ClientLocationStore], op: Operation, from: u16, stamp: LocationStamp) {
+        let bytes = ClientLocationEntry::create("c", node(from)).encode_ordered(stamp);
+        for store in stores {
+            store.apply_replicated(op, &bytes).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_reconnect_on_the_same_node_outranks_an_older_connection_elsewhere() {
+        let p = ClientLocationStore::new(node(1));
+        let r = ClientLocationStore::new(node(2));
+        let q = ClientLocationStore::new(node(3));
+
+        let on_q = q.connect_here("c");
+        send(&[&p, &r], Operation::Insert, 3, on_q);
+        let first_on_p = p.connect_here("c");
+        send(&[&q, &r], Operation::Insert, 1, first_on_p);
+        let gone = p.stamp_of("c", node(1)).unwrap();
+        p.disconnect_here("c");
+        send(&[&q, &r], Operation::Delete, 1, gone);
+        let second_on_p = p.connect_here("c");
+        send(&[&q, &r], Operation::Insert, 1, second_on_p);
+        r.claim_listed("c", node(3), on_q);
+        p.claim_listed("c", node(3), on_q);
+
+        assert_eq!(q.get("c"), Some(node(1)));
+        assert_eq!(r.get("c"), Some(node(1)));
+        assert!(p.is_authority_here("c"));
+    }
+
+    #[test]
+    fn a_listing_replaces_a_claim_whose_disconnect_and_reconnect_were_lost() {
+        let p = ClientLocationStore::new(node(1));
+        let r = ClientLocationStore::new(node(2));
+        let q = ClientLocationStore::new(node(3));
+
+        for _ in 0..4 {
+            let other = q.connect_here("c");
+            send(&[&p, &r], Operation::Insert, 3, other);
+            let here = p.connect_here("c");
+            send(&[&q, &r], Operation::Insert, 1, here);
+            q.disconnect_here("c");
+            send(&[&p, &r], Operation::Delete, 3, other);
+        }
+        let stale = p.stamp_of("c", node(1)).unwrap();
+        p.disconnect_here("c");
+        send(&[&q], Operation::Delete, 1, stale);
+        let live = p.connect_here("c");
+        send(&[&q], Operation::Insert, 1, live);
+        r.claim_listed("c", node(1), live);
+
+        assert_eq!(r.stamp_of("c", node(1)), Some(live));
+        let newer_on_q = q.connect_here("c");
+        send(&[&p, &r], Operation::Insert, 3, newer_on_q);
+        assert_eq!(r.get("c"), Some(node(3)));
+    }
+
+    #[test]
+    fn a_listing_after_a_restart_replaces_the_claim_of_the_previous_run() {
+        let before_restart = ClientLocationStore::new(node(1));
+        let r = ClientLocationStore::new(node(2));
+        let s = ClientLocationStore::new(node(4));
+
+        for _ in 0..3 {
+            before_restart.connect_here("c");
+        }
+        let stale = before_restart.stamp_of("c", node(1)).unwrap();
+        send(&[&r], Operation::Insert, 1, stale);
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let after_restart = ClientLocationStore::new(node(1));
+        let live = after_restart.connect_here("c");
+        assert!(live.order < stale.order);
+        r.claim_listed("c", node(1), live);
+        s.claim_listed("c", node(1), live);
+
+        assert_eq!(r.stamp_of("c", node(1)), Some(live));
+        let on_s = s.connect_here("c");
+        send(&[&r, &after_restart], Operation::Insert, 4, on_s);
+        assert_eq!(r.get("c"), Some(node(4)));
+        assert_eq!(after_restart.get("c"), Some(node(4)));
     }
 
     #[test]
