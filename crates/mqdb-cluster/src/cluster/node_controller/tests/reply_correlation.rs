@@ -80,7 +80,7 @@ async fn a_superseded_share_reply_carries_the_correlation_data() {
         entity: "item".to_string(),
         id: "i1".to_string(),
         grantee_key: "hash".to_string(),
-        grantee_email: None,
+        grantee_email: "ciphertext".into(),
         permission: "view".to_string(),
         cascade: false,
         granted_by: "alice".to_string(),

@@ -324,7 +324,7 @@ fn suspend_share(
         entity: "docs".to_string(),
         id: id.to_string(),
         grantee_key: "carol-key".to_string(),
-        grantee_email: None,
+        grantee_email: "ciphertext".into(),
         permission: "view".to_string(),
         cascade: false,
         granted_by: granted_by.to_string(),

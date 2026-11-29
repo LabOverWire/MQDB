@@ -112,7 +112,7 @@ pub struct ShareResolveContinuation {
     pub entity: String,
     pub id: String,
     pub grantee_key: String,
-    pub grantee_email: Option<String>,
+    pub grantee_email: String,
     pub permission: String,
     pub cascade: bool,
     pub granted_by: String,
@@ -488,6 +488,8 @@ pub struct NodeController<T: ClusterTransport> {
     pub(super) vault_key_store: Arc<VaultKeyStore>,
     #[cfg(feature = "http-api")]
     pub(super) identity_crypto: Option<Arc<mqdb_agent::http::IdentityCrypto>>,
+    #[cfg(all(test, feature = "http-api"))]
+    pub(super) fail_grantee_email_encryption: bool,
 }
 
 impl<T: ClusterTransport> std::fmt::Debug for NodeController<T> {
@@ -569,6 +571,8 @@ impl<T: ClusterTransport> NodeController<T> {
             vault_key_store: Arc::new(VaultKeyStore::new()),
             #[cfg(feature = "http-api")]
             identity_crypto: None,
+            #[cfg(all(test, feature = "http-api"))]
+            fail_grantee_email_encryption: false,
         }
     }
 
