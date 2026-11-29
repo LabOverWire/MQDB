@@ -50,9 +50,10 @@ impl StandInNode {
 
 impl Drop for StandInNode {
     fn drop(&mut self) {
-        if let Ok(None) = self.child.try_wait() {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
+        if let Ok(None) = self.child.try_wait()
+            && let Err(e) = self.child.kill().and_then(|()| self.child.wait())
+        {
+            eprintln!("could not stop stand-in node {}: {e}", self.child.id());
         }
     }
 }
@@ -129,7 +130,7 @@ fn dev_kill_with_db_prefix_stops_only_the_nodes_of_that_cluster() {
 }
 
 #[test]
-fn dev_start_cluster_numbers_nodes_from_the_base_port_and_records_their_pids() {
+fn dev_start_cluster_fails_naming_a_node_that_exits_and_starts_no_more() {
     let dir = TempDir::new().expect("temp dir");
     let prefix = dir.path().join("e2e");
     let prefix_arg = prefix.display().to_string();
@@ -149,36 +150,26 @@ fn dev_start_cluster_numbers_nodes_from_the_base_port_and_records_their_pids() {
     .env_remove("MQDB_LICENSE_FILE")
     .output()
     .expect("run mqdb");
-    let pids = [1, 2].map(|node_id| std::fs::read_to_string(pid_file(&prefix, node_id)).ok());
-    let killed = kill_cluster(&prefix);
 
     let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        output.status.success(),
-        "dev start-cluster must succeed: {stdout} {}",
-        String::from_utf8_lossy(&output.stderr)
+        !output.status.success(),
+        "an unlicensed node exits, so the start must fail: {stdout} {stderr}"
     );
     assert!(stdout.contains("Starting node 1 on port 32040"), "{stdout}");
-    assert!(stdout.contains("Starting node 2 on port 32041"), "{stdout}");
+    assert!(!stdout.contains("Starting node 2"), "{stdout}");
+    assert!(!stdout.contains("Cluster started"), "{stdout}");
+    let log = prefix.with_file_name("e2e-1").join("mqdb.log");
     assert!(
-        killed.status.success(),
-        "dev kill --db-prefix must succeed: {}",
-        String::from_utf8_lossy(&killed.stderr)
+        stderr.contains(&format!(
+            "node 1 exited (exit status: 1); see {}",
+            log.display()
+        )),
+        "{stderr}"
     );
-    let killed_stdout = String::from_utf8_lossy(&killed.stdout);
-    for (node_id, pid) in [1, 2].into_iter().zip(pids) {
-        let pid = pid.expect("every started node has a pid file");
-        let pid = pid.trim();
-        assert!(pid.parse::<u32>().is_ok(), "pid file holds a pid: {pid}");
-        let node_line = format!("Node {node_id} (pid {pid}) ");
-        assert!(
-            killed_stdout
-                .lines()
-                .any(|line| line.starts_with(&node_line)),
-            "dev kill reports node {node_id} with its recorded pid: {killed_stdout}"
-        );
-        assert!(!pid_file(&prefix, node_id).exists());
-    }
+    assert!(!pid_file(&prefix, 1).exists());
+    assert!(!pid_file(&prefix, 2).exists());
 }
 
 fn mqdb_command(args: &[&str]) -> Command {
@@ -458,7 +449,9 @@ fn dev_logs_follow_with_a_pattern_leaves_no_tail_behind() {
     let leftover_tails = String::from_utf8_lossy(&tails.stdout).trim().to_string();
     let followed = std::fs::read_to_string(&matched).unwrap_or_default();
     for pid in leftover_tails.lines() {
-        let _ = Command::new("kill").arg(pid).status();
+        if let Err(e) = Command::new("kill").arg(pid).status() {
+            eprintln!("could not stop leftover tail {pid}: {e}");
+        }
     }
     assert!(
         leftover_tails.is_empty(),
@@ -698,18 +691,18 @@ fn dev_start_cluster_treats_a_trailing_slash_as_the_same_prefix() {
     let prefix = dir.path().join("foo");
 
     let output = start_one_node(&format!("{}/", prefix.display()), "32052");
-    let killed = kill_cluster(&prefix);
 
-    assert!(output.status.success(), "{}", output_text(&output));
     assert!(
         !dir.path().join("foo").join("-1").exists(),
         "a trailing slash must not create node dirs inside the prefix: {}",
         output_text(&output)
     );
+    let log = dir.path().join("foo-1").join("mqdb.log");
+    assert!(log.is_file(), "{}", output_text(&output));
     assert!(
-        String::from_utf8_lossy(&killed.stdout).contains("Node 1 (pid"),
-        "kill without the slash finds the node: {}",
-        output_text(&killed)
+        output_text(&output).contains(&format!("see {}", log.display())),
+        "the node is reported under the prefix without the slash: {}",
+        output_text(&output)
     );
 }
 
@@ -782,8 +775,15 @@ impl Drop for ProcessGroup {
     fn drop(&mut self) {
         if let Ok(None) = self.child.try_wait() {
             let group = format!("-{}", self.child.id());
-            let _ = Command::new("kill").args(["--", &group]).status();
-            let _ = self.child.wait();
+            if let Err(e) = Command::new("kill").args(["--", &group]).status() {
+                eprintln!("could not signal process group {group}: {e}");
+            }
+            if let Err(e) = self.child.wait() {
+                eprintln!(
+                    "could not reap process group leader {}: {e}",
+                    self.child.id()
+                );
+            }
         }
     }
 }
