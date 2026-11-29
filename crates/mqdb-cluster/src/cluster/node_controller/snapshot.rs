@@ -716,10 +716,13 @@ impl<T: ClusterTransport> NodeController<T> {
             request.response_topic.clone(),
             request.correlation_data.clone(),
         );
-        let _ = self
+        if let Err(e) = self
             .transport
             .send(from, ClusterMessage::JsonDbResponse(response))
-            .await;
+            .await
+        {
+            tracing::debug!(to = from.get(), %e, "unready-read refusal not sent");
+        }
     }
 
     pub(super) async fn take_role_after_catchup(&mut self, partition: PartitionId) {
@@ -728,6 +731,7 @@ impl<T: ClusterTransport> NodeController<T> {
         };
         let sequence = self.sequence(partition).unwrap_or(0);
         self.become_primary(partition, epoch);
+        self.send_owed_refusals().await;
         self.primary_taken_after_wait = true;
         if let Some(state) = self.replicas.get_mut(&partition.get()) {
             state.set_sequence(sequence);
@@ -737,6 +741,9 @@ impl<T: ClusterTransport> NodeController<T> {
             sequence,
             "primary now active after snapshot import"
         );
+        if self.has_handoff_work() {
+            Box::pin(self.settle_handoff()).await;
+        }
         self.release_held_writes().await;
         self.serve_deferred_snapshots().await;
     }
@@ -749,7 +756,11 @@ impl<T: ClusterTransport> NodeController<T> {
         incoming.wait.source.filter(|_| incoming.catching_up())
     }
 
-    pub(crate) fn handle_snapshot_complete(&mut self, from: NodeId, complete: &SnapshotComplete) {
+    pub(crate) async fn handle_snapshot_complete(
+        &mut self,
+        from: NodeId,
+        complete: &SnapshotComplete,
+    ) {
         let Some(partition) = complete.partition() else {
             tracing::warn!(?from, "received snapshot complete with invalid partition");
             return;
@@ -767,12 +778,16 @@ impl<T: ClusterTransport> NodeController<T> {
         );
 
         if complete.is_ok() {
+            self.settle_unanswered_by_snapshot(partition, from, final_sequence);
             if self.migration_manager.is_sending(partition)
                 && let Err(e) = self
                     .migration_manager
                     .advance_phase(partition, MigrationPhase::Overlapping)
             {
                 tracing::debug!(?partition, ?e, "could not advance migration phase");
+            }
+            if self.has_handoff_work() {
+                Box::pin(self.settle_handoff()).await;
             }
         } else {
             tracing::warn!(?partition, ?status, "snapshot transfer failed");
