@@ -1,10 +1,7 @@
 // Copyright 2025-2026 LabOverWire. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-mod common;
-
-use common::next_test_port;
-use mqdb_agent::{Database, MqdbAgent};
+use mqdb_agent::{Database, MqdbAgent, StartedAgent};
 use mqtt5::client::MqttClient;
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -21,8 +18,8 @@ struct RunningAgent {
 
 impl RunningAgent {
     async fn stop(self) {
-        let _ = self.shutdown.send(());
-        let _ = self.handle.await;
+        self.shutdown.send(()).expect("the agent is still running");
+        self.handle.await.expect("the agent task does not panic");
         drop(self.db_dir);
     }
 }
@@ -30,25 +27,35 @@ impl RunningAgent {
 async fn agent_with_ws(ws_addr: SocketAddr) -> (MqdbAgent, TempDir) {
     let tmp = TempDir::new().unwrap();
     let db = Database::open(tmp.path()).await.unwrap();
-    let mqtt_addr: SocketAddr = format!("127.0.0.1:{}", next_test_port()).parse().unwrap();
     let agent = MqdbAgent::new(db)
-        .with_bind_address(mqtt_addr)
+        .with_bind_address(ephemeral_loopback())
         .with_ws_bind_address(ws_addr)
         .with_anonymous(true);
     (agent, tmp)
 }
 
-fn local_addr(port: u16) -> SocketAddr {
-    SocketAddr::from(([127, 0, 0, 1], port))
+fn ephemeral_loopback() -> SocketAddr {
+    SocketAddr::from(([127, 0, 0, 1], 0))
+}
+
+fn bound_ws_port(ws_addr: Option<SocketAddr>) -> u16 {
+    ws_addr
+        .expect("the agent reports the WebSocket address it bound")
+        .port()
 }
 
 async fn start_agent_with_ws() -> RunningAgent {
-    let ws_port = next_test_port();
-    let (agent, tmp) = agent_with_ws(local_addr(ws_port)).await;
-    let (handle, mut ready_rx, shutdown) = agent.start().await.unwrap();
+    let (agent, tmp) = agent_with_ws(ephemeral_loopback()).await;
+    let StartedAgent {
+        task: handle,
+        ready: mut ready_rx,
+        shutdown,
+        ws_addr,
+        ..
+    } = agent.start_bound().await.unwrap();
     ready_rx.wait_for(|ready| *ready).await.unwrap();
     RunningAgent {
-        ws_port,
+        ws_port: bound_ws_port(ws_addr),
         shutdown,
         handle,
         db_dir: tmp,
@@ -63,7 +70,9 @@ const MQTT_CONNECT_FRAME: [u8; 22] = [
 
 async fn read_with_deadline(stream: &mut TcpStream, deadline: Duration) -> Vec<u8> {
     let mut received = Vec::new();
-    let _ = tokio::time::timeout(deadline, stream.read_to_end(&mut received)).await;
+    if let Ok(Err(e)) = tokio::time::timeout(deadline, stream.read_to_end(&mut received)).await {
+        tracing::debug!(error = %e, "the read ended with an error");
+    }
     received
 }
 
@@ -106,7 +115,9 @@ async fn mqtt_over_websocket_still_connects_on_mqtt_path() {
     let (tx, rx) = flume::bounded(1);
     subscriber
         .subscribe("ws/health/check", move |msg| {
-            let _ = tx.try_send(msg.payload.to_vec());
+            if let Err(e) = tx.try_send(msg.payload.to_vec()) {
+                tracing::warn!(error = %e, "test subscriber could not queue a message");
+            }
         })
         .await
         .unwrap();
@@ -209,8 +220,10 @@ async fn connection_mid_handshake_at_shutdown_gets_no_session() {
     let mut received = Vec::new();
     if stream.write_all(rest.as_bytes()).await.is_ok() {
         let head = read_until_head_end(&mut stream).await;
-        if head.starts_with("HTTP/1.1 101") {
-            let _ = stream.write_all(&MQTT_CONNECT_FRAME).await;
+        if head.starts_with("HTTP/1.1 101")
+            && let Err(e) = stream.write_all(&MQTT_CONNECT_FRAME).await
+        {
+            tracing::debug!(error = %e, "the stopped agent refused the CONNECT");
         }
         received.extend_from_slice(head.as_bytes());
     }
@@ -276,7 +289,11 @@ async fn ws_session_is_closed_by_agent_stop() {
         "the broker must answer CONNECT with CONNACK"
     );
     let mut connack_rest = [0u8; 64];
-    let _ = tokio::time::timeout(Duration::from_millis(200), stream.read(&mut connack_rest)).await;
+    if let Ok(Err(e)) =
+        tokio::time::timeout(Duration::from_millis(200), stream.read(&mut connack_rest)).await
+    {
+        panic!("reading the rest of the CONNACK failed: {e}");
+    }
 
     agent.stop().await;
 
@@ -318,15 +335,26 @@ async fn read_until_head_end(stream: &mut TcpStream) -> String {
             }
         }
     };
-    let _ = tokio::time::timeout(Duration::from_secs(3), reading).await;
+    if tokio::time::timeout(Duration::from_secs(3), reading)
+        .await
+        .is_err()
+    {
+        tracing::debug!("no complete response head within the deadline");
+    }
     String::from_utf8_lossy(&head).into_owned()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn health_is_not_served_before_the_agent_is_ready() {
-    let ws_port = next_test_port();
-    let (agent, tmp) = agent_with_ws(local_addr(ws_port)).await;
-    let (handle, ready_rx, shutdown) = agent.start().await.unwrap();
+    let (agent, tmp) = agent_with_ws(ephemeral_loopback()).await;
+    let StartedAgent {
+        task: handle,
+        ready: ready_rx,
+        shutdown,
+        ws_addr,
+        ..
+    } = agent.start_bound().await.unwrap();
+    let ws_port = bound_ws_port(ws_addr);
 
     let response = plain_http_get(ws_port, "/health").await;
     let ready_when_answered = *ready_rx.borrow();
@@ -336,8 +364,8 @@ async fn health_is_not_served_before_the_agent_is_ready() {
         ready_when_answered,
         "/health answered 200 before the agent reported ready"
     );
-    let _ = shutdown.send(());
-    let _ = handle.await;
+    shutdown.send(()).expect("the agent is still running");
+    handle.await.expect("the agent task does not panic");
     drop(tmp);
 }
 
@@ -370,7 +398,7 @@ async fn shutdown_during_a_connection_flood_stops_promptly() {
             let held: [Option<std::net::TcpStream>; 60] = std::array::from_fn(|index| {
                 let stream = std::net::TcpStream::connect(("127.0.0.1", ws_port)).ok();
                 if index == 30 {
-                    let _ = halfway_tx.send(());
+                    halfway_tx.send(()).expect("the test waits for the flood");
                 }
                 stream
             });
@@ -380,7 +408,7 @@ async fn shutdown_during_a_connection_flood_stops_promptly() {
             .await
             .unwrap()
             .unwrap();
-        let _ = agent.shutdown.send(());
+        agent.shutdown.send(()).expect("the agent is still running");
         let started = std::time::Instant::now();
         let stopped = tokio::time::timeout(Duration::from_secs(8), agent.handle).await;
         let held = flood.join().unwrap();
@@ -435,7 +463,7 @@ async fn stop_is_not_held_by_a_client_that_stopped_reading() {
     }
 
     let started = std::time::Instant::now();
-    let _ = agent.shutdown.send(());
+    agent.shutdown.send(()).expect("the agent is still running");
     let stopped = tokio::time::timeout(Duration::from_secs(20), agent.handle).await;
     let elapsed = started.elapsed();
     assert!(
@@ -528,7 +556,7 @@ async fn upgraded_connection_without_connect_does_not_delay_stop() {
     assert!(head.starts_with("HTTP/1.1 101"));
 
     let started = std::time::Instant::now();
-    let _ = agent.shutdown.send(());
+    agent.shutdown.send(()).expect("the agent is still running");
     let stopped = tokio::time::timeout(Duration::from_secs(8), agent.handle).await;
     let elapsed = started.elapsed();
     assert!(
@@ -536,7 +564,9 @@ async fn upgraded_connection_without_connect_does_not_delay_stop() {
         "agent stop took {elapsed:?} behind a connection that upgraded but sent no CONNECT"
     );
 
-    let _ = stream.write_all(&MQTT_CONNECT_FRAME).await;
+    if let Err(e) = stream.write_all(&MQTT_CONNECT_FRAME).await {
+        tracing::debug!(error = %e, "the stopped agent refused the CONNECT");
+    }
     let reply = read_until_closed(&mut stream, Duration::from_secs(3)).await;
     assert!(
         reply.is_some(),
@@ -579,8 +609,12 @@ async fn health_reply_survives_unread_request_bytes() {
             .await
             .unwrap();
         let head = b"GET /health HTTP/1.1\r\nHost: x\r\nContent-Length: 65536\r\n\r\n";
-        let _ = stream.write_all(head).await;
-        let _ = stream.write_all(&body).await;
+        if let Err(e) = stream.write_all(head).await {
+            tracing::debug!(error = %e, "the agent closed before the request head was written");
+        }
+        if let Err(e) = stream.write_all(&body).await {
+            tracing::debug!(error = %e, "the agent closed before the request body was written");
+        }
         let response = read_with_deadline(&mut stream, Duration::from_secs(5)).await;
         assert!(
             String::from_utf8_lossy(&response).starts_with("HTTP/1.1 200 OK\r\n"),
@@ -638,13 +672,19 @@ async fn enhanced_auth_exchanges_keep_their_handshake_slot() {
     .unwrap();
     std::fs::write(&scram_file, format!("{line}\n")).unwrap();
     let db = Database::open(tmp.path().join("db")).await.unwrap();
-    let ws_port = next_test_port();
     let agent = MqdbAgent::new(db)
-        .with_bind_address(local_addr(next_test_port()))
-        .with_ws_bind_address(local_addr(ws_port))
+        .with_bind_address(ephemeral_loopback())
+        .with_ws_bind_address(ephemeral_loopback())
         .with_scram_file(scram_file);
-    let (handle, mut ready_rx, shutdown) = agent.start().await.unwrap();
+    let StartedAgent {
+        task: handle,
+        ready: mut ready_rx,
+        shutdown,
+        ws_addr,
+        ..
+    } = agent.start_bound().await.unwrap();
     ready_rx.wait_for(|ready| *ready).await.unwrap();
+    let ws_port = bound_ws_port(ws_addr);
 
     let mut pending: [Option<TcpStream>; 128] = std::array::from_fn(|_| None);
     for (index, slot) in (0u8..).zip(pending.iter_mut()) {
@@ -672,7 +712,7 @@ async fn enhanced_auth_exchanges_keep_their_handshake_slot() {
 
     drop(pending);
     drop(next);
-    let _ = shutdown.send(());
-    let _ = handle.await;
+    shutdown.send(()).expect("the agent is still running");
+    handle.await.expect("the agent task does not panic");
     drop(tmp);
 }

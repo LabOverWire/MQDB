@@ -1,9 +1,6 @@
 // Copyright 2027 LabOverWire. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-mod common;
-
-use common::next_test_port;
 use mqtt5::QoS;
 use mqtt5::broker::MqttBroker;
 use mqtt5::broker::config::{BrokerConfig, StorageBackend, StorageConfig};
@@ -12,36 +9,42 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
-use tempfile::TempDir;
 
-async fn start_test_broker(port: u16) -> TempDir {
-    let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+async fn start_test_broker() -> u16 {
     let storage_config = StorageConfig {
         backend: StorageBackend::Memory,
         enable_persistence: true,
         ..Default::default()
     };
     let config = BrokerConfig::default()
-        .with_bind_address(addr)
+        .with_bind_address(SocketAddr::from(([127, 0, 0, 1], 0)))
         .with_max_clients(100)
         .with_storage(storage_config);
 
     let mut broker = MqttBroker::with_config(config).await.unwrap();
+    let port = broker
+        .local_addr()
+        .expect("the broker is bound to a TCP address")
+        .port();
     let mut ready_rx = broker.ready_receiver();
 
     tokio::spawn(async move {
-        let _ = broker.run().await;
+        if let Err(e) = broker.run().await {
+            tracing::error!(error = %e, "test broker stopped");
+        }
     });
 
-    let _ = ready_rx.changed().await;
+    ready_rx
+        .wait_for(|ready| *ready)
+        .await
+        .expect("the broker becomes ready");
 
-    TempDir::new().unwrap()
+    port
 }
 
 #[tokio::test]
 async fn test_subscribe_unsubscribe_flow() {
-    let port = next_test_port();
-    let _tmp = start_test_broker(port).await;
+    let port = start_test_broker().await;
 
     let client = MqttClient::new("test-sub-unsub");
     client
@@ -54,7 +57,9 @@ async fn test_subscribe_unsubscribe_flow() {
     client
         .subscribe("test/topic", move |msg| {
             let payload = String::from_utf8_lossy(&msg.payload).to_string();
-            let _ = tx.try_send(payload);
+            if let Err(e) = tx.try_send(payload) {
+                tracing::warn!(error = %e, "test subscriber could not queue a message");
+            }
         })
         .await
         .unwrap();
@@ -94,8 +99,7 @@ async fn test_subscribe_unsubscribe_flow() {
 
 #[tokio::test]
 async fn test_qos1_delivery() {
-    let port = next_test_port();
-    let _tmp = start_test_broker(port).await;
+    let port = start_test_broker().await;
 
     let publisher = MqttClient::new("test-qos1-pub");
     publisher
@@ -113,7 +117,9 @@ async fn test_qos1_delivery() {
 
     subscriber
         .subscribe("test/qos1", move |msg| {
-            let _ = tx.try_send(msg.payload.clone());
+            if let Err(e) = tx.try_send(msg.payload.clone()) {
+                tracing::warn!(error = %e, "test subscriber could not queue a message");
+            }
         })
         .await
         .unwrap();
@@ -138,8 +144,7 @@ async fn test_qos1_delivery() {
 
 #[tokio::test]
 async fn test_retained_message() {
-    let port = next_test_port();
-    let _tmp = start_test_broker(port).await;
+    let port = start_test_broker().await;
 
     let publisher = MqttClient::new("test-retain-pub");
     publisher
@@ -166,7 +171,9 @@ async fn test_retained_message() {
 
     subscriber
         .subscribe("test/retained", move |msg| {
-            let _ = tx.try_send(msg.payload.clone());
+            if let Err(e) = tx.try_send(msg.payload.clone()) {
+                tracing::warn!(error = %e, "test subscriber could not queue a message");
+            }
         })
         .await
         .unwrap();
@@ -183,8 +190,7 @@ async fn test_retained_message() {
 
 #[tokio::test]
 async fn test_wildcard_plus_subscription() {
-    let port = next_test_port();
-    let _tmp = start_test_broker(port).await;
+    let port = start_test_broker().await;
 
     let client = MqttClient::new("test-wildcard-plus");
     client
@@ -196,7 +202,7 @@ async fn test_wildcard_plus_subscription() {
     let counter_clone = counter.clone();
 
     client
-        .subscribe("sensor/+/temperature", move |_msg| {
+        .subscribe("sensor/+/temperature", move |_| {
             counter_clone.fetch_add(1, Ordering::SeqCst);
         })
         .await
@@ -230,8 +236,7 @@ async fn test_wildcard_plus_subscription() {
 
 #[tokio::test]
 async fn test_wildcard_hash_subscription() {
-    let port = next_test_port();
-    let _tmp = start_test_broker(port).await;
+    let port = start_test_broker().await;
 
     let client = MqttClient::new("test-wildcard-hash");
     client
@@ -243,7 +248,7 @@ async fn test_wildcard_hash_subscription() {
     let counter_clone = counter.clone();
 
     client
-        .subscribe("home/#", move |_msg| {
+        .subscribe("home/#", move |_| {
             counter_clone.fetch_add(1, Ordering::SeqCst);
         })
         .await
@@ -278,8 +283,7 @@ async fn test_wildcard_hash_subscription() {
 
 #[tokio::test]
 async fn test_multiple_subscribers_same_topic() {
-    let port = next_test_port();
-    let _tmp = start_test_broker(port).await;
+    let port = start_test_broker().await;
 
     let sub1 = MqttClient::new("test-multi-sub1");
     sub1.connect(&format!("mqtt://127.0.0.1:{port}"))
@@ -301,14 +305,14 @@ async fn test_multiple_subscribers_same_topic() {
     let counter2 = Arc::new(AtomicU32::new(0));
 
     let c1 = counter1.clone();
-    sub1.subscribe("broadcast/topic", move |_msg| {
+    sub1.subscribe("broadcast/topic", move |_| {
         c1.fetch_add(1, Ordering::SeqCst);
     })
     .await
     .unwrap();
 
     let c2 = counter2.clone();
-    sub2.subscribe("broadcast/topic", move |_msg| {
+    sub2.subscribe("broadcast/topic", move |_| {
         c2.fetch_add(1, Ordering::SeqCst);
     })
     .await

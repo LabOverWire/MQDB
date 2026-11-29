@@ -1,30 +1,22 @@
 // Copyright 2025-2026 LabOverWire. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-mod common;
+mod running_agent;
 
-use common::next_test_port;
 use mqdb_agent::{Database, MqdbAgent};
 use mqtt5::client::MqttClient;
+use running_agent::RunningAgent;
 use serde_json::Value;
-use std::net::SocketAddr;
 use std::time::Duration;
 use tempfile::TempDir;
 
-async fn start_agent_with_presence(
-    port: u16,
-    presence: bool,
-) -> (TempDir, tokio::task::JoinHandle<()>) {
+async fn start_agent_with_presence(presence: bool) -> RunningAgent {
     let tmp = TempDir::new().unwrap();
     let db = Database::open(tmp.path()).await.unwrap();
-    let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
     let agent = MqdbAgent::new(db)
-        .with_bind_address(addr)
         .with_anonymous(true)
         .with_presence(presence);
-    let (handle, mut ready_rx, _shutdown) = agent.start().await.unwrap();
-    let _ = ready_rx.changed().await;
-    (tmp, handle)
+    RunningAgent::start(agent, tmp).await
 }
 
 async fn subscribe_to_presence(port: u16) -> (MqttClient, flume::Receiver<(String, Value)>) {
@@ -40,8 +32,10 @@ async fn subscribe_to_presence(port: u16) -> (MqttClient, flume::Receiver<(Strin
             if msg.topic.ends_with("/janitor") {
                 return;
             }
-            if let Ok(value) = serde_json::from_slice::<Value>(&msg.payload) {
-                let _ = tx.try_send((msg.topic.to_string(), value));
+            if let Ok(value) = serde_json::from_slice::<Value>(&msg.payload)
+                && let Err(e) = tx.try_send((msg.topic.to_string(), value))
+            {
+                tracing::warn!(error = %e, "test subscriber could not queue a message");
             }
         })
         .await
@@ -60,8 +54,8 @@ async fn next_presence(rx: &flume::Receiver<(String, Value)>) -> (String, Value)
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn presence_reports_connect_and_clean_disconnect() {
-    let port = next_test_port();
-    let (_tmp, agent_handle) = start_agent_with_presence(port, true).await;
+    let agent = start_agent_with_presence(true).await;
+    let port = agent.port;
     let (janitor, rx) = subscribe_to_presence(port).await;
 
     let holder = MqttClient::new("seat-holder-7");
@@ -87,13 +81,13 @@ async fn presence_reports_connect_and_clean_disconnect() {
     assert_eq!(disconnect_event["unexpected"], false);
 
     janitor.disconnect().await.unwrap();
-    agent_handle.abort();
+    agent.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn presence_is_retained_for_late_subscribers() {
-    let port = next_test_port();
-    let (_tmp, agent_handle) = start_agent_with_presence(port, true).await;
+    let agent = start_agent_with_presence(true).await;
+    let port = agent.port;
 
     let holder = MqttClient::new("seat-holder-late");
     holder
@@ -112,13 +106,13 @@ async fn presence_is_retained_for_late_subscribers() {
 
     janitor.disconnect().await.unwrap();
     holder.disconnect().await.unwrap();
-    agent_handle.abort();
+    agent.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn presence_clients_cannot_forge_presence() {
-    let port = next_test_port();
-    let (_tmp, agent_handle) = start_agent_with_presence(port, true).await;
+    let agent = start_agent_with_presence(true).await;
+    let port = agent.port;
     let (janitor, rx) = subscribe_to_presence(port).await;
 
     let attacker = MqttClient::new("attacker");
@@ -128,9 +122,12 @@ async fn presence_clients_cannot_forge_presence() {
         .unwrap();
 
     let forged = br#"{"client_id":"seat-holder-7","event":"disconnect","unexpected":true,"ts":1}"#;
-    let _ = attacker
+    if let Err(e) = attacker
         .publish("$DB/_presence/seat-holder-7", forged.to_vec())
-        .await;
+        .await
+    {
+        tracing::debug!(error = %e, "the broker refused the forged presence publish");
+    }
 
     tokio::time::sleep(Duration::from_millis(400)).await;
 
@@ -144,13 +141,13 @@ async fn presence_clients_cannot_forge_presence() {
 
     attacker.disconnect().await.unwrap();
     janitor.disconnect().await.unwrap();
-    agent_handle.abort();
+    agent.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn presence_is_off_by_default() {
-    let port = next_test_port();
-    let (_tmp, agent_handle) = start_agent_with_presence(port, false).await;
+    let agent = start_agent_with_presence(false).await;
+    let port = agent.port;
     let (janitor, rx) = subscribe_to_presence(port).await;
 
     let holder = MqttClient::new("seat-holder-quiet");
@@ -167,5 +164,5 @@ async fn presence_is_off_by_default() {
 
     holder.disconnect().await.unwrap();
     janitor.disconnect().await.unwrap();
-    agent_handle.abort();
+    agent.stop().await;
 }

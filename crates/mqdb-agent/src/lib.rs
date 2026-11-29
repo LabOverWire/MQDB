@@ -26,7 +26,7 @@ pub mod vault_backend;
 #[cfg(feature = "http-api")]
 pub mod http;
 
-pub use agent::MqdbAgent;
+pub use agent::{MqdbAgent, StartedAgent};
 pub use consumer_group::{
     ConsumerGroup, ConsumerGroupDetails, ConsumerGroupInfo, ConsumerMember, ConsumerMemberInfo,
 };

@@ -1,10 +1,8 @@
 // Copyright 2025-2026 LabOverWire. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-mod common;
 mod running_agent;
 
-use common::next_test_port;
 use mqdb_agent::{Database, MqdbAgent};
 use mqdb_core::config::DatabaseConfig;
 use mqdb_core::types::ScopeConfig;
@@ -25,7 +23,7 @@ async fn start_agent(
     .await
     .unwrap();
     let agent = MqdbAgent::new(db.clone()).with_anonymous(true);
-    (RunningAgent::start(agent, next_test_port(), tmp).await, db)
+    (RunningAgent::start(agent, tmp).await, db)
 }
 
 async fn watch_events(
@@ -41,7 +39,9 @@ async fn watch_events(
     let (tx, rx) = flume::unbounded();
     subscriber
         .subscribe(&format!("$DB/{entity}/events/#"), move |msg| {
-            let _ = tx.try_send(msg.topic.to_string());
+            if let Err(e) = tx.try_send(msg.topic.to_string()) {
+                tracing::warn!(error = %e, "test subscriber could not queue a message");
+            }
         })
         .await
         .unwrap();
@@ -124,7 +124,7 @@ async fn shutdown_right_after_start_stops_the_agent() {
         let db = Database::open_without_background_tasks(tmp.path().join("agent"))
             .await
             .unwrap();
-        let addr: SocketAddr = format!("127.0.0.1:{}", next_test_port()).parse().unwrap();
+        let addr = SocketAddr::from(([127, 0, 0, 1], 0));
         let agent = MqdbAgent::new(db)
             .with_bind_address(addr)
             .with_anonymous(true);

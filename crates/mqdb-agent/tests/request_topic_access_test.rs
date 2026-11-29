@@ -1,10 +1,8 @@
 // Copyright 2025-2026 LabOverWire. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-mod common;
 mod running_agent;
 
-use common::next_test_port;
 use mqdb_agent::{Database, MqdbAgent};
 use mqdb_core::types::OwnershipConfig;
 use mqtt5::broker::PasswordAuthProvider;
@@ -65,7 +63,7 @@ async fn start_agent(users: &[&User], ownership: &str) -> RunningAgent {
                 .unwrap()
                 .with_admin_users(admins),
         );
-    RunningAgent::start(agent, next_test_port(), tmp).await
+    RunningAgent::start(agent, tmp).await
 }
 
 async fn request_on(client: &MqttClient, topic: &str, payload: &Value, response_topic: &str) {
@@ -89,7 +87,9 @@ async fn watch(
     let (tx, rx) = flume::unbounded();
     client
         .subscribe(filter, move |msg| {
-            let _ = tx.try_send((msg.topic.to_string(), msg.payload.clone()));
+            if let Err(e) = tx.try_send((msg.topic.to_string(), msg.payload.clone())) {
+                tracing::warn!(error = %e, "test subscriber could not queue a message");
+            }
         })
         .await?;
     Ok(rx)
@@ -348,7 +348,7 @@ async fn an_acl_grant_opens_verification_topics_to_that_user_only() {
         .with_acl_file(acl_file)
         .with_admin_users(HashSet::from(["root".to_string()]))
         .with_ownership_config(OwnershipConfig::parse("notes=ownerId").unwrap());
-    let agent = RunningAgent::start(agent, next_test_port(), tmp).await;
+    let agent = RunningAgent::start(agent, tmp).await;
 
     let verifier_client = verifier.connect(agent.port).await;
     let mallory_client = mallory.connect(agent.port).await;

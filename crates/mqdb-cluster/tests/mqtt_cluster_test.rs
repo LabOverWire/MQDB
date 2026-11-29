@@ -21,13 +21,14 @@ fn create_test_controller(
     transport: MqttTransport,
     config: TransportConfig,
 ) -> NodeController<MqttTransport> {
-    let (tx_raft_messages, _rx_raft_messages) = flume::unbounded();
-    let (tx_raft_events, _rx_raft_events) = flume::unbounded();
+    let (tx_raft_messages, rx_raft_messages) = flume::bounded(1);
+    let (tx_raft_events, rx_raft_events) = flume::bounded(1);
+    drop((rx_raft_messages, rx_raft_events));
     NodeController::new(node_id, transport, config, tx_raft_messages, tx_raft_events)
 }
 
-async fn start_broker_and_wait(port: u16) {
-    let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+async fn start_broker_and_wait() -> SocketAddr {
+    let addr = SocketAddr::from(([127, 0, 0, 1], 0));
     let storage_config = StorageConfig {
         backend: StorageBackend::Memory,
         enable_persistence: true,
@@ -38,19 +39,27 @@ async fn start_broker_and_wait(port: u16) {
         .with_max_clients(10)
         .with_storage(storage_config);
     let mut broker = MqttBroker::with_config(config).await.unwrap();
+    let bound = broker
+        .local_addr()
+        .expect("the broker reports the address it bound");
     let mut ready_rx = broker.ready_receiver();
 
     tokio::spawn(async move {
-        let _ = broker.run().await;
+        if let Err(e) = broker.run().await {
+            tracing::error!(error = %e, "test broker stopped");
+        }
     });
 
-    let _ = ready_rx.changed().await;
+    ready_rx
+        .changed()
+        .await
+        .expect("the broker signals readiness before it stops");
+    bound
 }
 
 #[tokio::test]
 async fn mqtt_transport_heartbeat_roundtrip() {
-    let port = 11883;
-    start_broker_and_wait(port).await;
+    let port = start_broker_and_wait().await.port();
 
     let node1 = NodeId::validated(1).unwrap();
     let node2 = NodeId::validated(2).unwrap();
@@ -85,8 +94,7 @@ async fn mqtt_transport_heartbeat_roundtrip() {
 
 #[tokio::test]
 async fn mqtt_transport_replication_write() {
-    let port = 11884;
-    start_broker_and_wait(port).await;
+    let port = start_broker_and_wait().await.port();
 
     let node1 = NodeId::validated(1).unwrap();
     let node2 = NodeId::validated(2).unwrap();
@@ -134,8 +142,7 @@ async fn mqtt_transport_replication_write() {
 
 #[tokio::test]
 async fn mqtt_two_node_replication() {
-    let port = 11885;
-    start_broker_and_wait(port).await;
+    let port = start_broker_and_wait().await.port();
 
     let node1_id = NodeId::validated(1).unwrap();
     let node2_id = NodeId::validated(2).unwrap();
@@ -183,8 +190,7 @@ async fn mqtt_two_node_replication() {
 
 #[tokio::test]
 async fn mqtt_lwt_death_detection() {
-    let port = 11886;
-    start_broker_and_wait(port).await;
+    let port = start_broker_and_wait().await.port();
 
     let addr = format!("mqtt://127.0.0.1:{port}");
 

@@ -1,12 +1,12 @@
 // Copyright 2027 LabOverWire. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-mod common;
+mod running_agent;
 
-use common::next_test_port;
 use mqdb_agent::{Database, MqdbAgent};
 use mqtt5::client::MqttClient;
 use mqtt5::types::{ConnectOptions, PublishOptions, PublishProperties};
+use running_agent::RunningAgent;
 use serde_json::{Value, json};
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -22,7 +22,9 @@ async fn mqtt_request_response(
 
     client
         .subscribe(&response_topic, move |msg| {
-            let _ = tx.try_send(msg.payload.clone());
+            if let Err(e) = tx.try_send(msg.payload.clone()) {
+                tracing::warn!(error = %e, "test subscriber could not queue a message");
+            }
         })
         .await
         .ok()?;
@@ -60,40 +62,27 @@ fn get_response_data(response: &Value) -> Option<&Value> {
     response.get("data")
 }
 
-async fn start_agent(port: u16) -> (TempDir, tokio::task::JoinHandle<()>) {
+async fn start_agent() -> RunningAgent {
     let tmp = TempDir::new().unwrap();
     let db = Database::open(tmp.path()).await.unwrap();
-    let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
-    let agent = MqdbAgent::new(db)
-        .with_bind_address(addr)
-        .with_anonymous(true);
-    let (handle, mut ready_rx, _shutdown) = agent.start().await.unwrap();
-    let _ = ready_rx.changed().await;
-    (tmp, handle)
+    RunningAgent::start(MqdbAgent::new(db).with_anonymous(true), tmp).await
 }
 
-async fn start_agent_with_admin(
-    port: u16,
-    admin_user: &str,
-) -> (TempDir, tokio::task::JoinHandle<()>) {
+async fn start_agent_with_admin(admin_user: &str) -> RunningAgent {
     let tmp = TempDir::new().unwrap();
     let db = Database::open(tmp.path()).await.unwrap();
-    let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
     let mut admin_users = std::collections::HashSet::new();
     admin_users.insert(admin_user.to_string());
     let agent = MqdbAgent::new(db)
-        .with_bind_address(addr)
         .with_anonymous(true)
         .with_admin_users(admin_users);
-    let (handle, mut ready_rx, _shutdown) = agent.start().await.unwrap();
-    let _ = ready_rx.changed().await;
-    (tmp, handle)
+    RunningAgent::start(agent, tmp).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_health_endpoint_agent_mode() {
-    let port = next_test_port();
-    let (_tmp, agent_handle) = start_agent(port).await;
+    let agent = start_agent().await;
+    let port = agent.port;
 
     let client = MqttClient::new("test-health-agent");
     client
@@ -116,13 +105,13 @@ async fn test_health_endpoint_agent_mode() {
     assert_eq!(data.get("status").and_then(|v| v.as_str()), Some("healthy"));
 
     client.disconnect().await.unwrap();
-    agent_handle.abort();
+    agent.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_admin_schema_set_and_get() {
-    let port = next_test_port();
-    let (_tmp, agent_handle) = start_agent_with_admin(port, "admin").await;
+    let agent = start_agent_with_admin("admin").await;
+    let port = agent.port;
 
     let client = MqttClient::new("test-schema-ops");
     let options = ConnectOptions::new("test-schema-ops").with_credentials("admin", "");
@@ -156,13 +145,13 @@ async fn test_admin_schema_set_and_get() {
     assert!(data.get("fields").is_some(), "schema should have fields");
 
     client.disconnect().await.unwrap();
-    agent_handle.abort();
+    agent.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_admin_constraint_add_and_list() {
-    let port = next_test_port();
-    let (_tmp, agent_handle) = start_agent_with_admin(port, "admin").await;
+    let agent = start_agent_with_admin("admin").await;
+    let port = agent.port;
 
     let client = MqttClient::new("test-constraint-ops");
     let options = ConnectOptions::new("test-constraint-ops").with_credentials("admin", "");
@@ -194,13 +183,13 @@ async fn test_admin_constraint_add_and_list() {
     assert_response_ok(&list_response);
 
     client.disconnect().await.unwrap();
-    agent_handle.abort();
+    agent.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_crud_via_mqtt() {
-    let port = next_test_port();
-    let (_tmp, agent_handle) = start_agent(port).await;
+    let agent = start_agent().await;
+    let port = agent.port;
 
     let client = MqttClient::new("test-crud-mqtt");
     client
@@ -260,13 +249,13 @@ async fn test_crud_via_mqtt() {
     assert_response_ok(&delete_response);
 
     client.disconnect().await.unwrap();
-    agent_handle.abort();
+    agent.stop().await;
 }
 
 #[tokio::test]
 async fn test_list_query_complexity_limits_via_mqtt() {
-    let port = next_test_port();
-    let (_tmp, agent_handle) = start_agent(port).await;
+    let agent = start_agent().await;
+    let port = agent.port;
 
     let client = MqttClient::new("test-query-limits");
     client
@@ -361,26 +350,27 @@ async fn test_list_query_complexity_limits_via_mqtt() {
     );
 
     client.disconnect().await.unwrap();
-    agent_handle.abort();
+    agent.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn agent_run_task_stops_on_shutdown() {
-    let port = next_test_port();
     let tmp = TempDir::new().unwrap();
     let db = Database::open(tmp.path()).await.unwrap();
-    let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
     let agent = MqdbAgent::new(db)
-        .with_bind_address(addr)
+        .with_bind_address(SocketAddr::from(([127, 0, 0, 1], 0)))
         .with_anonymous(true);
     let (handle, mut ready_rx, shutdown) = agent.start().await.unwrap();
-    let _ = ready_rx.changed().await;
+    ready_rx
+        .wait_for(|ready| *ready)
+        .await
+        .expect("the agent becomes ready");
 
-    let _ = shutdown.send(());
+    shutdown.send(()).expect("the agent is still running");
 
     tokio::time::timeout(Duration::from_secs(5), handle)
         .await
         .expect("run task must return after shutdown instead of blocking on the broker")
         .expect("run task must not panic");
-    drop(tmp);
+    tmp.close().unwrap();
 }

@@ -16,6 +16,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::{broadcast, oneshot, watch};
 use tracing::info;
+use websocket::WebSocketListener;
 
 #[cfg(feature = "http-api")]
 use crate::rate_limiter::RateLimiter;
@@ -23,6 +24,14 @@ use crate::rate_limiter::RateLimiter;
 pub use mqdb_core::protocol::{
     AdminOperation, DbOperation, build_request, parse_admin_topic, parse_db_topic,
 };
+
+pub struct StartedAgent {
+    pub task: tokio::task::JoinHandle<()>,
+    pub ready: watch::Receiver<bool>,
+    pub shutdown: broadcast::Sender<()>,
+    pub mqtt_addr: SocketAddr,
+    pub ws_addr: Option<SocketAddr>,
+}
 
 pub struct MqdbAgent {
     pub(super) db: Arc<Database>,
@@ -318,9 +327,9 @@ impl MqdbAgent {
             certificates.attach(broker.router());
         }
 
-        info!("MQDB Agent listening on {}", self.bind_address);
+        let bind_addr = broker.local_addr().unwrap_or(self.bind_address);
+        info!("MQDB Agent listening on {bind_addr}");
 
-        let bind_addr = self.bind_address;
         let (handler_ready_tx, publisher_ready_tx, agent_ready_rx) = ReadinessSignals::split(
             ws_listener
                 .as_ref()
@@ -402,6 +411,15 @@ impl MqdbAgent {
         ),
         Box<dyn std::error::Error + Send + Sync>,
     > {
+        let started = self.start_bound().await?;
+        Ok((started.task, started.ready, started.shutdown))
+    }
+
+    /// # Errors
+    /// Returns an error if the broker fails to start.
+    pub async fn start_bound(
+        self,
+    ) -> Result<StartedAgent, Box<dyn std::error::Error + Send + Sync>> {
         let shutdown_tx = self.shutdown_tx.clone();
 
         let (mut config, service_username, service_password, needs_composite, admin_users) =
@@ -440,9 +458,9 @@ impl MqdbAgent {
             certificates.attach(broker.router());
         }
 
-        info!("MQDB Agent listening on {}", self.bind_address);
+        let bind_addr = broker.local_addr().unwrap_or(self.bind_address);
+        info!("MQDB Agent listening on {bind_addr}");
 
-        let bind_addr = self.bind_address;
         let readiness = ReadinessSignals::spawn(broker.ready_receiver());
         let ready_rx = readiness.ready.clone();
         let (handler_ready_tx, publisher_ready_tx, agent_ready_rx) =
@@ -482,6 +500,10 @@ impl MqdbAgent {
             }
         };
         let license_task = self.spawn_license_check_task();
+        let ws_addr = ws_listener
+            .as_ref()
+            .map(WebSocketListener::local_addr)
+            .transpose()?;
         let ws_task = self.spawn_websocket_task(ws_listener, &broker, agent_ready_rx);
 
         let mut shutdown_rx = shutdown_tx.subscribe();
@@ -511,8 +533,13 @@ impl MqdbAgent {
             }
         });
 
-        let caller_shutdown_tx = self.shutdown_tx.clone();
-        Ok((handle, ready_rx, caller_shutdown_tx))
+        Ok(StartedAgent {
+            task: handle,
+            ready: ready_rx,
+            shutdown: self.shutdown_tx.clone(),
+            mqtt_addr: bind_addr,
+            ws_addr,
+        })
     }
 
     pub fn shutdown(&self) {

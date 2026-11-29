@@ -3,11 +3,14 @@
 
 #![cfg(feature = "cluster")]
 
+mod common;
+
 use std::io::Write;
-use std::net::{Ipv4Addr, TcpListener, UdpSocket};
+use std::net::{Ipv4Addr, TcpListener};
 use std::path::Path;
 use std::process::{Child, Command, Output, Stdio};
 
+use common::{PortBlock, free_port_block};
 use tempfile::TempDir;
 
 fn install_shim(path: &Path, script: &str) {
@@ -77,59 +80,13 @@ impl Shimmed {
 
 const TRANSPORT_PORT_OFFSET: u16 = 50;
 
-const PORT_RANGE_START: u16 = 20000;
-const PORT_RANGE_LEN: u16 = 20000;
-
-struct PortBlock {
-    port: u16,
-    locks: [std::fs::File; 2],
-}
-
-impl Drop for PortBlock {
-    fn drop(&mut self) {
-        for lock in &self.locks {
-            let _ = lock.unlock();
-        }
-    }
-}
-
-fn lock_port(dir: &Path, port: u16) -> Option<std::fs::File> {
-    let file = std::fs::File::create(dir.join(format!("{port}.lock"))).ok()?;
-    file.try_lock().ok()?;
-    Some(file)
-}
-
-fn port_is_free(port: u16) -> bool {
-    TcpListener::bind((Ipv4Addr::LOCALHOST, port)).is_ok()
-        && UdpSocket::bind((Ipv4Addr::LOCALHOST, port)).is_ok()
-}
-
-fn free_port_block() -> PortBlock {
-    let dir = std::env::temp_dir().join("mqdb-dev-scoped-kill-ports");
-    std::fs::create_dir_all(&dir).expect("port lock dir");
-    let seed = std::time::UNIX_EPOCH
-        .elapsed()
-        .map_or(0, |elapsed| elapsed.subsec_nanos())
-        ^ std::process::id();
-    (0..u32::from(PORT_RANGE_LEN))
-        .map(|step| {
-            let offset = (seed.wrapping_add(step.wrapping_mul(7919))) % u32::from(PORT_RANGE_LEN);
-            PORT_RANGE_START + u16::try_from(offset).expect("offset fits the range")
-        })
-        .find_map(|port| {
-            let transport = port + TRANSPORT_PORT_OFFSET;
-            let locks = [lock_port(&dir, port)?, lock_port(&dir, transport)?];
-            (port_is_free(port) && port_is_free(transport)).then_some(PortBlock { port, locks })
-        })
-        .expect("a free port block")
-}
-
 struct StandIn(Child);
 
 impl Drop for StandIn {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        if let Err(e) = self.0.kill().and_then(|()| self.0.wait()) {
+            tracing::warn!(pid = self.0.id(), error = %e, "stop the stand-in");
+        }
     }
 }
 
@@ -194,7 +151,7 @@ fn profile_refuses_a_port_that_is_already_taken() {
 #[test]
 fn a_suite_cluster_signals_nothing_outside_its_own_nodes() {
     let shim = Shimmed::new();
-    let block = free_port_block();
+    let block = free_port_block(1);
     let base_port = block.port.to_string();
     let prefix = shim.path().join("t");
     let prefix_arg = prefix.to_str().expect("utf-8 path");
@@ -277,9 +234,9 @@ fn a_suite_leaves_another_runs_nodes_under_the_same_prefix_alone() {
     let other_pid = other.0.id().to_string();
     std::fs::write(other_dir.join("mqdb.pid"), &other_pid).expect("other run's pid file");
 
-    let block = free_port_block();
+    let block = free_port_block(1);
     let base_port = block.port.to_string();
-    let other_block = free_port_block();
+    let other_block = free_port_block(1);
     let other_port = other_block.port.to_string();
     let same_layout_dir = shim.path().join(format!("t-own-{other_port}-1"));
     std::fs::create_dir_all(&same_layout_dir).expect("other port's node dir");
@@ -370,7 +327,7 @@ fn profile_stops_its_profiler_tree_when_the_benchmark_cannot_start() {
     std::fs::create_dir_all(&profiling).expect("profiling dir");
     std::fs::write(profiling.join("mqdb"), "not executable").expect("fake binary");
 
-    let block = free_port_block();
+    let block = free_port_block(1);
     let port = block.port.to_string();
     let db = shim.path().join("db");
     let db_arg = db.to_str().expect("utf-8 path");
@@ -400,7 +357,7 @@ fn profile_stops_its_profiler_tree_when_the_benchmark_cannot_start() {
 #[test]
 fn suites_that_start_a_cluster_are_not_mixed_with_suites_that_need_one() {
     let shim = Shimmed::new();
-    let block = free_port_block();
+    let block = free_port_block(1);
     let base_port = block.port.to_string();
     let prefix = shim.path().join("t");
     let prefix_arg = prefix.to_str().expect("utf-8 path");
@@ -433,7 +390,7 @@ fn bench_and_profile_refuse_a_db_another_agent_uses() {
     std::fs::write(db.join("mqdb.log"), "other run's log").expect("log");
     let mut agent = stand_in(&db, "agent");
     let db_arg = db.to_str().expect("utf-8 path");
-    let block = free_port_block();
+    let block = free_port_block(1);
     let port = block.port.to_string();
 
     for args in [
@@ -512,7 +469,7 @@ fn agent_start_line(shim: &Shimmed, db: &Path) -> (String, PortBlock) {
         .output()
         .expect("create a passwd file");
     assert!(created.status.success());
-    let block = free_port_block();
+    let block = free_port_block(1);
     let line = format!(
         "'{}' agent start --db '{}' --bind 127.0.0.1:{} --passwd '{}' </dev/null >/dev/null 2>&1",
         env!("CARGO_BIN_EXE_mqdb"),
@@ -558,7 +515,10 @@ impl Drop for RecordedAgent {
                 ))
             });
         if still_ours {
-            let _ = Command::new("kill").args(["-KILL", pid]).status();
+            let killed = Command::new("kill").args(["-KILL", pid]).status();
+            if !killed.as_ref().is_ok_and(std::process::ExitStatus::success) {
+                tracing::warn!(pid, ?killed, "stop the recorded agent");
+            }
         }
     }
 }
@@ -591,7 +551,7 @@ fn profile_with_shims(
     );
     let db = shim.path().join("db");
     let db_arg = db.to_str().expect("utf-8 path").to_string();
-    let block = free_port_block();
+    let block = free_port_block(1);
     let port = block.port.to_string();
     let output = shim.run(&[
         "dev", "profile", "--tool", "samply", "--db", &db_arg, "--port", &port, "--output", "out",
@@ -806,7 +766,7 @@ fn profile_with_sample_shims(sample_exit: u8, bench_exit: u8) -> Output {
     );
     let db = shim.path().join("db");
     let db_arg = db.to_str().expect("utf-8 path").to_string();
-    let block = free_port_block();
+    let block = free_port_block(1);
     let port = block.port.to_string();
     let output = shim.run(&[
         "dev",
@@ -921,7 +881,7 @@ fn profile_gives_a_slow_agent_time_to_exit_after_the_profiler_exits() {
 #[test]
 fn a_suite_creates_the_missing_parent_of_its_db_prefix() {
     let shim = Shimmed::new();
-    let block = free_port_block();
+    let block = free_port_block(1);
     let base_port = block.port.to_string();
     let prefix = shim.path().join("missing").join("t");
     let prefix_arg = prefix.to_str().expect("utf-8 path");

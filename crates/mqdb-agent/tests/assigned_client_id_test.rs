@@ -1,10 +1,7 @@
 // Copyright 2025-2026 LabOverWire. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-mod common;
-
-use common::next_test_port;
-use mqdb_agent::{Database, MqdbAgent};
+use mqdb_agent::{Database, MqdbAgent, StartedAgent};
 use mqtt5::client::MqttClient;
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -18,16 +15,21 @@ async fn assigned_client_id_never_matches_a_connected_client() {
     let db = Database::open_without_background_tasks(dir.path().join("db"))
         .await
         .expect("open database");
-    let port = next_test_port();
     let agent = MqdbAgent::new(db)
-        .with_bind_address(SocketAddr::from(([127, 0, 0, 1], port)))
+        .with_bind_address(SocketAddr::from(([127, 0, 0, 1], 0)))
         .with_anonymous(true);
-    let (handle, mut ready_rx, shutdown) = agent.start().await.expect("the agent starts");
+    let StartedAgent {
+        task: handle,
+        ready: mut ready_rx,
+        shutdown,
+        mqtt_addr,
+        ..
+    } = agent.start_bound().await.expect("the agent starts");
     tokio::time::timeout(Duration::from_secs(10), ready_rx.wait_for(|ready| *ready))
         .await
         .expect("the agent becomes ready in time")
         .expect("the agent signals readiness");
-    let url = format!("mqtt://127.0.0.1:{port}");
+    let url = format!("mqtt://{mqtt_addr}");
 
     let named: [MqttClient; NAMED_CLIENTS] =
         std::array::from_fn(|index| MqttClient::new(format!("auto-{index}")));
@@ -66,4 +68,5 @@ async fn assigned_client_id_never_matches_a_connected_client() {
         .await
         .expect("the agent should stop after shutdown")
         .expect("the agent task should not panic");
+    dir.close().expect("remove the agent dir");
 }
