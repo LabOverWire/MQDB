@@ -1,8 +1,10 @@
 // Copyright 2025-2026 LabOverWire. All rights reserved.
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, Instant};
 
 use super::helpers::{
     NODE_PID_FILE, StartedNode, absolute_prefix, cmd_dev_clean, refuse_if_in_use,
@@ -11,6 +13,10 @@ use super::helpers::{
 
 fn ensure_dev_passwd(exe: &Path, db_prefix: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
     let path = format!("{db_prefix}-passwd");
+    if let Some(parent) = Path::new(&path).parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("create --db-prefix directory {}: {e}", parent.display()))?;
+    }
     match std::fs::remove_file(&path) {
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
             return Err(format!("remove stale {path}: {e}").into());
@@ -31,8 +37,98 @@ fn ensure_dev_passwd(exe: &Path, db_prefix: &str) -> Result<PathBuf, Box<dyn std
 }
 
 pub(crate) const TRANSPORT_PORT_OFFSET: u8 = 50;
+const NODE_READY_TIMEOUT: Duration = Duration::from_secs(30);
 
-fn check_port_block(base_port: u16, nodes: u8) -> Result<(), String> {
+fn port_in_use(ip: IpAddr, port: u16) -> bool {
+    let addr = SocketAddr::new(ip, port);
+    TcpStream::connect_timeout(&addr, Duration::from_millis(300)).is_ok()
+        || matches!(UdpSocket::bind(addr), Err(e) if e.kind() == std::io::ErrorKind::AddrInUse)
+}
+
+fn busy_ports(ip: IpAddr, ports: &[u16]) -> Vec<u16> {
+    ports
+        .iter()
+        .flat_map(|&port| {
+            std::iter::once(port).chain(port.checked_add(u16::from(TRANSPORT_PORT_OFFSET)))
+        })
+        .filter(|&port| port_in_use(ip, port))
+        .collect()
+}
+
+fn refuse_busy_node_ports(ip: IpAddr, base_port: u16, nodes: u8) -> Result<(), String> {
+    UdpSocket::bind((ip, 0))
+        .map_err(|e| format!("--bind-host {ip} cannot be bound on this machine: {e}"))?;
+    let busy: Vec<String> = (1..=nodes)
+        .flat_map(|node_id| {
+            busy_ports(ip, &[node_port(base_port, node_id)])
+                .into_iter()
+                .map(move |port| format!("node {node_id} port {port}"))
+        })
+        .collect();
+    if busy.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "already in use: {}; stop what holds them or pick another --base-port",
+            busy.join(", ")
+        ))
+    }
+}
+
+fn probe_addr(bind_host: &str, port: u16) -> Result<SocketAddr, String> {
+    let addr = (bind_host, port)
+        .to_socket_addrs()
+        .map_err(|e| format!("--bind-host {bind_host}: {e}"))?
+        .next()
+        .ok_or_else(|| format!("--bind-host {bind_host} resolves to no address"))?;
+    Ok(match addr.ip() {
+        IpAddr::V4(ip) if ip.is_unspecified() => SocketAddr::from((Ipv4Addr::LOCALHOST, port)),
+        IpAddr::V6(ip) if ip.is_unspecified() => SocketAddr::from((Ipv6Addr::LOCALHOST, port)),
+        IpAddr::V4(_) | IpAddr::V6(_) => addr,
+    })
+}
+
+fn exit_report(node: &mut StartedNode) -> Option<String> {
+    match node.exit_status() {
+        Ok(Some(status)) => Some(format!(
+            "node {} exited ({status}); see {}",
+            node.node_id,
+            node.dir.join("mqdb.log").display()
+        )),
+        Ok(None) => None,
+        Err(e) => Some(e),
+    }
+}
+
+pub(crate) fn exited_node(nodes: &mut [StartedNode]) -> Option<String> {
+    nodes.iter_mut().find_map(exit_report)
+}
+
+fn wait_until_listening(
+    node: &mut StartedNode,
+    addr: SocketAddr,
+    timeout: Duration,
+) -> Result<(), String> {
+    let start = Instant::now();
+    loop {
+        if let Some(exited) = exit_report(node) {
+            return Err(exited);
+        }
+        if TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok() {
+            return Ok(());
+        }
+        if start.elapsed() >= timeout {
+            return Err(format!(
+                "node {} did not accept connections on {addr} within {timeout:?}; see {}",
+                node.node_id,
+                node.dir.join("mqdb.log").display()
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+pub(crate) fn check_port_block(base_port: u16, nodes: u8) -> Result<(), String> {
     if nodes == 0 || nodes > TRANSPORT_PORT_OFFSET {
         return Err(format!(
             "--nodes must be between 1 and {TRANSPORT_PORT_OFFSET}, got {nodes}"
@@ -193,6 +289,7 @@ pub(crate) fn cmd_dev_start_cluster(
 ) -> Result<Vec<StartedNode>, Box<dyn std::error::Error>> {
     let nodes = options.nodes;
     check_port_block(options.base_port, nodes)?;
+    let probe_ip = probe_addr(&options.bind_host, options.base_port)?.ip();
     let db_prefix = absolute_prefix(&options.db_prefix)?;
 
     if options.clean {
@@ -208,6 +305,7 @@ pub(crate) fn cmd_dev_start_cluster(
                 .then_some(generated_passwd.as_path()),
         )?;
     }
+    refuse_busy_node_ports(probe_ip, options.base_port, nodes)?;
 
     let exe = std::env::current_exe()?;
     let passwd_path = match &options.passwd {
@@ -224,18 +322,20 @@ pub(crate) fn cmd_dev_start_cluster(
 
     let mut started: Vec<StartedNode> = Vec::with_capacity(usize::from(nodes));
     for node_id in 1..=nodes {
-        match start_node(&exe, options, &db_prefix, node_id, passwd) {
-            Ok(node) => started.push(node),
-            Err(e) => {
-                return Err(match stop_started_nodes(&mut started) {
-                    Ok(()) => e,
-                    Err(stop) => {
-                        format!("{e}; could not stop the nodes already started: {stop}").into()
-                    }
-                });
-            }
+        let addr = SocketAddr::new(probe_ip, node_port(options.base_port, node_id));
+        let mut node = match start_node(&exe, options, &db_prefix, node_id, passwd) {
+            Ok(node) => node,
+            Err(e) => return Err(stop_after_failure(&mut started, e)),
+        };
+        let ready = wait_until_listening(&mut node, addr, NODE_READY_TIMEOUT);
+        started.push(node);
+        if let Err(e) = ready {
+            return Err(stop_after_failure(&mut started, e.into()));
         }
-        std::thread::sleep(std::time::Duration::from_millis(500));
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    if let Some(exited) = exited_node(&mut started) {
+        return Err(stop_after_failure(&mut started, exited.into()));
     }
 
     println!("\nCluster started with {nodes} nodes");
@@ -243,6 +343,16 @@ pub(crate) fn cmd_dev_start_cluster(
     println!("Use 'mqdb dev kill --db-prefix {db_prefix}' to stop");
 
     Ok(started)
+}
+
+fn stop_after_failure(
+    started: &mut [StartedNode],
+    failure: Box<dyn std::error::Error>,
+) -> Box<dyn std::error::Error> {
+    match stop_started_nodes(started) {
+        Ok(()) => failure,
+        Err(stop) => format!("{failure}; could not stop the nodes already started: {stop}").into(),
+    }
 }
 
 fn remove_pid_file(pid_path: &str) -> String {
@@ -367,6 +477,204 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn stand_in(node_id: u8, script: &str, dir: &Path) -> StartedNode {
+        StartedNode {
+            node_id,
+            child: Command::new("sh")
+                .args(["-c", script])
+                .spawn()
+                .expect("spawn a stand-in node"),
+            dir: dir.to_path_buf(),
+        }
+    }
+
+    fn unlistened_addr() -> SocketAddr {
+        SocketAddr::from((Ipv4Addr::LOCALHOST, 1))
+    }
+
+    fn reap(node: &mut StartedNode) {
+        node.child.kill().expect("kill the stand-in");
+        node.child.wait().expect("reap the stand-in");
+    }
+
+    #[test]
+    fn a_node_that_exits_before_listening_is_named() {
+        let root = tempfile::TempDir::new().expect("temp dir");
+        let mut node = stand_in(2, "exit 3", root.path());
+        let outcome = wait_until_listening(&mut node, unlistened_addr(), Duration::from_secs(10));
+        let error = outcome.expect_err("an exited node is not ready");
+        assert!(error.starts_with("node 2 exited"), "{error}");
+        assert!(error.contains("mqdb.log"), "{error}");
+    }
+
+    #[test]
+    fn a_node_that_never_listens_times_out_by_name() {
+        let root = tempfile::TempDir::new().expect("temp dir");
+        let mut node = stand_in(3, "sleep 30", root.path());
+        let outcome =
+            wait_until_listening(&mut node, unlistened_addr(), Duration::from_millis(300));
+        reap(&mut node);
+        let error = outcome.expect_err("a silent node is not ready");
+        assert!(
+            error.starts_with("node 3 did not accept connections"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_running_node_whose_port_accepts_is_ready() {
+        let root = tempfile::TempDir::new().expect("temp dir");
+        let listener =
+            std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind listener");
+        let addr = listener.local_addr().expect("local addr");
+        let mut node = stand_in(1, "sleep 30", root.path());
+        let outcome = wait_until_listening(&mut node, addr, Duration::from_secs(10));
+        reap(&mut node);
+        assert_eq!(outcome, Ok(()));
+    }
+
+    #[test]
+    fn an_exited_node_among_running_ones_is_found() {
+        let root = tempfile::TempDir::new().expect("temp dir");
+        let mut nodes = [
+            stand_in(1, "sleep 30", root.path()),
+            stand_in(2, "exit 0", root.path()),
+        ];
+        nodes[1].child.wait().expect("wait for node 2");
+        let exited = exited_node(&mut nodes);
+        reap(&mut nodes[0]);
+        assert!(
+            exited
+                .as_deref()
+                .is_some_and(|e| e.starts_with("node 2 exited")),
+            "{exited:?}"
+        );
+    }
+
+    #[test]
+    fn a_held_node_port_is_refused_before_any_node_starts() {
+        let listener =
+            std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind listener");
+        let port = listener.local_addr().expect("local addr").port();
+        let error = refuse_busy_node_ports(Ipv4Addr::LOCALHOST.into(), port - 1, 2)
+            .expect_err("node 2's port is held");
+        assert!(error.contains(&format!("node 2 port {port}")), "{error}");
+        assert!(!error.contains(&format!("node 1 port {port}")), "{error}");
+    }
+
+    #[test]
+    fn a_port_whose_transport_port_would_overflow_is_probed_without_panicking() {
+        let busy = busy_ports(Ipv4Addr::LOCALHOST.into(), &[65500]);
+        assert!(busy.iter().all(|&port| port == 65500), "{busy:?}");
+    }
+
+    #[test]
+    fn a_bind_host_that_is_not_a_local_address_is_named_not_reported_busy() {
+        let error = refuse_busy_node_ports("192.0.2.1".parse().expect("test-net ip"), 34600, 1)
+            .expect_err("a non-local bind host is refused");
+        assert!(
+            error.starts_with("--bind-host 192.0.2.1 cannot be bound"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn a_node_that_cannot_be_spawned_leaves_no_pid_file() {
+        let root = tempfile::TempDir::new().expect("temp dir");
+        let prefix = root.path().join("e2e").display().to_string();
+        let options = StartClusterOptions {
+            nodes: 1,
+            clean: false,
+            quic_cert: PathBuf::new(),
+            quic_key: PathBuf::new(),
+            quic_ca: PathBuf::new(),
+            no_quic: true,
+            db_prefix: prefix.clone(),
+            base_port: 34600,
+            bind_host: "127.0.0.1".to_string(),
+            topology: None,
+            bridge: BridgeDirection::TopologyDefault,
+            passwd: None,
+            ownership: None,
+            presence: false,
+            license: None,
+        };
+        let error = start_node(
+            &root.path().join("missing-mqdb"),
+            &options,
+            &prefix,
+            1,
+            "users.txt",
+        )
+        .err()
+        .expect("a missing binary cannot be spawned")
+        .to_string();
+        assert!(
+            error.starts_with("start node 1:"),
+            "the spawn error names node 1"
+        );
+        assert!(
+            !Path::new(&format!("{prefix}-1/{NODE_PID_FILE}")).exists(),
+            "a node that was never spawned leaves no pid file"
+        );
+    }
+
+    #[test]
+    fn a_port_held_on_the_probed_bind_address_is_refused() {
+        let held = std::net::TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).expect("bind [::1]");
+        let port = held.local_addr().expect("held address").port();
+        let probe = probe_addr("::1", port).expect("probe address");
+        let error = refuse_busy_node_ports(probe.ip(), port, 1).expect_err("[::1] port is held");
+        assert!(error.contains(&format!("node 1 port {port}")), "{error}");
+    }
+
+    #[test]
+    fn an_unspecified_bind_host_is_probed_on_loopback() {
+        assert_eq!(
+            probe_addr("0.0.0.0", 34600),
+            Ok(SocketAddr::from((Ipv4Addr::LOCALHOST, 34600)))
+        );
+        assert_eq!(
+            probe_addr("::", 34600),
+            Ok(SocketAddr::from((Ipv6Addr::LOCALHOST, 34600)))
+        );
+        assert_eq!(
+            probe_addr("127.0.0.1", 34600),
+            Ok(SocketAddr::from((Ipv4Addr::LOCALHOST, 34600)))
+        );
+    }
+
+    #[test]
+    fn the_dev_passwd_file_gets_its_missing_prefix_directory() {
+        let root = tempfile::TempDir::new().expect("temp dir");
+        let writer = root.path().join("passwd-writer");
+        std::fs::write(&writer, "#!/bin/sh\n: > \"$6\"\n").expect("write stand-in");
+        std::fs::set_permissions(&writer, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .expect("make stand-in executable");
+        let prefix = root.path().join("missing").join("node");
+        let prefix = prefix.to_str().expect("utf-8 prefix");
+        let passwd = ensure_dev_passwd(&writer, prefix).expect("passwd file created");
+        assert_eq!(passwd, PathBuf::from(format!("{prefix}-passwd")));
+        assert!(passwd.is_file());
+    }
+
+    #[test]
+    fn a_listening_port_is_reported_busy() {
+        let listener =
+            std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind listener");
+        let port = listener.local_addr().expect("local addr").port();
+        assert!(port_in_use(Ipv4Addr::LOCALHOST.into(), port));
+        drop(listener);
+    }
+
+    #[test]
+    fn a_bound_udp_port_is_reported_busy() {
+        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind udp");
+        let port = socket.local_addr().expect("local addr").port();
+        assert!(port_in_use(Ipv4Addr::LOCALHOST.into(), port));
+        drop(socket);
     }
 
     #[test]

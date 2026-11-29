@@ -2,13 +2,12 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use std::io::ErrorKind;
-use std::net::{Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
 
 use super::cluster::{
-    BridgeDirection, StartClusterOptions, TRANSPORT_PORT_OFFSET, cmd_dev_start_cluster,
+    BridgeDirection, StartClusterOptions, check_port_block, cmd_dev_start_cluster, exited_node,
 };
 use super::helpers::{StartedNode, absolute_prefix, cmd_dev_clean, stop_started_nodes};
 
@@ -54,18 +53,7 @@ pub(crate) struct DevTestOptions {
 }
 
 fn node_ports(base_port: u16, nodes: u8) -> Result<Vec<u16>, String> {
-    if nodes == 0 || nodes > TRANSPORT_PORT_OFFSET {
-        return Err(format!(
-            "--nodes must be between 1 and {TRANSPORT_PORT_OFFSET}, got {nodes}"
-        ));
-    }
-    let last_port = u32::from(base_port) + u32::from(TRANSPORT_PORT_OFFSET) + u32::from(nodes) - 1;
-    if last_port > u32::from(u16::MAX) {
-        return Err(format!(
-            "--base-port {base_port} with {nodes} nodes needs ports up to {last_port}, past {}",
-            u16::MAX
-        ));
-    }
+    check_port_block(base_port, nodes)?;
     Ok((0..u16::from(nodes)).map(|i| base_port + i).collect())
 }
 
@@ -423,7 +411,7 @@ fn run_test_retained(nodes: u8, ports: &[u16]) -> u32 {
     let pub_port = ports[0];
     let sub_port = ports[ports.len() - 1];
 
-    let _ = Command::new("mosquitto_pub")
+    let published = Command::new("mosquitto_pub")
         .args([
             "-h",
             "127.0.0.1",
@@ -441,7 +429,11 @@ fn run_test_retained(nodes: u8, ports: &[u16]) -> u32 {
             "-q",
             "1",
         ])
-        .output();
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !published {
+        println!("  Could not publish the retained message to Node 1");
+    }
 
     std::thread::sleep(std::time::Duration::from_secs(1));
 
@@ -464,7 +456,8 @@ fn run_test_retained(nodes: u8, ports: &[u16]) -> u32 {
         ])
         .output();
 
-    let received = sub_output.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains(&msg));
+    let received =
+        published && sub_output.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains(&msg));
 
     if received {
         println!(
@@ -480,7 +473,7 @@ fn run_test_retained(nodes: u8, ports: &[u16]) -> u32 {
         failed += 1;
     }
 
-    let _ = Command::new("mosquitto_pub")
+    let cleared = Command::new("mosquitto_pub")
         .args([
             "-h",
             "127.0.0.1",
@@ -496,7 +489,12 @@ fn run_test_retained(nodes: u8, ports: &[u16]) -> u32 {
             "",
             "-r",
         ])
-        .output();
+        .output()
+        .is_ok_and(|o| o.status.success());
+    if !cleared {
+        println!("  Could not clear the retained message on Node 1: ✗");
+        failed += 1;
+    }
 
     report(passed, failed)
 }
@@ -789,20 +787,6 @@ fn wait_for_partitions_settled(ports: &[u16], timeout_secs: u64) -> bool {
     false
 }
 
-fn port_in_use(port: u16) -> bool {
-    let local = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-    TcpStream::connect_timeout(&local, Duration::from_millis(300)).is_ok()
-        || UdpSocket::bind(local).is_err()
-}
-
-fn busy_ports(ports: &[u16]) -> Vec<u16> {
-    ports
-        .iter()
-        .flat_map(|&port| [port, port + u16::from(TRANSPORT_PORT_OFFSET)])
-        .filter(|&port| port_in_use(port))
-        .collect()
-}
-
 struct SuiteSetup<'a> {
     dir: &'a str,
     users: &'a [&'a str],
@@ -877,13 +861,6 @@ fn start_suite_cluster(
     ports: &[u16],
     setup: SuiteSetup,
 ) -> Result<SuiteCluster, String> {
-    let busy = busy_ports(ports);
-    if !busy.is_empty() {
-        return Err(format!(
-            "ports {busy:?} are already in use; this suite starts its own cluster, so pick a free block with --base-port"
-        ));
-    }
-
     let prefix = absolute_prefix(&format!(
         "{}-{}-{}",
         options.db_prefix, setup.dir, options.base_port
@@ -920,18 +897,6 @@ fn start_suite_cluster(
     println!("  Waiting for authenticated cluster...");
     wait_for_suite_cluster(&mut cluster.nodes, ports, 30)?;
     Ok(cluster)
-}
-
-fn exited_node(nodes: &mut [StartedNode]) -> Option<String> {
-    nodes.iter_mut().find_map(|node| match node.exit_status() {
-        Ok(Some(status)) => Some(format!(
-            "node {} exited ({status}); see {}",
-            node.node_id,
-            node.dir.join("mqdb.log").display()
-        )),
-        Ok(None) => None,
-        Err(e) => Some(e),
-    })
 }
 
 fn wait_for_suite_cluster(
@@ -1864,22 +1829,5 @@ mod port_tests {
         assert!(!denied(&never_ran));
         assert!(!denied(&(Some(false), String::new())));
         assert!(!denied(&(Some(true), r#"{"status":"ok"}"#.to_string())));
-    }
-
-    #[test]
-    fn a_listening_port_is_reported_busy() {
-        let listener =
-            std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind listener");
-        let port = listener.local_addr().expect("local addr").port();
-        assert!(port_in_use(port));
-        drop(listener);
-    }
-
-    #[test]
-    fn a_bound_udp_port_is_reported_busy() {
-        let socket = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind udp");
-        let port = socket.local_addr().expect("local addr").port();
-        assert!(port_in_use(port));
-        drop(socket);
     }
 }
