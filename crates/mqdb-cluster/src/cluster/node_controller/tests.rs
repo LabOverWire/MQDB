@@ -3279,6 +3279,7 @@ mod promoted_transfer;
 mod remote_fk_unique;
 mod replicate_write_store_failure;
 mod reply_correlation;
+mod retained_query;
 mod snapshot;
 mod snapshot_replace;
 mod stale_log;
