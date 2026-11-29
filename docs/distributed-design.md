@@ -1008,7 +1008,7 @@ QUIC preferred for multi-node clusters:
 
 ### 2.1 Wire Format
 
-All cluster messages follow this format (`crates/mqdb-cluster/src/cluster/mqtt_transport.rs:318-389`):
+All cluster messages follow this format, written by `serialize_message` in `crates/mqdb-cluster/src/cluster/quic_transport.rs` and read by `InboundMessage::parse_from_payload` in `crates/mqdb-cluster/src/cluster/transport.rs`:
 
 ```
 [sender_node_id: 2 bytes BE][message_type: 1 byte][serialized_data: variable]
