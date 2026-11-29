@@ -1154,7 +1154,7 @@ mqdb passwd admin --delete -f passwd.txt
 
 # SCRAM credential management
 mqdb scram admin -b admin123 -f scram.txt
-mqdb scram admin -b admin123 -f scram.txt -i 8192
+mqdb scram admin -b admin123 -f scram.txt -i 20000
 
 # ACL management
 mqdb acl add admin '$DB/#' readwrite -f acl.txt

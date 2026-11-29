@@ -32,6 +32,9 @@ pub(crate) fn cmd_passwd(
     stdout: bool,
     file: Option<PathBuf>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    if username.is_empty() || username.contains(':') {
+        return Err("username must be non-empty and cannot contain ':' character".into());
+    }
     if delete {
         let path = file.ok_or("--file is required for --delete")?;
         let contents = std::fs::read_to_string(&path)
@@ -219,6 +222,28 @@ mod tests {
         );
         assert_eq!(std::fs::read(&path)?, [0xff, 0xfe, b'\n']);
         Ok(())
+    }
+
+    #[test]
+    fn passwd_refuses_to_rewrite_a_file_it_cannot_read() -> Result<(), Box<dyn Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("passwd.txt");
+        std::fs::write(&path, [0xff, b'\n'])?;
+        let error = cmd_passwd("alice", Some("pw".into()), false, false, Some(path.clone()))
+            .expect_err("a file that is not UTF-8 is refused")
+            .to_string();
+        assert!(
+            error.starts_with(&format!("cannot read {}", path.display())),
+            "{error}"
+        );
+        assert_eq!(std::fs::read(&path)?, [0xff, b'\n']);
+        Ok(())
+    }
+
+    #[test]
+    fn passwd_refuses_a_username_with_a_colon() {
+        let refused = cmd_passwd("alice:x", Some("pw".into()), false, true, None);
+        assert!(refused.is_err());
     }
 
     #[test]
