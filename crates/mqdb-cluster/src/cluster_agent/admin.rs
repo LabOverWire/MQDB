@@ -3,6 +3,7 @@
 
 use super::{AdminRequest, ClusteredAgent};
 use crate::cluster::{NUM_PARTITIONS, NodeId, PartitionId};
+use mqdb_agent::database::is_valid_backup_name;
 use mqdb_agent::response_limit::{ReplyKind, publish_reply};
 use mqdb_core::protocol::parse_admin_topic;
 use mqdb_core::transport::{ErrorCode, Response};
@@ -955,24 +956,9 @@ async fn handle_acl_assignment_list(
     Response::ok(json!(roles))
 }
 
-fn is_valid_backup_name(name: &str) -> bool {
-    !name.is_empty()
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-}
-
 #[cfg(test)]
 mod tests {
     use serde_json::json;
-
-    #[test]
-    fn a_backup_name_must_be_non_empty_ascii() {
-        assert_eq!(
-            ["nightly-1", "", "caf\u{e9}", "a/b"].map(super::is_valid_backup_name),
-            [true, false, false, false]
-        );
-    }
 
     #[tokio::test]
     async fn a_role_with_a_malformed_rule_is_refused_and_not_created() {

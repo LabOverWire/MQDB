@@ -30,7 +30,7 @@ pub(crate) fn refuse_unfinished_restore(db_path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn is_valid_backup_name(name: &str) -> bool {
+pub fn is_valid_backup_name(name: &str) -> bool {
     !name.is_empty()
         && name
             .chars()
@@ -45,17 +45,28 @@ impl Database {
 
         let src = &self.config.path;
         let dst = backup_path.as_ref();
-
-        if dst.exists() {
-            std::fs::remove_dir_all(dst).map_err(|e| {
-                Error::BackupFailed(format!("failed to remove existing backup: {e}"))
-            })?;
+        let partial = sibling(dst, "partial")?;
+        let replaced = sibling(dst, "replaced")?;
+        for leftover in [&partial, &replaced] {
+            if leftover.exists() {
+                std::fs::remove_dir_all(leftover).map_err(|e| {
+                    Error::BackupFailed(format!(
+                        "failed to remove {} left by an earlier backup: {e}",
+                        leftover.display()
+                    ))
+                })?;
+            }
         }
 
-        copy_database(src, dst)
-            .map_err(|e| Error::BackupFailed(format!("failed to create backup: {e}")))?;
+        if let Err(e) = copy_database(src, &partial) {
+            if let Err(cleanup) = std::fs::remove_dir_all(&partial) {
+                tracing::warn!(path = %partial.display(), %cleanup, "failed to remove a partial backup");
+            }
+            return Err(Error::BackupFailed(format!("failed to create backup: {e}")));
+        }
 
-        Ok(())
+        swap_in_backup(&partial, dst, &replaced)
+            .map_err(|e| Error::BackupFailed(format!("failed to replace backup: {e}")))
     }
 
     /// # Errors
@@ -257,6 +268,26 @@ fn copy_database(src: &Path, dst: &Path) -> std::io::Result<usize> {
     })
 }
 
+fn sibling(path: &Path, suffix: &str) -> Result<std::path::PathBuf> {
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or_else(|| Error::BackupFailed(format!("invalid backup path: {}", path.display())))?;
+    Ok(path.with_file_name(format!(".{name}.{suffix}")))
+}
+
+fn swap_in_backup(complete: &Path, dst: &Path, replaced: &Path) -> std::io::Result<()> {
+    let had_previous = dst.exists();
+    if had_previous {
+        std::fs::rename(dst, replaced)?;
+    }
+    std::fs::rename(complete, dst)?;
+    if had_previous {
+        std::fs::remove_dir_all(replaced)?;
+    }
+    Ok(())
+}
+
 fn copy_tree(src: &Path, dst: &Path, skip: &dyn Fn(&Path) -> bool) -> std::io::Result<usize> {
     std::fs::create_dir_all(dst)?;
     let mut copied = 0;
@@ -327,4 +358,16 @@ fn stage_backup(backup: &Path, staging: &Path) -> std::io::Result<usize> {
 fn is_kept_on_restore(path: &Path) -> bool {
     path.file_name()
         .is_some_and(|name| KEPT_ON_RESTORE.iter().any(|kept| name == *kept))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn a_backup_name_must_be_non_empty_ascii() {
+        assert_eq!(
+            ["nightly-1", "", "caf\u{e9}", "a/b", ".nightly.partial"]
+                .map(super::is_valid_backup_name),
+            [true, false, false, false, false]
+        );
+    }
 }

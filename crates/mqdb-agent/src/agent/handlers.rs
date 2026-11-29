@@ -823,7 +823,11 @@ fn backup_names(
     entries
         .into_iter()
         .filter_map(|entry| match entry {
-            Ok((true, name)) => name.into_string().ok().map(Ok),
+            Ok((true, name)) => name
+                .into_string()
+                .ok()
+                .filter(|name| is_valid_backup_name(name))
+                .map(Ok),
             Ok((false, _)) => None,
             Err(e) => Some(Err(e)),
         })
@@ -2338,6 +2342,16 @@ mod backup_list {
         ];
         let err = super::backup_names(entries).unwrap_err();
         assert_eq!(err.kind(), ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn a_partial_backup_left_behind_is_not_listed() {
+        let entries = [
+            Ok((true, OsString::from("nightly"))),
+            Ok((true, OsString::from(".nightly.partial"))),
+            Ok((false, OsString::from("notes"))),
+        ];
+        assert_eq!(super::backup_names(entries).unwrap(), vec!["nightly"]);
     }
 }
 
