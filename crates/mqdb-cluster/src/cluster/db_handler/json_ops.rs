@@ -497,7 +497,7 @@ impl DbRequestHandler {
             }
             JsonDbOp::Share => {
                 let grantee_key = crypto.blind_index(SHARES_ENTITY, &email);
-                let grantee_email = match controller.encrypt_grantee_email(&email) {
+                let grantee_email = match controller.encrypt_grantee_email(&crypto, &email) {
                     Ok(ciphertext) => ciphertext,
                     Err(e) => {
                         tracing::warn!(error = %e, "share grantee email not encrypted");
