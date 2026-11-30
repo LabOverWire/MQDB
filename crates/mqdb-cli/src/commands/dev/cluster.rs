@@ -11,7 +11,13 @@ use super::helpers::{
     stop_started_nodes,
 };
 
-fn ensure_dev_passwd(exe: &Path, db_prefix: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
+pub(crate) const DEV_ADMIN_USER: &str = "admin";
+pub(crate) const DEV_ADMIN_PASS: &str = "admin";
+
+pub(crate) fn ensure_dev_passwd(
+    exe: &Path,
+    db_prefix: &str,
+) -> Result<PathBuf, Box<dyn std::error::Error>> {
     let path = format!("{db_prefix}-passwd");
     if let Some(parent) = Path::new(&path).parent() {
         std::fs::create_dir_all(parent)
@@ -24,7 +30,7 @@ fn ensure_dev_passwd(exe: &Path, db_prefix: &str) -> Result<PathBuf, Box<dyn std
         Ok(()) | Err(_) => {}
     }
     let output = Command::new(exe)
-        .args(["passwd", "admin", "-b", "admin", "-f", &path])
+        .args(["passwd", DEV_ADMIN_USER, "-b", DEV_ADMIN_PASS, "-f", &path])
         .output()?;
     if !output.status.success() {
         return Err(format!(
@@ -237,7 +243,7 @@ fn node_command(
         "--db",
         db_path,
         "--admin-users",
-        "admin",
+        DEV_ADMIN_USER,
         "--passwd",
         passwd,
     ]);
