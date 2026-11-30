@@ -17,7 +17,9 @@ pub(crate) use baseline::cmd_dev_baseline;
 use db::{BenchOp, run_db_benchmark};
 use helpers::{broker_listening, start_agent_for_bench, wait_for_broker_ready};
 pub(crate) use profiling::{ProfileRun, cmd_dev_profile};
-use runners::{PubsubRun, compare_with_baseline, print_bench_result, run_pubsub_benchmark};
+use runners::{
+    PubsubRun, TIMESTAMP_BYTES, compare_with_baseline, print_bench_result, run_pubsub_benchmark,
+};
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct DevBenchResult {
@@ -94,6 +96,9 @@ enum BenchRun {
 
 fn bench_run(scenario: &DevBenchScenario) -> Result<BenchRun, String> {
     match scenario {
+        DevBenchScenario::Pubsub { size, .. } if *size < TIMESTAMP_BYTES => Err(format!(
+            "--size must be at least {TIMESTAMP_BYTES} bytes, got {size}"
+        )),
         DevBenchScenario::Pubsub {
             publishers,
             subscribers,

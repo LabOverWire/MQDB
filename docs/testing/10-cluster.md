@@ -520,17 +520,18 @@ mqdb dev bench db --operations 10000 --concurrency 4 --op mixed
 mqdb dev bench --output results.json --baseline baseline.json db
 ```
 
-`dev bench db --op` takes `insert`, `get`, `update`, `delete`, `list` or `mixed` (the default);
-any other value is refused before an agent starts, as are `--operations` and `--concurrency`
-below 1. `changefeed`, `unique` and `cascade` run only under `dev profile`, which hands them to
-`mqdb bench db`; there `get`, `update` and `delete` pass `--seed` so their records exist. Records go to the `dev_bench_entity` entity
-with client-provided ids. `get`, `update` and `delete` first create the records they touch,
-outside the timed run. `mixed` repeats insert, get, update, list, delete on a fresh record.
-An error reply or a reply missing after 5 s counts as an error; the result shows completed
-and failed operations and the first error. A run where no operation succeeds exits non-zero.
-`dev bench pubsub --qos` takes 0, 1 or 2 for both publishes and subscriptions, and `--size`
-must be at least 8 bytes. A pub/sub run reports failed publishes and publishers that could not
-connect as errors, with the first one, and exits non-zero when nothing was published.
+`dev bench db --op` takes `insert`, `get`, `update`, `delete`, `list` or `mixed` (the default),
+in any case; any other value is refused before an agent starts, as are `--operations` and
+`--concurrency` below 1. `changefeed`, `unique` and `cascade` run only under `dev profile`,
+which hands them to `mqdb bench db`; there `get`, `update` and `delete` pass `--seed` so their
+records exist. Records go to the `dev_bench_entity` entity with client-provided ids. `get`,
+`update` and `delete` first create the records they touch, outside the timed run. `mixed`
+repeats insert, get, update, list, delete on a fresh record. An error reply or a reply missing
+after 5 s counts as an error; the result shows completed and failed operations and the first
+error. A run where no operation succeeds exits non-zero. `dev bench pubsub --qos` takes 0, 1
+or 2 for both publishes and subscriptions, and a `--size` under 8 bytes is refused before an
+agent starts. A pub/sub run reports failed publishes and publishers that could not connect as
+errors, with the first one, and exits non-zero when nothing was published.
 
 > **Note:** `dev bench` uses higher defaults than standalone `bench`:
 > pub/sub defaults to 4 publishers/subscribers (vs 1), db defaults to 10000 operations

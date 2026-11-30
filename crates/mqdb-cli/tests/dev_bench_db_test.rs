@@ -202,6 +202,56 @@ fn dev_bench_db_refuses_a_profile_only_op_before_starting_an_agent() {
 }
 
 #[test]
+fn dev_bench_db_takes_an_op_in_any_case() {
+    let block = free_port_block(1);
+    let dir = TempDir::new().expect("temp dir");
+    let db = dir.path().join("bench");
+
+    let run = bench_db(
+        &db,
+        block.port,
+        &["--op", "LIST", "--operations", "2", "--concurrency", "1"],
+    );
+    let agent = StartedAgent(run.started_pid());
+
+    assert!(
+        agent.0.is_some(),
+        "dev bench must start its agent: {}",
+        run.text
+    );
+    assert_all_succeeded(&run, 2);
+}
+
+#[test]
+fn dev_bench_pubsub_refuses_a_short_size_before_starting_an_agent() {
+    let block = free_port_block(1);
+    let dir = TempDir::new().expect("temp dir");
+    let output = mqdb()
+        .args(["dev", "bench", "--db"])
+        .arg(dir.path().join("bench"))
+        .args(["--port", &block.port.to_string(), "pubsub", "--size", "4"])
+        .output()
+        .expect("run mqdb dev bench pubsub");
+    let run = BenchRun {
+        text: format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        ),
+        output,
+    };
+    let agent = StartedAgent(run.started_pid());
+
+    assert!(agent.0.is_none(), "no agent may start: {}", run.text);
+    assert!(!run.output.status.success(), "must refuse: {}", run.text);
+    assert!(
+        run.text.contains("--size must be at least 8 bytes, got 4"),
+        "{}",
+        run.text
+    );
+}
+
+#[test]
 fn dev_bench_db_fails_when_no_operation_succeeds() {
     let block = free_port_block(1);
     let dir = TempDir::new().expect("temp dir");

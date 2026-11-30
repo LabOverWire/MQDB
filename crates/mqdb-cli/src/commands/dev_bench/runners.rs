@@ -15,7 +15,7 @@ use crate::cli_types::{ConnectionArgs, DevBenchScenario, DevDbOp};
 use crate::common::connect_with_timeout;
 
 const PUBSUB_TOPIC: &str = "bench/test";
-const TIMESTAMP_BYTES: usize = 8;
+pub(super) const TIMESTAMP_BYTES: usize = 8;
 
 pub(super) struct PubsubRun {
     pub(super) publishers: usize,
@@ -144,9 +144,6 @@ pub(super) async fn run_pubsub_benchmark(
         size,
         qos,
     } = *run;
-    if size < TIMESTAMP_BYTES {
-        return Err(format!("--size must be at least {TIMESTAMP_BYTES} bytes, got {size}").into());
-    }
     let qos_level = u8::from(qos);
 
     let metrics = Arc::new(BenchMetrics::default());

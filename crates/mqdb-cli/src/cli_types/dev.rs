@@ -215,7 +215,7 @@ pub(crate) enum DevBenchScenario {
         operations: u64,
         #[arg(long, default_value = "4", value_parser = clap::value_parser!(u64).range(1..))]
         concurrency: u64,
-        #[arg(long, value_enum, default_value_t = DevDbOp::Mixed)]
+        #[arg(long, value_enum, ignore_case = true, default_value_t = DevDbOp::Mixed)]
         op: DevDbOp,
     },
 }
