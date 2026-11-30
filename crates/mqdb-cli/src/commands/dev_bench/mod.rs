@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 mod baseline;
+mod db;
 mod helpers;
 mod profiling;
 mod runners;
@@ -13,9 +14,10 @@ use std::time::Duration;
 use crate::cli_types::{ConnectionArgs, DevBenchScenario};
 
 pub(crate) use baseline::cmd_dev_baseline;
+use db::run_db_benchmark;
 use helpers::{broker_listening, start_agent_for_bench, wait_for_broker_ready};
 pub(crate) use profiling::{ProfileRun, cmd_dev_profile};
-use runners::{compare_with_baseline, print_bench_result, run_db_benchmark, run_pubsub_benchmark};
+use runners::{PubsubRun, compare_with_baseline, print_bench_result, run_pubsub_benchmark};
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct DevBenchResult {
@@ -25,6 +27,12 @@ struct DevBenchResult {
     latency_p50_us: u64,
     latency_p95_us: u64,
     latency_p99_us: u64,
+    #[serde(default)]
+    completed: u64,
+    #[serde(default)]
+    errors: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    first_error: Option<String>,
     config: serde_json::Value,
 }
 
@@ -89,12 +97,21 @@ async fn bench_and_report(
             duration,
             size,
             qos,
-        } => run_pubsub_benchmark(conn, *publishers, *subscribers, *duration, *size, *qos).await?,
+        } => {
+            let run = PubsubRun {
+                publishers: *publishers,
+                subscribers: *subscribers,
+                duration: *duration,
+                size: *size,
+                qos: mqtt5::QoS::from(*qos),
+            };
+            run_pubsub_benchmark(conn, &run).await?
+        }
         DevBenchScenario::Db {
             operations,
             concurrency,
             op,
-        } => run_db_benchmark(conn, *operations, *concurrency, op).await?,
+        } => run_db_benchmark(conn, *operations, *concurrency, *op).await?,
     };
 
     print_bench_result(&result);

@@ -25,5 +25,5 @@ pub(crate) use db::{
     BackupAction, ConstraintAction, ConsumerGroupAction, IndexAction, SchemaAction,
 };
 #[cfg(feature = "cluster")]
-pub(crate) use dev::{DevAction, DevBaselineAction, DevBenchScenario};
+pub(crate) use dev::{DevAction, DevBaselineAction, DevBenchScenario, DevDbOp};
 pub(crate) use license::LicenseAction;

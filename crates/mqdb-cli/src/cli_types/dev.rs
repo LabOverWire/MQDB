@@ -1,7 +1,7 @@
 // Copyright 2025-2026 LabOverWire. All rights reserved.
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use clap::Subcommand;
+use clap::{Subcommand, ValueEnum};
 use std::path::PathBuf;
 
 #[derive(Subcommand)]
@@ -204,20 +204,49 @@ pub(crate) enum DevBenchScenario {
         subscribers: usize,
         #[arg(long, default_value = "10")]
         duration: u64,
-        #[arg(long, default_value = "64")]
+        #[arg(long, default_value = "64", help = "Payload size in bytes, at least 8")]
         size: usize,
-        #[arg(long, default_value = "0")]
+        #[arg(long, default_value = "0", value_parser = clap::value_parser!(u8).range(0..=2))]
         qos: u8,
     },
     #[command(about = "Database CRUD benchmark")]
     Db {
         #[arg(long, default_value = "10000")]
         operations: u64,
-        #[arg(long, default_value = "4")]
-        concurrency: usize,
-        #[arg(long, default_value = "mixed")]
-        op: String,
+        #[arg(long, default_value = "4", value_parser = clap::value_parser!(u64).range(1..))]
+        concurrency: u64,
+        #[arg(long, value_enum, default_value_t = DevDbOp::Mixed)]
+        op: DevDbOp,
     },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub(crate) enum DevDbOp {
+    #[value(help = "Create new records")]
+    Insert,
+    #[value(help = "Read records created before the timed run")]
+    Get,
+    #[value(help = "Update records created before the timed run")]
+    Update,
+    #[value(help = "Delete records created before the timed run")]
+    Delete,
+    #[value(help = "List the entity, 10 records per request")]
+    List,
+    #[value(help = "Repeat insert, get, update, list, delete on a fresh record")]
+    Mixed,
+}
+
+impl DevDbOp {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Insert => "insert",
+            Self::Get => "get",
+            Self::Update => "update",
+            Self::Delete => "delete",
+            Self::List => "list",
+            Self::Mixed => "mixed",
+        }
+    }
 }
 
 #[derive(Subcommand)]
