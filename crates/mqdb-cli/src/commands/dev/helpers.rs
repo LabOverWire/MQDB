@@ -84,15 +84,39 @@ const PATH_OPTIONS: [(&str, &str); 14] = [
 ];
 
 enum Environment {
-    Entries(String),
+    Separated(String),
+    Spaced(String),
     Unreadable,
 }
 
-fn environment_value<'a>(entries: &'a str, variable: &str) -> Option<&'a str> {
-    entries
-        .split('\0')
-        .find_map(|entry| entry.strip_prefix(variable)?.strip_prefix('='))
+fn environment_values<'a>(environment: &'a Environment, variable: &str) -> Vec<&'a str> {
+    match environment {
+        Environment::Separated(entries) => entries
+            .split('\0')
+            .filter_map(|entry| entry.strip_prefix(variable)?.strip_prefix('='))
+            .filter(|value| !value.is_empty())
+            .take(1)
+            .collect(),
+        Environment::Spaced(text) => spaced_values(text, variable),
+        Environment::Unreadable => Vec::new(),
+    }
+}
+
+fn spaced_values<'a>(text: &'a str, variable: &str) -> Vec<&'a str> {
+    let assignment = format!("{variable}=");
+    let Some(rest) = text
+        .match_indices(&assignment)
+        .find(|&(at, _)| at == 0 || text[..at].ends_with(' '))
+        .map(|(at, _)| &text[at + assignment.len()..])
+    else {
+        return Vec::new();
+    };
+    rest.char_indices()
+        .filter(|&(at, c)| c == ' ' && starts_variable(&rest[at + 1..]))
+        .map(|(at, _)| &rest[..at])
+        .chain(std::iter::once(rest.trim_end()))
         .filter(|value| !value.is_empty())
+        .collect()
 }
 
 fn starts_variable(text: &str) -> bool {
@@ -104,22 +128,13 @@ fn starts_variable(text: &str) -> bool {
         && text[name_len..].starts_with('=')
 }
 
-fn ps_environment_entries(command: &str, with_environment: &str) -> Option<String> {
-    let environment = with_environment
-        .trim()
-        .strip_prefix(command.trim_end())?
-        .trim_start_matches(' ');
+fn ps_environment_text(command: &str, with_environment: &str) -> Option<String> {
     Some(
-        environment
-            .char_indices()
-            .map(|(at, c)| {
-                if c == ' ' && starts_variable(&environment[at + 1..]) {
-                    '\0'
-                } else {
-                    c
-                }
-            })
-            .collect(),
+        with_environment
+            .trim()
+            .strip_prefix(command.trim_end())?
+            .trim_start_matches(' ')
+            .to_string(),
     )
 }
 
@@ -138,7 +153,7 @@ fn ps_command(pid: u32, with_environment: bool) -> Option<String> {
 fn ps_environment(pid: u32) -> Option<String> {
     let with_environment = ps_command(pid, true)?;
     let command = ps_command(pid, false).filter(|command| !command.trim().is_empty())?;
-    ps_environment_entries(&command, &with_environment)
+    ps_environment_text(&command, &with_environment)
 }
 
 const ENVIRONMENT_READS: usize = 3;
@@ -147,7 +162,7 @@ fn process_environment(process: &ListedProcess, own_uid: Option<&str>) -> Enviro
     if Path::new("/proc/self/environ").exists() {
         return std::fs::read(format!("/proc/{}/environ", process.pid))
             .map_or(Environment::Unreadable, |bytes| {
-                Environment::Entries(String::from_utf8_lossy(&bytes).into_owned())
+                Environment::Separated(String::from_utf8_lossy(&bytes).into_owned())
             });
     }
     if own_uid != Some(process.uid) {
@@ -155,7 +170,7 @@ fn process_environment(process: &ListedProcess, own_uid: Option<&str>) -> Enviro
     }
     (0..ENVIRONMENT_READS)
         .find_map(|_| ps_environment(process.pid))
-        .map_or(Environment::Unreadable, Environment::Entries)
+        .map_or(Environment::Unreadable, Environment::Spaced)
 }
 
 fn locate_option(
@@ -168,11 +183,12 @@ fn locate_option(
         return Some(location);
     }
     match environment {
-        Environment::Entries(entries) => {
-            Some(process.locate(environment_value(entries, variable)?))
-        }
         Environment::Unreadable if process_exists(process.pid) => Some(PathLocation::Unresolved),
         Environment::Unreadable => None,
+        Environment::Separated(_) | Environment::Spaced(_) => {
+            let values = environment_values(environment, variable);
+            (!values.is_empty()).then(|| locate_candidates(process, &values))
+        }
     }
 }
 
@@ -189,23 +205,22 @@ fn flag_values<'a>(command: &'a str, flag: &str) -> Option<Vec<&'a str>> {
 }
 
 fn locate_flag(process: &LiveProcess, command: &str, flag: &str) -> Option<PathLocation> {
-    let located: Vec<PathLocation> = flag_values(command, flag)?
-        .iter()
-        .map(|value| process.locate(value))
-        .collect();
+    Some(locate_candidates(process, &flag_values(command, flag)?))
+}
+
+fn locate_candidates(process: &LiveProcess, values: &[&str]) -> PathLocation {
+    let located: Vec<PathLocation> = values.iter().map(|value| process.locate(value)).collect();
     if located
         .iter()
         .any(|location| matches!(location, PathLocation::Unresolved))
     {
-        return Some(PathLocation::Unresolved);
+        return PathLocation::Unresolved;
     }
-    Some(
-        located
-            .into_iter()
-            .rev()
-            .find(|location| matches!(location, PathLocation::Dir(_)))
-            .unwrap_or(PathLocation::Gone),
-    )
+    located
+        .into_iter()
+        .rev()
+        .find(|location| matches!(location, PathLocation::Dir(_)))
+        .unwrap_or(PathLocation::Gone)
 }
 
 struct LiveProcess {
@@ -285,6 +300,9 @@ fn listed_process(line: &str) -> Option<ListedProcess<'_>> {
 }
 
 fn process_cwd(pid: u32) -> Option<PathBuf> {
+    if Path::new("/proc/self/cwd").exists() {
+        return std::fs::read_link(format!("/proc/{pid}/cwd")).ok();
+    }
     let output = Command::new("lsof")
         .args(["-a", "-p", &pid.to_string(), "-d", "cwd", "-Fn"])
         .output()
@@ -952,9 +970,9 @@ pub(crate) fn cmd_dev_logs(
 #[cfg(test)]
 mod tests {
     use super::{
-        Environment, LiveProcess, NodeProcess, NodeState, PATH_OPTIONS, PathLocation, flag_values,
-        is_dev_entry, is_dev_test_prefix, is_node_command, legacy_node_pattern, locate_option,
-        node_state, ps_environment_entries, used_paths,
+        Environment, LiveProcess, NodeProcess, NodeState, PATH_OPTIONS, PathLocation,
+        environment_values, flag_values, is_dev_entry, is_dev_test_prefix, is_node_command,
+        legacy_node_pattern, locate_option, node_state, ps_environment_text, used_paths,
     };
     use std::path::{Path, PathBuf};
     use std::process::{Child, Command};
@@ -1195,7 +1213,7 @@ mod tests {
         let from_argv = root.path().join("argv-1");
         std::fs::create_dir_all(&from_env).expect("env dir");
         std::fs::create_dir_all(&from_argv).expect("argv dir");
-        let environment = Environment::Entries(format!(
+        let environment = Environment::Separated(format!(
             "HOME=/x\0MQDB_DB={}\0MQDB_PASSWD_FILE=",
             from_env.display()
         ));
@@ -1222,20 +1240,50 @@ mod tests {
     }
 
     #[test]
-    fn the_environment_ps_prints_after_the_command_is_split_into_variables() {
+    fn the_environment_ps_prints_after_the_command_is_kept_as_text() {
         let command = "./loop mqdb agent start --bind x y";
         assert_eq!(
-            ps_environment_entries(command, &format!("{command} MQDB_DB=/tmp/a b X_1=1=2\n")),
-            Some("MQDB_DB=/tmp/a b\0X_1=1=2".to_string())
+            ps_environment_text(command, &format!("{command} MQDB_DB=/tmp/a b X_1=1=2\n")),
+            Some("MQDB_DB=/tmp/a b X_1=1=2".to_string())
         );
         assert_eq!(
-            ps_environment_entries(command, &format!("{command} A=x 1B=y\n")),
-            Some("A=x 1B=y".to_string())
-        );
-        assert_eq!(
-            ps_environment_entries(command, &format!("{command}\n")),
+            ps_environment_text(command, &format!("{command}\n")),
             Some(String::new())
         );
-        assert_eq!(ps_environment_entries(command, "./other\n"), None);
+        assert_eq!(ps_environment_text(command, "./other\n"), None);
+    }
+
+    #[test]
+    fn a_spaced_environment_yields_every_split_of_a_value() {
+        let spaced = Environment::Spaced("HOME=/h MQDB_DB=/tmp/x y=z PATH=/bin".to_string());
+        assert_eq!(
+            environment_values(&spaced, "MQDB_DB"),
+            ["/tmp/x", "/tmp/x y=z", "/tmp/x y=z PATH=/bin"]
+        );
+        let plain = Environment::Spaced("MQDB_DB=/tmp/a b A=1".to_string());
+        assert_eq!(
+            environment_values(&plain, "MQDB_DB"),
+            ["/tmp/a b", "/tmp/a b A=1"]
+        );
+        let embedded = Environment::Spaced("XMQDB_DB=/no".to_string());
+        assert!(environment_values(&embedded, "MQDB_DB").is_empty());
+        let separated = Environment::Separated("A=1\0MQDB_DB=/tmp/x y=z\0B=2".to_string());
+        assert_eq!(environment_values(&separated, "MQDB_DB"), ["/tmp/x y=z"]);
+    }
+
+    #[test]
+    fn the_longest_existing_split_of_an_environment_value_is_the_path() {
+        let root = tempfile::TempDir::new().expect("temp dir");
+        let spaced_dir = root.path().join("x y=z");
+        std::fs::create_dir_all(&spaced_dir).expect("spaced dir");
+        let environment = Environment::Spaced(format!(
+            "HOME=/h MQDB_DB={} PATH=/bin",
+            spaced_dir.display()
+        ));
+        let live = LiveProcess::new(std::process::id());
+        assert!(matches!(
+            locate_option(&live, "mqdb agent start", &environment, PATH_OPTIONS[0]),
+            Some(PathLocation::Dir(dir)) if dir == std::fs::canonicalize(&spaced_dir).expect("canonical")
+        ));
     }
 }
