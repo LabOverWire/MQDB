@@ -463,11 +463,11 @@ impl ClusteredAgent {
             _ => return Err("QUIC cert and key files required for direct QUIC mode".into()),
         };
 
-        quic_transport
+        let bound_addr = quic_transport
             .bind(cluster_addr, &cert_file, &key_file)
             .await
             .map_err(|e| format!("failed to bind QUIC transport: {e}"))?;
-        info!(addr = %cluster_addr, "QUIC direct transport bound");
+        info!(addr = %bound_addr, "QUIC direct transport bound");
 
         let mut configured = Vec::new();
         for peer in &self.peers {
