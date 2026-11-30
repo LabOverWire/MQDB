@@ -899,10 +899,6 @@ fn wait_for_partitions_settled(ports: &[u16], timeout_secs: u64) -> bool {
         std::thread::sleep(Duration::from_secs(1));
     }
 
-    println!(
-        "Warning: partition map did not settle within {}s",
-        timeout.as_secs()
-    );
     false
 }
 
