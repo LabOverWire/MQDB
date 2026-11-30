@@ -5,7 +5,7 @@ use super::{AdminRequest, ClusteredAgent};
 use crate::cluster::{NUM_PARTITIONS, NodeId, PartitionId};
 use mqdb_agent::database::is_valid_backup_name;
 use mqdb_agent::response_limit::{ReplyKind, publish_reply};
-use mqdb_core::protocol::parse_admin_topic;
+use mqdb_core::protocol::{AdminOperation, parse_admin_topic};
 use mqdb_core::transport::{ErrorCode, Response};
 use mqtt5::broker::auth::ComprehensiveAuthProvider;
 use mqtt5::broker::{AclRule, Permission};
@@ -26,10 +26,22 @@ impl ClusteredAgent {
 
         let response = if req.topic == "$DB/_health" {
             self.build_health_response().await
-        } else if req.topic.ends_with("/status") {
+        } else if req.topic == "$SYS/mqdb/cluster/status" {
             self.build_status_response().await
-        } else if req.topic.ends_with("/rebalance") {
+        } else if req.topic == "$SYS/mqdb/cluster/rebalance" {
             self.handle_rebalance_request().await
+        } else if matches!(
+            parse_admin_topic(&req.topic),
+            Some(
+                AdminOperation::Subscribe
+                    | AdminOperation::Heartbeat { .. }
+                    | AdminOperation::Unsubscribe { .. }
+            )
+        ) {
+            Response::error(
+                ErrorCode::Forbidden,
+                "subscription endpoints not supported in cluster mode",
+            )
         } else if let Some(entity) = req.topic.strip_prefix("$DB/_admin/schema/") {
             if let Some(entity) = entity.strip_suffix("/set") {
                 self.handle_schema_set(entity, &req.payload).await
@@ -958,7 +970,124 @@ async fn handle_acl_assignment_list(
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
+    use super::super::broker::subscribe_admin_topics;
+    use super::super::{AdminRequest, ClusterConfig, ClusteredAgent};
+    use serde_json::{Value, json};
+    use std::time::Duration;
+
+    async fn start_broker() -> String {
+        let storage = mqtt5::broker::config::StorageConfig {
+            backend: mqtt5::broker::config::StorageBackend::Memory,
+            ..Default::default()
+        };
+        let config = mqtt5::broker::BrokerConfig::default()
+            .with_bind_address(std::net::SocketAddr::from(([127, 0, 0, 1], 0)))
+            .with_storage(storage);
+        let mut broker = mqtt5::broker::MqttBroker::with_config(config)
+            .await
+            .unwrap();
+        let port = broker.local_addr().unwrap().port();
+        let mut ready = broker.ready_receiver();
+        tokio::spawn(async move { broker.run().await });
+        ready.changed().await.unwrap();
+        format!("127.0.0.1:{port}")
+    }
+
+    struct AdminHarness {
+        agent: ClusteredAgent,
+        admin_client: mqtt5::MqttClient,
+        requests: flume::Receiver<AdminRequest>,
+        requester: mqtt5::MqttClient,
+        replies: flume::Receiver<Vec<u8>>,
+    }
+
+    impl AdminHarness {
+        async fn start(data_dir: &std::path::Path) -> Self {
+            let address = start_broker().await;
+            let agent =
+                ClusteredAgent::new(ClusterConfig::new(1, data_dir.to_path_buf(), vec![])).unwrap();
+            let admin_client = mqtt5::MqttClient::new("mqdb-admin-1");
+            admin_client.connect(&address).await.unwrap();
+            let (tx, requests) = flume::bounded(4);
+            subscribe_admin_topics(&admin_client, &tx).await.unwrap();
+            let requester = mqtt5::MqttClient::new("requester");
+            requester.connect(&address).await.unwrap();
+            let (reply_tx, replies) = flume::bounded(4);
+            requester
+                .subscribe("resp/t", move |message| {
+                    if reply_tx.try_send(message.payload.clone()).is_err() {
+                        tracing::debug!("reply channel is full");
+                    }
+                })
+                .await
+                .unwrap();
+            Self {
+                agent,
+                admin_client,
+                requests,
+                requester,
+                replies,
+            }
+        }
+
+        async fn request(&self, topic: &str) -> Value {
+            let options = mqtt5::PublishOptions {
+                qos: mqtt5::QoS::AtLeastOnce,
+                properties: mqtt5::types::PublishProperties {
+                    response_topic: Some("resp/t".to_string()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            self.requester
+                .publish_with_options(topic, b"{}".to_vec(), options)
+                .await
+                .unwrap();
+            let request = tokio::time::timeout(Duration::from_secs(5), self.requests.recv_async())
+                .await
+                .unwrap_or_else(|_| panic!("the cluster admin client never received {topic}"))
+                .unwrap();
+            self.agent
+                .handle_admin_request(&self.admin_client, request)
+                .await;
+            let reply = tokio::time::timeout(Duration::from_secs(5), self.replies.recv_async())
+                .await
+                .unwrap_or_else(|_| panic!("no reply to {topic}"))
+                .unwrap();
+            serde_json::from_slice(&reply).unwrap()
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn subscription_requests_are_refused_with_a_reply_in_cluster_mode() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let harness = AdminHarness::start(data_dir.path()).await;
+        for topic in [
+            "$DB/_sub/subscribe",
+            "$DB/_sub/abc/heartbeat",
+            "$DB/_sub/abc/unsubscribe",
+        ] {
+            let reply = harness.request(topic).await;
+            assert_eq!(reply["status"], "error", "{topic}: {reply}");
+            assert_eq!(reply["code"], 403, "{topic}: {reply}");
+            assert_eq!(
+                reply["message"], "subscription endpoints not supported in cluster mode",
+                "{topic}: {reply}"
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_admin_topic_ending_in_status_is_not_answered_with_the_cluster_status() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let harness = AdminHarness::start(data_dir.path()).await;
+        let reply = harness.request("$DB/_admin/consumer-groups/status").await;
+        assert_eq!(reply["code"], 404, "{reply}");
+        assert_eq!(
+            reply["message"], "consumer group not found: status",
+            "{reply}"
+        );
+    }
 
     #[tokio::test]
     async fn a_role_with_a_malformed_rule_is_refused_and_not_created() {
