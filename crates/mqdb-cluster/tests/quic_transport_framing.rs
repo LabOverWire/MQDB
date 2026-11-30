@@ -1269,8 +1269,21 @@ async fn node_remembering_itself_as(
     files: &SelfDialFiles,
     local_id: NodeId,
     remembered: NodeId,
-) -> (QuicDirectTransport, std::path::PathBuf, SocketAddr) {
+) -> (
+    QuicDirectTransport,
+    QuicDirectTransport,
+    std::path::PathBuf,
+    SocketAddr,
+) {
+    let this_node_elsewhere = QuicDirectTransport::new(local_id);
+    this_node_elsewhere.set_ca_file(files.ca.clone());
+    this_node_elsewhere.set_cert_key_files(files.leaf.clone(), files.leaf_key.clone());
+    let remembered_addr = this_node_elsewhere
+        .bind(ephemeral_loopback(), &files.leaf, &files.leaf_key)
+        .await
+        .unwrap();
     let book = files.dir.path().join("peer_addrs");
+    std::fs::write(&book, format!("{} {remembered_addr}\n", remembered.get())).unwrap();
     let local = QuicDirectTransport::remembering_addresses_in(local_id, book.clone());
     local.set_ca_file(files.ca.clone());
     local.set_cert_key_files(files.leaf.clone(), files.leaf_key.clone());
@@ -1278,10 +1291,8 @@ async fn node_remembering_itself_as(
         .bind(ephemeral_loopback(), &files.leaf, &files.leaf_key)
         .await
         .unwrap();
-    local
-        .connect_configured_peers(&[(remembered, local_addr)])
-        .await;
-    (local, book, local_addr)
+    local.redial(&[remembered]).await;
+    (local, this_node_elsewhere, book, local_addr)
 }
 
 async fn links_settle_without(transport: &QuicDirectTransport, node: NodeId) {
@@ -1298,11 +1309,13 @@ async fn a_remembered_address_that_is_this_node_is_forgotten() {
     let files = self_dial_files();
     let local_id = NodeId::validated(5).unwrap();
     let old_id = NodeId::validated(2).unwrap();
-    let (local, book, local_addr) = node_remembering_itself_as(&files, local_id, old_id).await;
+    let (local, this_node_elsewhere, book, local_addr) =
+        node_remembering_itself_as(&files, local_id, old_id).await;
 
     links_settle_without(&local, old_id).await;
 
     assert!(local.direct_peers().await.unwrap().is_empty());
+    assert!(this_node_elsewhere.direct_peers().await.unwrap().is_empty());
     assert!(local.peers_needing_dial(&[]).await.is_empty());
     assert_eq!(std::fs::read_to_string(&book).unwrap(), "");
 
@@ -1331,7 +1344,8 @@ async fn a_link_back_to_this_node_gives_no_reach_for_an_election() {
     let local_id = NodeId::validated(5).unwrap();
     let old_id = NodeId::validated(2).unwrap();
     let third = NodeId::validated(3).unwrap();
-    let (local, ..) = node_remembering_itself_as(&files, local_id, old_id).await;
+    let (local, this_node_elsewhere, ..) =
+        node_remembering_itself_as(&files, local_id, old_id).await;
     links_settle_without(&local, old_id).await;
 
     let backend: Arc<dyn mqdb_core::StorageBackend> = Arc::new(mqdb_core::MemoryBackend::new());
@@ -1366,6 +1380,7 @@ async fn a_link_back_to_this_node_gives_no_reach_for_an_election() {
     }
 
     assert_eq!(coordinator.current_term(), term);
+    assert!(this_node_elsewhere.direct_peers().await.unwrap().is_empty());
 }
 
 #[tokio::test]
