@@ -360,9 +360,22 @@ pub(super) struct BenchMetrics {
     pub(super) messages_received: std::sync::atomic::AtomicU64,
     pub(super) latencies_ns: std::sync::Mutex<Vec<u64>>,
     pub(super) errors: std::sync::atomic::AtomicU64,
+    first_error: std::sync::Mutex<Option<String>>,
 }
 
 impl BenchMetrics {
+    pub(super) fn record_error(&self, error: String) {
+        self.errors
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if let Ok(mut first) = self.first_error.lock() {
+            first.get_or_insert(error);
+        }
+    }
+
+    pub(super) fn first_error(&self) -> Option<String> {
+        self.first_error.lock().ok().and_then(|first| first.clone())
+    }
+
     pub(super) fn record_latency(&self, ns: u64) {
         if let Ok(mut latencies) = self.latencies_ns.lock() {
             latencies.push(ns);
@@ -383,7 +396,20 @@ impl BenchMetrics {
 
 #[cfg(test)]
 mod tests {
-    use super::{ProcessEntry, is_dev_passwd, mqdb_env_names, mqdb_processes_below, passwd_prefix};
+    use super::{
+        BenchMetrics, ProcessEntry, is_dev_passwd, mqdb_env_names, mqdb_processes_below,
+        passwd_prefix,
+    };
+
+    #[test]
+    fn metrics_count_every_error_and_keep_the_first() {
+        let metrics = BenchMetrics::default();
+        assert_eq!(metrics.first_error(), None);
+        metrics.record_error("first".to_string());
+        metrics.record_error("second".to_string());
+        assert_eq!(metrics.first_error().as_deref(), Some("first"));
+        assert_eq!(metrics.errors.load(std::sync::atomic::Ordering::Relaxed), 2);
+    }
 
     #[test]
     fn spawned_agents_drop_every_mqdb_setting_of_the_caller() {
