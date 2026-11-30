@@ -1002,6 +1002,12 @@ mod tests {
     }
 
     impl AdminHarness {
+        async fn stop(self) {
+            tokio::task::spawn_blocking(move || drop(self))
+                .await
+                .unwrap();
+        }
+
         async fn start(data_dir: &std::path::Path) -> Self {
             let address = start_broker().await;
             let agent =
@@ -1075,6 +1081,7 @@ mod tests {
                 "{topic}: {reply}"
             );
         }
+        harness.stop().await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1087,6 +1094,7 @@ mod tests {
             reply["message"], "consumer group not found: status",
             "{reply}"
         );
+        harness.stop().await;
     }
 
     #[tokio::test]
