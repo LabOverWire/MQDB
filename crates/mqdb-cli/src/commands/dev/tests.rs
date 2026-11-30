@@ -88,11 +88,7 @@ fn wait_for_cluster_ready(ports: &[u16], timeout_secs: u64) -> Result<(), String
 
     let mut unready: Vec<u16> = ports.to_vec();
     while start.elapsed() < timeout {
-        unready = ports
-            .iter()
-            .copied()
-            .filter(|&port| !node_accepts_admin(port))
-            .collect();
+        unready.retain(|&port| !node_accepts_admin(port));
         if unready.is_empty() {
             if !wait_for_partitions_settled(ports, timeout_secs) {
                 return Err(format!(
@@ -129,7 +125,7 @@ pub(crate) fn cmd_dev_test(
         return Err("--ownership, --sharing and --presence start their own cluster on the --base-port block, so they cannot run together with suites that test a running cluster there; run them in a separate dev test".into());
     }
     if tests_running_cluster {
-        wait_for_cluster_ready(&ports, 10)?;
+        wait_for_cluster_ready(&ports, 30)?;
     }
 
     let nodes = options.nodes;
