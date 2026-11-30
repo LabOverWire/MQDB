@@ -58,10 +58,10 @@ fn node_ports(base_port: u16, nodes: u8) -> Result<Vec<u16>, String> {
     Ok((0..u16::from(nodes)).map(|i| base_port + i).collect())
 }
 
-fn node_accepts_admin(port: u16) -> bool {
+fn node_accepts_admin(port: u16, within: Duration) -> bool {
     Command::new("timeout")
         .args([
-            "5",
+            &format!("{:.1}", within.min(ADMIN_PROBE_TIMEOUT).as_secs_f64()),
             "mosquitto_pub",
             "-h",
             "127.0.0.1",
@@ -81,14 +81,16 @@ fn node_accepts_admin(port: u16) -> bool {
 }
 
 fn wait_for_cluster_ready(ports: &[u16], timeout_secs: u64) -> Result<(), String> {
-    let start = Instant::now();
-    let timeout = Duration::from_secs(timeout_secs);
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
 
     println!("Waiting for cluster to be ready ({} nodes)...", ports.len());
 
     let mut unready: Vec<u16> = ports.to_vec();
-    while start.elapsed() < timeout {
-        unready.retain(|&port| !node_accepts_admin(port));
+    while Instant::now() < deadline {
+        unready.retain(|&port| {
+            let left = deadline.saturating_duration_since(Instant::now());
+            left.is_zero() || !node_accepts_admin(port, left)
+        });
         if unready.is_empty() {
             if !wait_for_partitions_settled(ports, timeout_secs) {
                 return Err(format!(
@@ -640,9 +642,11 @@ fn record_operations(output: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+const ADMIN_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const PROBE_INTERVAL: Duration = Duration::from_millis(200);
 const SUBSCRIPTION_TIMEOUT: Duration = Duration::from_secs(10);
 const DELIVERY_TIMEOUT: Duration = Duration::from_secs(5);
+const SUBSCRIBER_LIFETIME_SECS: &str = "20";
 
 #[derive(Debug, PartialEq, Eq)]
 enum Delivery {
@@ -741,6 +745,7 @@ fn deliver_after_probe(
         &format!("sub-{sub_port}-{nonce}"),
     )
     .args(["-t", filter])
+    .args(["-W", SUBSCRIBER_LIFETIME_SECS])
     .stdout(Stdio::piped())
     .spawn();
     let mut subscriber = match subscriber {
@@ -1015,12 +1020,15 @@ fn wait_for_suite_cluster(
     ports: &[u16],
     timeout_secs: u64,
 ) -> Result<(), String> {
-    let start = Instant::now();
-    while start.elapsed() < Duration::from_secs(timeout_secs) {
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    while Instant::now() < deadline {
         if let Some(exited) = exited_node(nodes) {
             return Err(exited);
         }
-        if ports.iter().all(|&port| node_accepts_admin(port)) {
+        if ports.iter().all(|&port| {
+            let left = deadline.saturating_duration_since(Instant::now());
+            !left.is_zero() && node_accepts_admin(port, left)
+        }) {
             return if wait_for_partitions_settled(ports, timeout_secs * 2) {
                 Ok(())
             } else {
