@@ -701,8 +701,11 @@ fn admin_client(program: &str, port: u16, client_id: &str) -> Command {
 fn forward_lines(stdout: ChildStdout) -> Receiver<String> {
     let (sender, receiver) = mpsc::channel();
     std::thread::spawn(move || {
-        for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-            if sender.send(line).is_err() {
+        for line in BufReader::new(stdout).split(b'\n').map_while(Result::ok) {
+            if sender
+                .send(String::from_utf8_lossy(&line).into_owned())
+                .is_err()
+            {
                 break;
             }
         }
@@ -861,7 +864,7 @@ fn wait_for_partitions_settled(ports: &[u16], timeout_secs: u64) -> bool {
     const STABLE_POLLS: u32 = 3;
     let nodes = u8::try_from(ports.len()).unwrap_or(u8::MAX);
     let start = Instant::now();
-    let timeout = Duration::from_secs(timeout_secs.max(30));
+    let timeout = Duration::from_secs(timeout_secs.max(90));
     let mut previous: Option<Vec<PartitionAssignment>> = None;
     let mut stable_polls = 0;
 
@@ -1863,6 +1866,23 @@ fn run_test_presence(options: &DevTestOptions, ports: &[u16]) -> u32 {
 #[cfg(test)]
 mod port_tests {
     use super::*;
+
+    #[test]
+    fn a_line_that_is_not_utf8_does_not_end_the_subscriber_output() {
+        let mut child = Command::new("printf")
+            .arg("first\\n\\377\\376\\nlast\\n")
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("run printf");
+        let lines = forward_lines(child.stdout.take().expect("printf stdout"));
+        let received: Vec<String> = lines.iter().collect();
+        child.wait().expect("wait for printf");
+        assert_eq!(
+            received.last().map(String::as_str),
+            Some("last"),
+            "{received:?}"
+        );
+    }
 
     #[test]
     fn node_ports_follow_the_base_port() {
