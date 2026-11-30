@@ -1,9 +1,10 @@
 // Copyright 2025-2026 LabOverWire. All rights reserved.
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::io::ErrorKind;
+use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use super::cluster::{
@@ -57,10 +58,10 @@ fn node_ports(base_port: u16, nodes: u8) -> Result<Vec<u16>, String> {
     Ok((0..u16::from(nodes)).map(|i| base_port + i).collect())
 }
 
-fn node_accepts_admin(port: u16) -> bool {
+fn node_accepts_admin(port: u16, within: Duration) -> bool {
     Command::new("timeout")
         .args([
-            "1",
+            &format!("{:.1}", within.min(ADMIN_PROBE_TIMEOUT).as_secs_f64()),
             "mosquitto_pub",
             "-h",
             "127.0.0.1",
@@ -79,28 +80,34 @@ fn node_accepts_admin(port: u16) -> bool {
         .is_ok_and(|output| output.status.success())
 }
 
-fn wait_for_cluster_ready(ports: &[u16], timeout_secs: u64) -> bool {
-    let start = Instant::now();
-    let timeout = Duration::from_secs(timeout_secs);
+fn wait_for_cluster_ready(ports: &[u16], timeout_secs: u64) -> Result<(), String> {
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
 
     println!("Waiting for cluster to be ready ({} nodes)...", ports.len());
 
-    while start.elapsed() < timeout {
-        if ports.iter().all(|&port| node_accepts_admin(port)) {
-            let settled = wait_for_partitions_settled(ports, timeout_secs);
-            if settled {
-                println!("Cluster ready!");
-            } else {
-                println!("Warning: running tests while partitions may still be moving");
+    let mut unready: Vec<u16> = ports.to_vec();
+    while Instant::now() < deadline {
+        unready.retain(|&port| {
+            let left = deadline.saturating_duration_since(Instant::now());
+            left < MIN_ADMIN_PROBE || !node_accepts_admin(port, left)
+        });
+        if unready.is_empty() {
+            if !wait_for_partitions_settled(ports, timeout_secs) {
+                return Err(format!(
+                    "cluster not ready: the partition map did not settle on all {} nodes",
+                    ports.len()
+                ));
             }
-            return settled;
+            println!("Cluster ready!");
+            return Ok(());
         }
 
         std::thread::sleep(Duration::from_millis(500));
     }
 
-    println!("Warning: cluster readiness check timed out");
-    false
+    Err(format!(
+        "cluster not ready: no admin connection on port(s) {unready:?} within {timeout_secs}s; start it with dev start-cluster using the same --nodes and --base-port"
+    ))
 }
 
 pub(crate) fn cmd_dev_test(
@@ -120,7 +127,7 @@ pub(crate) fn cmd_dev_test(
         return Err("--ownership, --sharing and --presence start their own cluster on the --base-port block, so they cannot run together with suites that test a running cluster there; run them in a separate dev test".into());
     }
     if tests_running_cluster {
-        wait_for_cluster_ready(&ports, 10);
+        wait_for_cluster_ready(&ports, 30)?;
     }
 
     let nodes = options.nodes;
@@ -163,13 +170,11 @@ fn run_test_pubsub(nodes: u8, ports: &[u16]) -> u32 {
             let topic = format!("test/n{src_node}to{dst_node}");
             let msg = format!("msg_{src_node}_{dst_node}");
 
-            let result = run_pubsub_test(src_port, dst_port, &topic, &msg);
-
-            if result {
-                println!("  Node {src_node} → Node {dst_node}: ✓");
+            let delivery = deliver_after_probe(dst_port, &topic, src_port, &topic, &msg);
+            println!("  Node {src_node} → Node {dst_node}: {}", delivery.mark());
+            if delivery == Delivery::Delivered {
                 passed += 1;
             } else {
-                println!("  Node {src_node} → Node {dst_node}: ✗");
                 failed += 1;
             }
 
@@ -351,48 +356,31 @@ fn run_test_wildcards(nodes: u8, ports: &[u16]) -> u32 {
     let src_node = ports.len();
     let dst_node = 1;
 
-    let ts = std::time::UNIX_EPOCH.elapsed().map_or(0, |d| d.as_millis());
-    let sub_id = format!("wild_sub_{ts}");
-    let pub_id = format!("wild_pub_{ts}");
-
-    let single_level = Command::new("timeout")
-        .args([
-            "5",
-            "sh",
-            "-c",
-            &format!(
-                "mosquitto_sub -i '{sub_id}_single' -h 127.0.0.1 -p {sub_port} -u admin -P admin -t 'sensors/+/temp' -C 1 & sleep 1.5; mosquitto_pub -i '{pub_id}_single' -h 127.0.0.1 -p {pub_port} -u admin -P admin -t 'sensors/room1/temp' -m 'single_level_ok'; wait"
-            ),
-        ])
-        .output();
-
-    if single_level.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("single_level_ok")) {
-        println!("  Single-level (+) Node {src_node} → Node {dst_node}: ✓");
-        passed += 1;
-    } else {
-        println!("  Single-level (+) Node {src_node} → Node {dst_node}: ✗");
-        failed += 1;
-    }
-
-    std::thread::sleep(std::time::Duration::from_millis(300));
-
-    let multi_level = Command::new("timeout")
-        .args([
-            "5",
-            "sh",
-            "-c",
-            &format!(
-                "mosquitto_sub -i '{sub_id}_multi' -h 127.0.0.1 -p {sub_port} -u admin -P admin -t 'home/#' -C 1 & sleep 1.5; mosquitto_pub -i '{pub_id}_multi' -h 127.0.0.1 -p {pub_port} -u admin -P admin -t 'home/kitchen/oven' -m 'multi_level_ok'; wait"
-            ),
-        ])
-        .output();
-
-    if multi_level.is_ok_and(|o| String::from_utf8_lossy(&o.stdout).contains("multi_level_ok")) {
-        println!("  Multi-level (#) Node {src_node} → Node {dst_node}: ✓");
-        passed += 1;
-    } else {
-        println!("  Multi-level (#) Node {src_node} → Node {dst_node}: ✗");
-        failed += 1;
+    let cases = [
+        (
+            "Single-level (+)",
+            "sensors/+/temp",
+            "sensors/room1/temp",
+            "single_level_ok",
+        ),
+        (
+            "Multi-level (#)",
+            "home/#",
+            "home/kitchen/oven",
+            "multi_level_ok",
+        ),
+    ];
+    for (label, filter, topic, msg) in cases {
+        let delivery = deliver_after_probe(sub_port, filter, pub_port, topic, msg);
+        println!(
+            "  {label} Node {src_node} → Node {dst_node}: {}",
+            delivery.mark()
+        );
+        if delivery == Delivery::Delivered {
+            passed += 1;
+        } else {
+            failed += 1;
+        }
     }
 
     report(passed, failed)
@@ -654,30 +642,163 @@ fn record_operations(output: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-fn run_pubsub_test(pub_port: u16, sub_port: u16, topic: &str, msg: &str) -> bool {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_millis());
-    let sub_client_id = format!("sub-{sub_port}-{ts}");
-    let pub_client_id = format!("pub-{pub_port}-{ts}");
-    let output = Command::new("timeout")
-        .args([
-            "5",
-            "sh",
-            "-c",
-            &format!(
-                "mosquitto_sub -i '{sub_client_id}' -h 127.0.0.1 -p {sub_port} -u admin -P admin -t '{topic}' -C 1 & sleep 1.5; mosquitto_pub -i '{pub_client_id}' -h 127.0.0.1 -p {pub_port} -u admin -P admin -t '{topic}' -m '{msg}'; wait"
-            ),
-        ])
-        .output();
+const ADMIN_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const MIN_ADMIN_PROBE: Duration = Duration::from_millis(100);
+const PROBE_INTERVAL: Duration = Duration::from_millis(200);
+const SUBSCRIPTION_TIMEOUT: Duration = Duration::from_secs(10);
+const DELIVERY_TIMEOUT: Duration = Duration::from_secs(5);
+const SUBSCRIBER_LIFETIME_SECS: &str = "20";
 
-    match output {
-        Ok(out) => {
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            stdout.trim() == msg
+#[derive(Debug, PartialEq, Eq)]
+enum Delivery {
+    Delivered,
+    SubscriptionNotReady,
+    Lost,
+    ClientFailed(String),
+}
+
+impl Delivery {
+    fn mark(&self) -> String {
+        match self {
+            Self::Delivered => "✓".to_string(),
+            Self::SubscriptionNotReady => format!(
+                "✗ (no probe reached the subscriber within {}s)",
+                SUBSCRIPTION_TIMEOUT.as_secs()
+            ),
+            Self::Lost => format!(
+                "✗ (message lost after the subscription was confirmed, waited {}s)",
+                DELIVERY_TIMEOUT.as_secs()
+            ),
+            Self::ClientFailed(reason) => format!("✗ ({reason})"),
         }
-        Err(_) => false,
+    }
+}
+
+enum LineWait {
+    Seen,
+    NotSeen,
+    Closed,
+}
+
+struct ClientProcess(Child);
+
+impl Drop for ClientProcess {
+    fn drop(&mut self) {
+        if let Err(e) = self.0.kill().and_then(|()| self.0.wait()) {
+            eprintln!("  could not stop test client {}: {e}", self.0.id());
+        }
+    }
+}
+
+fn admin_client(program: &str, port: u16, client_id: &str) -> Command {
+    let mut command = Command::new(program);
+    command
+        .args(["-i", client_id, "-h", "127.0.0.1", "-p", &port.to_string()])
+        .args(["-u", "admin", "-P", "admin"])
+        .stderr(Stdio::null());
+    command
+}
+
+fn forward_lines(stdout: ChildStdout) -> Receiver<String> {
+    let (sender, receiver) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).split(b'\n').map_while(Result::ok) {
+            if sender
+                .send(String::from_utf8_lossy(&line).into_owned())
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+    receiver
+}
+
+fn wait_for_line(lines: &Receiver<String>, expected: &str, within: Duration) -> LineWait {
+    let deadline = Instant::now() + within;
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match lines.recv_timeout(remaining) {
+            Ok(line) if line == expected => return LineWait::Seen,
+            Ok(_) => {}
+            Err(RecvTimeoutError::Timeout) => return LineWait::NotSeen,
+            Err(RecvTimeoutError::Disconnected) => return LineWait::Closed,
+        }
+    }
+}
+
+fn publish_line(stdin: &mut ChildStdin, payload: &str) -> std::io::Result<()> {
+    writeln!(stdin, "{payload}")?;
+    stdin.flush()
+}
+
+fn deliver_after_probe(
+    sub_port: u16,
+    filter: &str,
+    pub_port: u16,
+    topic: &str,
+    msg: &str,
+) -> Delivery {
+    let nonce = std::time::UNIX_EPOCH.elapsed().map_or(0, |d| d.as_nanos());
+    let subscriber = admin_client(
+        "mosquitto_sub",
+        sub_port,
+        &format!("sub-{sub_port}-{nonce}"),
+    )
+    .args(["-t", filter])
+    .args(["-W", SUBSCRIBER_LIFETIME_SECS])
+    .stdout(Stdio::piped())
+    .spawn();
+    let mut subscriber = match subscriber {
+        Ok(child) => ClientProcess(child),
+        Err(e) => return Delivery::ClientFailed(format!("could not run mosquitto_sub: {e}")),
+    };
+    let Some(stdout) = subscriber.0.stdout.take() else {
+        return Delivery::ClientFailed("mosquitto_sub has no stdout".to_string());
+    };
+    let lines = forward_lines(stdout);
+
+    let publisher = admin_client(
+        "mosquitto_pub",
+        pub_port,
+        &format!("pub-{pub_port}-{nonce}"),
+    )
+    .args(["-t", topic, "-l"])
+    .stdin(Stdio::piped())
+    .spawn();
+    let mut publisher = match publisher {
+        Ok(child) => ClientProcess(child),
+        Err(e) => return Delivery::ClientFailed(format!("could not run mosquitto_pub: {e}")),
+    };
+    let Some(mut stdin) = publisher.0.stdin.take() else {
+        return Delivery::ClientFailed("mosquitto_pub has no stdin".to_string());
+    };
+
+    let probe = format!("probe-{nonce}");
+    let probing_until = Instant::now() + SUBSCRIPTION_TIMEOUT;
+    loop {
+        if Instant::now() >= probing_until {
+            return Delivery::SubscriptionNotReady;
+        }
+        if let Err(e) = publish_line(&mut stdin, &probe) {
+            return Delivery::ClientFailed(format!("mosquitto_pub stopped: {e}"));
+        }
+        match wait_for_line(&lines, &probe, PROBE_INTERVAL) {
+            LineWait::Seen => break,
+            LineWait::NotSeen => {}
+            LineWait::Closed => {
+                return Delivery::ClientFailed("mosquitto_sub exited".to_string());
+            }
+        }
+    }
+
+    if let Err(e) = publish_line(&mut stdin, msg) {
+        return Delivery::ClientFailed(format!("mosquitto_pub stopped: {e}"));
+    }
+    match wait_for_line(&lines, msg, DELIVERY_TIMEOUT) {
+        LineWait::Seen => Delivery::Delivered,
+        LineWait::NotSeen => Delivery::Lost,
+        LineWait::Closed => Delivery::ClientFailed("mosquitto_sub exited".to_string()),
     }
 }
 
@@ -745,7 +866,7 @@ fn wait_for_partitions_settled(ports: &[u16], timeout_secs: u64) -> bool {
     const STABLE_POLLS: u32 = 3;
     let nodes = u8::try_from(ports.len()).unwrap_or(u8::MAX);
     let start = Instant::now();
-    let timeout = Duration::from_secs(timeout_secs.max(30));
+    let timeout = Duration::from_secs(timeout_secs.max(90));
     let mut previous: Option<Vec<PartitionAssignment>> = None;
     let mut stable_polls = 0;
 
@@ -780,10 +901,6 @@ fn wait_for_partitions_settled(ports: &[u16], timeout_secs: u64) -> bool {
         std::thread::sleep(Duration::from_secs(1));
     }
 
-    println!(
-        "Warning: partition map did not settle within {}s",
-        timeout.as_secs()
-    );
     false
 }
 
@@ -904,12 +1021,15 @@ fn wait_for_suite_cluster(
     ports: &[u16],
     timeout_secs: u64,
 ) -> Result<(), String> {
-    let start = Instant::now();
-    while start.elapsed() < Duration::from_secs(timeout_secs) {
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    while Instant::now() < deadline {
         if let Some(exited) = exited_node(nodes) {
             return Err(exited);
         }
-        if ports.iter().all(|&port| node_accepts_admin(port)) {
+        if ports.iter().all(|&port| {
+            let left = deadline.saturating_duration_since(Instant::now());
+            left >= MIN_ADMIN_PROBE && node_accepts_admin(port, left)
+        }) {
             return if wait_for_partitions_settled(ports, timeout_secs * 2) {
                 Ok(())
             } else {
@@ -1749,6 +1869,23 @@ mod port_tests {
     use super::*;
 
     #[test]
+    fn a_line_that_is_not_utf8_does_not_end_the_subscriber_output() {
+        let mut child = Command::new("printf")
+            .arg("first\\n\\377\\376\\nlast\\n")
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("run printf");
+        let lines = forward_lines(child.stdout.take().expect("printf stdout"));
+        let received: Vec<String> = lines.iter().collect();
+        child.wait().expect("wait for printf");
+        assert_eq!(
+            received.last().map(String::as_str),
+            Some("last"),
+            "{received:?}"
+        );
+    }
+
+    #[test]
     fn node_ports_follow_the_base_port() {
         assert_eq!(node_ports(33601, 3), Ok(vec![33601, 33602, 33603]));
         assert_eq!(node_ports(1883, 1), Ok(vec![1883]));
@@ -1761,6 +1898,33 @@ mod port_tests {
         assert!(node_ports(1883, 51).is_err());
         assert!(node_ports(65485, 1).is_ok());
         assert!(node_ports(65485, 2).is_err());
+    }
+
+    fn silent_listener() -> std::net::TcpListener {
+        (0..50)
+            .filter_map(|_| std::net::TcpListener::bind("127.0.0.1:0").ok())
+            .find(|listener| {
+                listener
+                    .local_addr()
+                    .is_ok_and(|addr| node_ports(addr.port(), 1).is_ok())
+            })
+            .expect("bind a listener on a port dev test accepts")
+    }
+
+    #[test]
+    fn dev_test_refuses_a_cluster_that_is_not_ready() {
+        let listener = silent_listener();
+        let port = listener.local_addr().expect("listener address").port();
+        let options = DevTestOptions {
+            nodes: 1,
+            base_port: port,
+            db_prefix: "/tmp/mqdb-dev-test-unready".to_string(),
+            license: None,
+        };
+        let outcome = cmd_dev_test(&[(Suite::Pubsub, true)], false, &options);
+        let error = outcome.expect_err("dev test ran against a node that never answered");
+        assert!(error.to_string().contains("cluster not ready"), "{error}");
+        assert!(error.to_string().contains(&port.to_string()), "{error}");
     }
 
     #[test]
