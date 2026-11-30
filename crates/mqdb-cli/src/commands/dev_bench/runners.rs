@@ -11,7 +11,7 @@ use mqtt5::types::SubscribeOptions;
 
 use super::DevBenchResult;
 use super::helpers::{BenchMetrics, chrono_timestamp};
-use crate::cli_types::{ConnectionArgs, DevBenchScenario};
+use crate::cli_types::{ConnectionArgs, DevBenchScenario, DevDbOp};
 use crate::common::connect_with_timeout;
 
 const PUBSUB_TOPIC: &str = "bench/test";
@@ -26,7 +26,9 @@ pub(super) struct PubsubRun {
 }
 
 pub(super) fn per_second(count: u64, elapsed: Duration) -> f64 {
-    f64::from(u32::try_from(count).unwrap_or(u32::MAX)) / elapsed.as_secs_f64()
+    let high = u32::try_from(count >> 32).unwrap_or(u32::MAX);
+    let low = u32::try_from(count & u64::from(u32::MAX)).unwrap_or(u32::MAX);
+    (f64::from(high) * 4_294_967_296.0 + f64::from(low)) / elapsed.as_secs_f64()
 }
 
 fn unix_nanos() -> u64 {
@@ -298,22 +300,63 @@ pub(super) fn build_bench_args(scenario: &DevBenchScenario) -> Vec<String> {
             operations,
             concurrency,
             op,
-        } => vec![
-            "bench".to_string(),
-            "db".to_string(),
-            "--operations".to_string(),
-            operations.to_string(),
-            "--concurrency".to_string(),
-            concurrency.to_string(),
-            "--op".to_string(),
-            op.as_str().to_string(),
-        ],
+        } => {
+            let mut args = vec![
+                "bench".to_string(),
+                "db".to_string(),
+                "--operations".to_string(),
+                operations.to_string(),
+                "--concurrency".to_string(),
+                concurrency.to_string(),
+                "--op".to_string(),
+                op.as_str().to_string(),
+            ];
+            if matches!(op, DevDbOp::Get | DevDbOp::Update | DevDbOp::Delete) {
+                args.extend(["--seed".to_string(), operations.to_string()]);
+            }
+            args
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{sent_at, stamped_payload};
+    use super::{build_bench_args, per_second, sent_at, stamped_payload};
+    use crate::cli_types::{DevBenchScenario, DevDbOp};
+    use std::time::Duration;
+
+    fn profile_db_args(op: DevDbOp) -> Vec<String> {
+        build_bench_args(&DevBenchScenario::Db {
+            operations: 40,
+            concurrency: 2,
+            op,
+        })
+    }
+
+    #[test]
+    fn profiled_reads_updates_and_deletes_seed_the_records_they_touch() {
+        for op in [DevDbOp::Get, DevDbOp::Update, DevDbOp::Delete] {
+            let args = profile_db_args(op);
+            assert!(
+                args.windows(2).any(|pair| pair == ["--seed", "40"]),
+                "{args:?}"
+            );
+        }
+        for op in [
+            DevDbOp::Insert,
+            DevDbOp::List,
+            DevDbOp::Mixed,
+            DevDbOp::Changefeed,
+        ] {
+            assert!(!profile_db_args(op).contains(&"--seed".to_string()));
+        }
+    }
+
+    #[test]
+    fn throughput_counts_beyond_u32() {
+        let rate = per_second(5_000_000_000, Duration::from_secs(1));
+        assert!((rate - 5_000_000_000.0).abs() < 1.0, "{rate}");
+    }
 
     #[test]
     fn the_send_time_round_trips_through_the_payload() {

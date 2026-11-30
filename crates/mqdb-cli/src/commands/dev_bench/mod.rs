@@ -14,7 +14,7 @@ use std::time::Duration;
 use crate::cli_types::{ConnectionArgs, DevBenchScenario};
 
 pub(crate) use baseline::cmd_dev_baseline;
-use db::run_db_benchmark;
+use db::{BenchOp, run_db_benchmark};
 use helpers::{broker_listening, start_agent_for_bench, wait_for_broker_ready};
 pub(crate) use profiling::{ProfileRun, cmd_dev_profile};
 use runners::{PubsubRun, compare_with_baseline, print_bench_result, run_pubsub_benchmark};
@@ -43,6 +43,7 @@ pub(crate) async fn cmd_dev_bench(
     db: &str,
     port: u16,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    let run = bench_run(&scenario)?;
     let exe = std::env::current_exe()?;
     let conn = ConnectionArgs {
         broker: format!("127.0.0.1:{port}"),
@@ -63,7 +64,7 @@ pub(crate) async fn cmd_dev_bench(
         Some(agent)
     };
 
-    let outcome = bench_and_report(&conn, &scenario, output, baseline).await;
+    let outcome = bench_and_report(&conn, run, output, baseline).await;
     match (outcome, agent) {
         (Err(e), Some(agent)) => Err(match stop_started_agent(agent) {
             Ok(()) => e,
@@ -82,36 +83,57 @@ fn stop_started_agent(mut agent: Child) -> Result<(), String> {
         .map_err(|e| format!("could not stop the bench agent (pid {pid}): {e}"))
 }
 
-async fn bench_and_report(
-    conn: &ConnectionArgs,
-    scenario: &DevBenchScenario,
-    output: Option<PathBuf>,
-    baseline: Option<PathBuf>,
-) -> Result<(), Box<dyn std::error::Error>> {
-    wait_for_broker_ready(conn, 30).await?;
+enum BenchRun {
+    Pubsub(PubsubRun),
+    Db {
+        operations: u64,
+        concurrency: u64,
+        op: BenchOp,
+    },
+}
 
-    let result = match scenario {
+fn bench_run(scenario: &DevBenchScenario) -> Result<BenchRun, String> {
+    match scenario {
         DevBenchScenario::Pubsub {
             publishers,
             subscribers,
             duration,
             size,
             qos,
-        } => {
-            let run = PubsubRun {
-                publishers: *publishers,
-                subscribers: *subscribers,
-                duration: *duration,
-                size: *size,
-                qos: mqtt5::QoS::from(*qos),
-            };
-            run_pubsub_benchmark(conn, &run).await?
-        }
+        } => Ok(BenchRun::Pubsub(PubsubRun {
+            publishers: *publishers,
+            subscribers: *subscribers,
+            duration: *duration,
+            size: *size,
+            qos: mqtt5::QoS::from(*qos),
+        })),
         DevBenchScenario::Db {
             operations,
             concurrency,
             op,
-        } => run_db_benchmark(conn, *operations, *concurrency, *op).await?,
+        } => Ok(BenchRun::Db {
+            operations: *operations,
+            concurrency: *concurrency,
+            op: BenchOp::for_dev_bench(*op)?,
+        }),
+    }
+}
+
+async fn bench_and_report(
+    conn: &ConnectionArgs,
+    run: BenchRun,
+    output: Option<PathBuf>,
+    baseline: Option<PathBuf>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    wait_for_broker_ready(conn, 30).await?;
+
+    let result = match run {
+        BenchRun::Pubsub(pubsub) => run_pubsub_benchmark(conn, &pubsub).await?,
+        BenchRun::Db {
+            operations,
+            concurrency,
+            op,
+        } => run_db_benchmark(conn, operations, concurrency, op).await?,
     };
 
     print_bench_result(&result);

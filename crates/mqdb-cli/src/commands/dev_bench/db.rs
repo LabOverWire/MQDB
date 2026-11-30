@@ -13,6 +13,7 @@ use serde_json::json;
 use super::DevBenchResult;
 use super::helpers::{BenchMetrics, chrono_timestamp};
 use crate::cli_types::{ConnectionArgs, DevDbOp};
+
 use crate::common::connect_with_timeout;
 
 const ENTITY: &str = "dev_bench_entity";
@@ -119,14 +120,52 @@ enum Step {
     List,
 }
 
-fn step(op: DevDbOp, i: u64) -> Step {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum BenchOp {
+    Insert,
+    Get,
+    Update,
+    Delete,
+    List,
+    Mixed,
+}
+
+impl BenchOp {
+    pub(super) fn for_dev_bench(op: DevDbOp) -> Result<Self, String> {
+        match op {
+            DevDbOp::Insert => Ok(Self::Insert),
+            DevDbOp::Get => Ok(Self::Get),
+            DevDbOp::Update => Ok(Self::Update),
+            DevDbOp::Delete => Ok(Self::Delete),
+            DevDbOp::List => Ok(Self::List),
+            DevDbOp::Mixed => Ok(Self::Mixed),
+            DevDbOp::Changefeed | DevDbOp::Unique | DevDbOp::Cascade => Err(format!(
+                "dev bench db does not run --op {}; use dev profile or mqdb bench db",
+                op.as_str()
+            )),
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Insert => "insert",
+            Self::Get => "get",
+            Self::Update => "update",
+            Self::Delete => "delete",
+            Self::List => "list",
+            Self::Mixed => "mixed",
+        }
+    }
+}
+
+fn step(op: BenchOp, i: u64) -> Step {
     match op {
-        DevDbOp::Insert => Step::Create(i),
-        DevDbOp::Get => Step::Read(i),
-        DevDbOp::Update => Step::Update(i),
-        DevDbOp::Delete => Step::Delete(i),
-        DevDbOp::List => Step::List,
-        DevDbOp::Mixed => {
+        BenchOp::Insert => Step::Create(i),
+        BenchOp::Get => Step::Read(i),
+        BenchOp::Update => Step::Update(i),
+        BenchOp::Delete => Step::Delete(i),
+        BenchOp::List => Step::List,
+        BenchOp::Mixed => {
             let record = i / MIXED_CYCLE;
             match i % MIXED_CYCLE {
                 0 => Step::Create(record),
@@ -139,8 +178,8 @@ fn step(op: DevDbOp, i: u64) -> Step {
     }
 }
 
-fn needs_existing_records(op: DevDbOp) -> bool {
-    matches!(op, DevDbOp::Get | DevDbOp::Update | DevDbOp::Delete)
+fn needs_existing_records(op: BenchOp) -> bool {
+    matches!(op, BenchOp::Get | BenchOp::Update | BenchOp::Delete)
 }
 
 fn ops_for_client(operations: u64, concurrency: u64, client: u64) -> u64 {
@@ -194,7 +233,7 @@ impl BenchClient {
         Ok(())
     }
 
-    async fn run(mut self, op: DevDbOp, metrics: Arc<BenchMetrics>) {
+    async fn run(mut self, op: BenchOp, metrics: Arc<BenchMetrics>) {
         for i in 0..self.ops {
             let started = Instant::now();
             match self.run_step(step(op, i)).await {
@@ -221,7 +260,7 @@ async fn prepare_client(
     run: String,
     client: u64,
     ops: u64,
-    op: DevDbOp,
+    op: BenchOp,
 ) -> Result<BenchClient, String> {
     let client_id = format!("dev-bench-db-{run}-{client}");
     let requester = Requester::connect(&conn, client_id).await?;
@@ -243,7 +282,7 @@ async fn prepare_clients(
     conn: &ConnectionArgs,
     operations: u64,
     concurrency: u64,
-    op: DevDbOp,
+    op: BenchOp,
 ) -> Result<Vec<BenchClient>, Box<dyn std::error::Error>> {
     let run = uuid::Uuid::new_v4().simple().to_string();
     let handles: Vec<_> = (0..concurrency)
@@ -280,7 +319,7 @@ pub(super) async fn run_db_benchmark(
     conn: &ConnectionArgs,
     operations: u64,
     concurrency: u64,
-    op: DevDbOp,
+    op: BenchOp,
 ) -> Result<DevBenchResult, Box<dyn std::error::Error>> {
     let op_name = op.as_str();
     println!("\nRunning DB benchmark: {operations} ops, {concurrency} concurrency, op={op_name}");
@@ -334,7 +373,7 @@ pub(super) async fn run_db_benchmark(
 
 #[cfg(test)]
 mod tests {
-    use super::{DevDbOp, Step, ops_for_client, reply_outcome, step};
+    use super::{BenchOp, Step, ops_for_client, reply_outcome, step};
 
     #[test]
     fn error_replies_are_failures() {
@@ -349,7 +388,7 @@ mod tests {
 
     #[test]
     fn mixed_cycles_through_every_operation_on_one_record() {
-        let steps: Vec<Step> = (0..10).map(|i| step(DevDbOp::Mixed, i)).collect();
+        let steps: Vec<Step> = (0..10).map(|i| step(BenchOp::Mixed, i)).collect();
         assert_eq!(
             steps,
             [

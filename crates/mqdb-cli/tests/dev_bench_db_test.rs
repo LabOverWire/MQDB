@@ -179,6 +179,29 @@ fn dev_bench_db_refuses_zero_operations_before_starting_an_agent() {
 }
 
 #[test]
+fn dev_bench_db_refuses_a_profile_only_op_before_starting_an_agent() {
+    let block = free_port_block(1);
+    let dir = TempDir::new().expect("temp dir");
+    let db = dir.path().join("bench");
+
+    let run = bench_db(
+        &db,
+        block.port,
+        &["--op", "changefeed", "--operations", "2"],
+    );
+    let agent = StartedAgent(run.started_pid());
+
+    assert!(agent.0.is_none(), "no agent may start: {}", run.text);
+    assert!(!run.output.status.success(), "must refuse: {}", run.text);
+    assert!(
+        run.text
+            .contains("dev bench db does not run --op changefeed"),
+        "{}",
+        run.text
+    );
+}
+
+#[test]
 fn dev_bench_db_fails_when_no_operation_succeeds() {
     let block = free_port_block(1);
     let dir = TempDir::new().expect("temp dir");

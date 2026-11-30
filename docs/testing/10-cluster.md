@@ -522,7 +522,8 @@ mqdb dev bench --output results.json --baseline baseline.json db
 
 `dev bench db --op` takes `insert`, `get`, `update`, `delete`, `list` or `mixed` (the default);
 any other value is refused before an agent starts, as are `--operations` and `--concurrency`
-below 1. Records go to the `dev_bench_entity` entity
+below 1. `changefeed`, `unique` and `cascade` run only under `dev profile`, which hands them to
+`mqdb bench db`; there `get`, `update` and `delete` pass `--seed` so their records exist. Records go to the `dev_bench_entity` entity
 with client-provided ids. `get`, `update` and `delete` first create the records they touch,
 outside the timed run. `mixed` repeats insert, get, update, list, delete on a fresh record.
 An error reply or a reply missing after 5 s counts as an error; the result shows completed

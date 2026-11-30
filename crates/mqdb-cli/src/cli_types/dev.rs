@@ -234,6 +234,12 @@ pub(crate) enum DevDbOp {
     List,
     #[value(help = "Repeat insert, get, update, list, delete on a fresh record")]
     Mixed,
+    #[value(help = "Change event delivery latency (dev profile only)")]
+    Changefeed,
+    #[value(help = "Concurrent inserts contending on a unique constraint (dev profile only)")]
+    Unique,
+    #[value(help = "Parent deletes that cascade to child records (dev profile only)")]
+    Cascade,
 }
 
 impl DevDbOp {
@@ -245,6 +251,9 @@ impl DevDbOp {
             Self::Delete => "delete",
             Self::List => "list",
             Self::Mixed => "mixed",
+            Self::Changefeed => "changefeed",
+            Self::Unique => "unique",
+            Self::Cascade => "cascade",
         }
     }
 }
