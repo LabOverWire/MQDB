@@ -141,13 +141,18 @@ fn ps_environment_text(command: &str, with_environment: &str) -> Option<String> 
 fn ps_command(pid: u32, with_environment: bool) -> Option<String> {
     let pid = pid.to_string();
     let args = ["-ww", "-o", "command=", "-p", &pid];
-    let output = if with_environment {
-        Command::new("ps").arg("-E").args(args).output()
-    } else {
-        Command::new("ps").args(args).output()
+    let mut ps = utf8_ps();
+    if with_environment {
+        ps.arg("-E");
     }
-    .ok()?;
+    let output = ps.args(args).output().ok()?;
     Some(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn utf8_ps() -> Command {
+    let mut ps = Command::new("ps");
+    ps.env("LC_ALL", "en_US.UTF-8");
+    ps
 }
 
 fn ps_environment(pid: u32) -> Option<String> {
@@ -208,22 +213,36 @@ fn locate_flag(process: &LiveProcess, command: &str, flag: &str) -> Option<PathL
     Some(locate_candidates(process, &flag_values(command, flag)?))
 }
 
+fn shows_escapes(value: &str) -> bool {
+    value.contains('\\') || value.contains("M-") || value.contains('?')
+}
+
 fn locate_candidates(process: &LiveProcess, values: &[&str]) -> PathLocation {
-    let located: Vec<PathLocation> = values.iter().map(|value| process.locate(value)).collect();
+    let located: Vec<PathLocation> = values
+        .iter()
+        .map(|value| match process.locate(value) {
+            PathLocation::Gone if shows_escapes(value) => PathLocation::Unresolved,
+            location => location,
+        })
+        .collect();
     if located
         .iter()
         .any(|location| matches!(location, PathLocation::Unresolved))
     {
         return PathLocation::Unresolved;
     }
-    located
+    let dirs: Vec<PathBuf> = located
         .into_iter()
-        .filter_map(|location| match location {
-            PathLocation::Dir(dir) => Some(dir),
-            PathLocation::Gone | PathLocation::Unresolved => None,
+        .flat_map(|location| match location {
+            PathLocation::Dirs(dirs) => dirs,
+            PathLocation::Gone | PathLocation::Unresolved => Vec::new(),
         })
-        .max_by_key(|dir| dir.as_os_str().len())
-        .map_or(PathLocation::Gone, PathLocation::Dir)
+        .collect();
+    if dirs.is_empty() {
+        PathLocation::Gone
+    } else {
+        PathLocation::Dirs(dirs)
+    }
 }
 
 struct LiveProcess {
@@ -250,7 +269,8 @@ impl LiveProcess {
                 .map(|cwd| cwd.join(path))
         };
         match full {
-            Some(full) => std::fs::canonicalize(full).map_or(PathLocation::Gone, PathLocation::Dir),
+            Some(full) => std::fs::canonicalize(full)
+                .map_or(PathLocation::Gone, |dir| PathLocation::Dirs(vec![dir])),
             None if process_exists(self.pid) => PathLocation::Unresolved,
             None => PathLocation::Gone,
         }
@@ -263,7 +283,7 @@ fn is_node_command(command: &str) -> bool {
 }
 
 enum PathLocation {
-    Dir(PathBuf),
+    Dirs(Vec<PathBuf>),
     Gone,
     Unresolved,
 }
@@ -332,7 +352,7 @@ fn process_exists(pid: u32) -> bool {
 }
 
 fn node_processes() -> Result<Vec<NodeProcess>, String> {
-    let output = Command::new("ps")
+    let output = utf8_ps()
         .args(["-ww", "-ax", "-o", "pid=,uid=,stat=,command="])
         .output()
         .map_err(|e| format!("run ps: {e}"))?;
@@ -378,12 +398,12 @@ fn node_state(processes: &[NodeProcess], pid: u32, node_dir: &Path) -> Result<No
         Some(PathLocation::Unresolved) => Err(format!(
             "pid {pid} runs an mqdb node whose --db cannot be resolved ({UNRESOLVED_CAUSES})"
         )),
-        Some(PathLocation::Dir(db))
-            if std::fs::canonicalize(node_dir).is_ok_and(|dir| &dir == db) =>
+        Some(PathLocation::Dirs(dbs))
+            if std::fs::canonicalize(node_dir).is_ok_and(|dir| dbs.contains(&dir)) =>
         {
             Ok(NodeState::Running)
         }
-        Some(PathLocation::Dir(_) | PathLocation::Gone) | None => Ok(NodeState::Stopped),
+        Some(PathLocation::Dirs(_) | PathLocation::Gone) | None => Ok(NodeState::Stopped),
     }
 }
 
@@ -413,9 +433,9 @@ fn used_paths(processes: &[NodeProcess], paths: &[PathBuf]) -> Result<Vec<PathBu
     let live: Vec<&PathBuf> = processes
         .iter()
         .flat_map(NodeProcess::locations)
-        .filter_map(|location| match location {
-            PathLocation::Dir(path) => Some(path),
-            PathLocation::Gone | PathLocation::Unresolved => None,
+        .flat_map(|location| match location {
+            PathLocation::Dirs(paths) => paths.as_slice(),
+            PathLocation::Gone | PathLocation::Unresolved => &[],
         })
         .collect();
     Ok(paths
@@ -438,7 +458,9 @@ pub(crate) fn pids_using_db(db: &str) -> Result<Vec<u32>, String> {
     };
     Ok(node_processes()?
         .into_iter()
-        .filter(|process| matches!(process.db(), Some(PathLocation::Dir(used)) if *used == dir))
+        .filter(
+            |process| matches!(process.db(), Some(PathLocation::Dirs(used)) if used.contains(&dir)),
+        )
         .map(|process| process.pid)
         .collect())
 }
@@ -1001,7 +1023,7 @@ mod tests {
     }
 
     fn canonical(path: &Path) -> PathLocation {
-        PathLocation::Dir(std::fs::canonicalize(path).expect("canonical path"))
+        PathLocation::Dirs(vec![std::fs::canonicalize(path).expect("canonical path")])
     }
 
     fn sleeper(node_id: &str) -> Sleeper {
@@ -1224,13 +1246,13 @@ mod tests {
         let bare = "mqdb agent start --bind 127.0.0.1:1";
         assert!(matches!(
             locate_option(&live, bare, &environment, PATH_OPTIONS[0]),
-            Some(PathLocation::Dir(dir)) if dir == std::fs::canonicalize(&from_env).expect("canonical")
+            Some(PathLocation::Dirs(dirs)) if dirs == [std::fs::canonicalize(&from_env).expect("canonical")]
         ));
         assert!(locate_option(&live, bare, &environment, PATH_OPTIONS[1]).is_none());
         let with_db = format!("{bare} --db {}", from_argv.display());
         assert!(matches!(
             locate_option(&live, &with_db, &environment, PATH_OPTIONS[0]),
-            Some(PathLocation::Dir(dir)) if dir == std::fs::canonicalize(&from_argv).expect("canonical")
+            Some(PathLocation::Dirs(dirs)) if dirs == [std::fs::canonicalize(&from_argv).expect("canonical")]
         ));
         assert!(matches!(
             locate_option(&live, bare, &Environment::Unreadable, PATH_OPTIONS[0]),
@@ -1238,7 +1260,7 @@ mod tests {
         ));
         assert!(matches!(
             locate_option(&live, &with_db, &Environment::Unreadable, PATH_OPTIONS[0]),
-            Some(PathLocation::Dir(_))
+            Some(PathLocation::Dirs(_))
         ));
     }
 
@@ -1286,7 +1308,7 @@ mod tests {
     }
 
     #[test]
-    fn the_longest_existing_split_of_an_environment_value_is_the_path() {
+    fn every_existing_split_of_an_environment_value_is_a_path() {
         let root = tempfile::TempDir::new().expect("temp dir");
         let spaced_dir = root.path().join("x y=z");
         std::fs::create_dir_all(&spaced_dir).expect("spaced dir");
@@ -1295,9 +1317,10 @@ mod tests {
             spaced_dir.display()
         ));
         let live = LiveProcess::new(std::process::id());
+        let canonical = std::fs::canonicalize(&spaced_dir).expect("canonical");
         assert!(matches!(
             locate_option(&live, "mqdb agent start", &environment, PATH_OPTIONS[0]),
-            Some(PathLocation::Dir(dir)) if dir == std::fs::canonicalize(&spaced_dir).expect("canonical")
+            Some(PathLocation::Dirs(dirs)) if dirs == [canonical.clone()]
         ));
         let decoy = Environment::Spaced(format!(
             "NOTE=see MQDB_DB=/nonexistent MQDB_DB={} PATH=/bin",
@@ -1305,7 +1328,45 @@ mod tests {
         ));
         assert!(matches!(
             locate_option(&live, "mqdb agent start", &decoy, PATH_OPTIONS[0]),
-            Some(PathLocation::Dir(dir)) if dir == std::fs::canonicalize(&spaced_dir).expect("canonical")
+            Some(PathLocation::Dirs(dirs)) if dirs == [canonical.clone()]
+        ));
+        let real = root.path().join("b-1");
+        std::fs::create_dir_all(&real).expect("real dir");
+        let longer = root.path().join("aaaaaaaaaaaaaaaa-1");
+        std::fs::create_dir_all(&longer).expect("decoy dir");
+        let longer_decoy = Environment::Spaced(format!(
+            "NOTE=x MQDB_DB={} MQDB_DB={}",
+            longer.display(),
+            real.display()
+        ));
+        let real = std::fs::canonicalize(&real).expect("canonical");
+        assert!(matches!(
+            locate_option(&live, "mqdb agent start", &longer_decoy, PATH_OPTIONS[0]),
+            Some(PathLocation::Dirs(dirs)) if dirs.contains(&real)
+        ));
+    }
+
+    #[test]
+    fn a_missing_path_that_ps_escaped_is_unresolved() {
+        let live = LiveProcess::new(std::process::id());
+        for escaped in [
+            "MQDB_DB=/tmp/nl\\012x-1",
+            "MQDB_DB=/tmp/M-CM-)-1",
+            "MQDB_DB=/tmp/?-1",
+        ] {
+            let environment = Environment::Spaced(escaped.to_string());
+            assert!(
+                matches!(
+                    locate_option(&live, "mqdb agent start", &environment, PATH_OPTIONS[0]),
+                    Some(PathLocation::Unresolved)
+                ),
+                "{escaped}"
+            );
+        }
+        let plain = Environment::Spaced("MQDB_DB=/tmp/no-such-dir-1".to_string());
+        assert!(matches!(
+            locate_option(&live, "mqdb agent start", &plain, PATH_OPTIONS[0]),
+            Some(PathLocation::Gone)
         ));
     }
 }
