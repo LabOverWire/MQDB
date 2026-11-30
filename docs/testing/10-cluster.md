@@ -374,8 +374,9 @@ Its paths are `--db`, `--passwd`, `--acl`, `--scram-file`, `--jwt-key`, `--feder
 or `--db=<dir>`) or, when the flag is absent there, from its environment variable (`MQDB_DB`,
 `MQDB_PASSWD_FILE`, `MQDB_ACL_FILE` and the other `MQDB_*_FILE` variables). The environment is
 read from `/proc/<pid>/environ` on Linux and with `ps -E` on macOS. `ps -E` prints the variables
-on one line, so a value that contains a space followed by `NAME=` is ambiguous: every way of
-cutting it is tried, and the longest one that exists is the path. A relative path is resolved
+on one line, so a value that contains a space followed by `NAME=` is ambiguous: every place the
+variable could start and every way of cutting its value are tried, and the longest one that
+exists is the path. A relative path is resolved
 against that process's working directory, read from `/proc/<pid>/cwd` on Linux and with `lsof`
 on macOS. If a path cannot be resolved, or the
 process's environment cannot be read (on macOS, a process of another user; on Linux, one whose

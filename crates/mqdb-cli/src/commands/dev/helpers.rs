@@ -104,13 +104,13 @@ fn environment_values<'a>(environment: &'a Environment, variable: &str) -> Vec<&
 
 fn spaced_values<'a>(text: &'a str, variable: &str) -> Vec<&'a str> {
     let assignment = format!("{variable}=");
-    let Some(rest) = text
-        .match_indices(&assignment)
-        .find(|&(at, _)| at == 0 || text[..at].ends_with(' '))
-        .map(|(at, _)| &text[at + assignment.len()..])
-    else {
-        return Vec::new();
-    };
+    text.match_indices(&assignment)
+        .filter(|&(at, _)| at == 0 || text[..at].ends_with(' '))
+        .flat_map(|(at, _)| value_cuts(&text[at + assignment.len()..]))
+        .collect()
+}
+
+fn value_cuts(rest: &str) -> Vec<&str> {
     rest.char_indices()
         .filter(|&(at, c)| c == ' ' && starts_variable(&rest[at + 1..]))
         .map(|(at, _)| &rest[..at])
@@ -218,9 +218,12 @@ fn locate_candidates(process: &LiveProcess, values: &[&str]) -> PathLocation {
     }
     located
         .into_iter()
-        .rev()
-        .find(|location| matches!(location, PathLocation::Dir(_)))
-        .unwrap_or(PathLocation::Gone)
+        .filter_map(|location| match location {
+            PathLocation::Dir(dir) => Some(dir),
+            PathLocation::Gone | PathLocation::Unresolved => None,
+        })
+        .max_by_key(|dir| dir.as_os_str().len())
+        .map_or(PathLocation::Gone, PathLocation::Dir)
 }
 
 struct LiveProcess {
@@ -1267,6 +1270,17 @@ mod tests {
         );
         let embedded = Environment::Spaced("XMQDB_DB=/no".to_string());
         assert!(environment_values(&embedded, "MQDB_DB").is_empty());
+        let hidden = Environment::Spaced("NOTE=see MQDB_DB=/no MQDB_DB=/db A=1".to_string());
+        assert_eq!(
+            environment_values(&hidden, "MQDB_DB"),
+            [
+                "/no",
+                "/no MQDB_DB=/db",
+                "/no MQDB_DB=/db A=1",
+                "/db",
+                "/db A=1"
+            ]
+        );
         let separated = Environment::Separated("A=1\0MQDB_DB=/tmp/x y=z\0B=2".to_string());
         assert_eq!(environment_values(&separated, "MQDB_DB"), ["/tmp/x y=z"]);
     }
@@ -1283,6 +1297,14 @@ mod tests {
         let live = LiveProcess::new(std::process::id());
         assert!(matches!(
             locate_option(&live, "mqdb agent start", &environment, PATH_OPTIONS[0]),
+            Some(PathLocation::Dir(dir)) if dir == std::fs::canonicalize(&spaced_dir).expect("canonical")
+        ));
+        let decoy = Environment::Spaced(format!(
+            "NOTE=see MQDB_DB=/nonexistent MQDB_DB={} PATH=/bin",
+            spaced_dir.display()
+        ));
+        assert!(matches!(
+            locate_option(&live, "mqdb agent start", &decoy, PATH_OPTIONS[0]),
             Some(PathLocation::Dir(dir)) if dir == std::fs::canonicalize(&spaced_dir).expect("canonical")
         ));
     }
