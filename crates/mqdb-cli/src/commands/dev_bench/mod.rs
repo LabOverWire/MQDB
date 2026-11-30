@@ -7,6 +7,7 @@ mod profiling;
 mod runners;
 
 use std::path::PathBuf;
+use std::process::Child;
 use std::time::Duration;
 
 use crate::cli_types::{ConnectionArgs, DevBenchScenario};
@@ -37,34 +38,63 @@ pub(crate) async fn cmd_dev_bench(
     let exe = std::env::current_exe()?;
     let conn = ConnectionArgs {
         broker: format!("127.0.0.1:{port}"),
-        user: None,
-        pass: None,
+        user: Some(crate::commands::dev::DEV_ADMIN_USER.to_string()),
+        pass: Some(crate::commands::dev::DEV_ADMIN_PASS.to_string()),
         timeout: 30,
         insecure: false,
     };
 
-    if !broker_listening(port) {
+    let agent = if broker_listening(port) {
+        None
+    } else {
         crate::commands::dev::refuse_db_in_use(db)?;
         println!("Starting agent for benchmark on port {port}...");
-        start_agent_for_bench(&exe, db, port)?;
+        let agent = start_agent_for_bench(&exe, db, port)?;
+        println!("Agent started with PID: {}", agent.id());
         tokio::time::sleep(Duration::from_secs(2)).await;
+        Some(agent)
+    };
+
+    let outcome = bench_and_report(&conn, &scenario, output, baseline).await;
+    match (outcome, agent) {
+        (Err(e), Some(agent)) => Err(match stop_started_agent(agent) {
+            Ok(()) => e,
+            Err(stop) => format!("{e}; {stop}").into(),
+        }),
+        (outcome, _) => outcome,
     }
+}
 
-    wait_for_broker_ready(&conn, 30).await?;
+fn stop_started_agent(mut agent: Child) -> Result<(), String> {
+    let pid = agent.id();
+    println!("Stopping the agent started for this benchmark (PID {pid})...");
+    agent
+        .kill()
+        .and_then(|()| agent.wait().map(drop))
+        .map_err(|e| format!("could not stop the bench agent (pid {pid}): {e}"))
+}
 
-    let result = match &scenario {
+async fn bench_and_report(
+    conn: &ConnectionArgs,
+    scenario: &DevBenchScenario,
+    output: Option<PathBuf>,
+    baseline: Option<PathBuf>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    wait_for_broker_ready(conn, 30).await?;
+
+    let result = match scenario {
         DevBenchScenario::Pubsub {
             publishers,
             subscribers,
             duration,
             size,
             qos,
-        } => run_pubsub_benchmark(&conn, *publishers, *subscribers, *duration, *size, *qos).await?,
+        } => run_pubsub_benchmark(conn, *publishers, *subscribers, *duration, *size, *qos).await?,
         DevBenchScenario::Db {
             operations,
             concurrency,
             op,
-        } => run_db_benchmark(&conn, *operations, *concurrency, op).await?,
+        } => run_db_benchmark(conn, *operations, *concurrency, op).await?,
     };
 
     print_bench_result(&result);

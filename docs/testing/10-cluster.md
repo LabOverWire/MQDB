@@ -498,7 +498,16 @@ mqdb dev test --all --base-port 33601
 
 `dev bench` benchmarks the broker on `--port` (default 1883) and starts an agent there first
 if nothing is listening on that port. Parent options (`--output`, `--baseline`, `--db`,
-`--port`) go before the subcommand:
+`--port`) go before the subcommand.
+
+The benchmark clients log in as `admin`/`admin`, so a broker already listening on `--port`
+must accept those credentials. An agent that `dev bench` starts runs with
+`--passwd <db>-passwd --admin-users admin`, where `<db>-passwd` sits beside `--db` and holds
+only `admin`/`admin`. `dev bench` refuses to start the agent when that file holds other users
+or another password, or when another mqdb process uses it; pass a different `--db` instead.
+The agent runs without the caller's `MQDB_*` environment. If the benchmark fails, `dev bench`
+stops the agent it started; after a successful run the agent keeps running and its PID is
+printed.
 
 ```bash
 # Pub/sub benchmark
@@ -521,13 +530,16 @@ Profile the broker using `samply`, `flamegraph` or `sample`. Parent options (`--
 The profiled agent binds `--port` (default 1883), which must be free, and uses `--db`, which no
 other mqdb process may be using: `dev profile` refuses to start rather than stop another agent.
 It checks the port and the db again after the profiling build, just before it starts the agent.
+The profiling build goes to `$CARGO_TARGET_DIR/profiling` (or `target/profiling` when unset).
+The profiled agent and its benchmark use the same `admin`/`admin` login and `<db>-passwd`
+file as `dev bench`, with the same refusals.
 At the end it stops only what it started: with `samply` or `flamegraph` it sends SIGINT to the
 mqdb agent, found below the profiler or, if the profiler already exited, by its `--db`. If no
 agent is found, a signal cannot be delivered, or the profiler does not exit within 30 s, it kills
 the profiler's process tree and the agent and exits with an error instead of reporting a saved
 profile; with `sample` it kills the agent and benchmark it spawned. Like `dev clean`, `dev bench` and `dev profile` refuse to start an agent when any
 mqdb process on the machine has a relative `--db` or `--passwd` whose directory cannot be
-resolved, because they cannot tell whether it uses the same `--db`.
+resolved, because they cannot tell whether it uses the same `--db` or `<db>-passwd`.
 
 ```bash
 # Profile pub/sub with samply (default tool, 30s)
