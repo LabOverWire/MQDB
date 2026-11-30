@@ -1065,9 +1065,14 @@ mod tests {
     }
 
     async fn start_broker_with_max_packet_size(max_packet_size: usize) -> String {
+        let storage = mqtt5::broker::config::StorageConfig {
+            backend: mqtt5::broker::config::StorageBackend::Memory,
+            ..Default::default()
+        };
         let config = mqtt5::broker::BrokerConfig::default()
             .with_bind_address(std::net::SocketAddr::from(([127, 0, 0, 1], 0)))
-            .with_max_packet_size(max_packet_size);
+            .with_max_packet_size(max_packet_size)
+            .with_storage(storage);
         let mut broker = mqtt5::broker::MqttBroker::with_config(config)
             .await
             .unwrap();
