@@ -61,7 +61,7 @@ fn node_ports(base_port: u16, nodes: u8) -> Result<Vec<u16>, String> {
 fn node_accepts_admin(port: u16) -> bool {
     Command::new("timeout")
         .args([
-            "1",
+            "5",
             "mosquitto_pub",
             "-h",
             "127.0.0.1",
