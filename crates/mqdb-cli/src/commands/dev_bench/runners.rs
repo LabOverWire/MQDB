@@ -112,6 +112,7 @@ async fn run_publisher(
     let client = MqttClient::new(&client_id);
     if let Err(e) = connect_with_timeout(&client, &client_id, &conn).await {
         tracing::warn!(client = %client_id, error = %e, "dev bench publisher could not connect");
+        metrics.record_error(format!("{client_id}: connect: {e}"));
         return;
     }
 
@@ -123,7 +124,7 @@ async fn run_publisher(
             }
             Err(e) => {
                 tracing::debug!(client = %client_id, error = %e, "dev bench publish failed");
-                metrics.errors.fetch_add(1, Ordering::Relaxed);
+                metrics.record_error(format!("{client_id}: publish: {e}"));
             }
         }
     }
@@ -193,8 +194,13 @@ pub(super) async fn run_pubsub_benchmark(
     let elapsed = start_time.elapsed();
     let sent = metrics.messages_sent.load(Ordering::Relaxed);
     let errors = metrics.errors.load(Ordering::Relaxed);
+    let first_error = metrics.first_error();
     if sent == 0 {
-        return Err(format!("no message was published ({errors} publish errors)").into());
+        return Err(format!(
+            "no message was published ({errors} errors); first error: {}",
+            first_error.as_deref().unwrap_or("none")
+        )
+        .into());
     }
 
     Ok(DevBenchResult {
@@ -206,7 +212,7 @@ pub(super) async fn run_pubsub_benchmark(
         latency_p99_us: metrics.calculate_percentile(99) / 1000,
         completed: sent,
         errors,
-        first_error: None,
+        first_error,
         config: serde_json::json!({
             "publishers": publishers,
             "subscribers": subscribers,

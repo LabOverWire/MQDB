@@ -211,7 +211,7 @@ pub(crate) enum DevBenchScenario {
     },
     #[command(about = "Database CRUD benchmark")]
     Db {
-        #[arg(long, default_value = "10000")]
+        #[arg(long, default_value = "10000", value_parser = clap::value_parser!(u64).range(1..))]
         operations: u64,
         #[arg(long, default_value = "4", value_parser = clap::value_parser!(u64).range(1..))]
         concurrency: u64,

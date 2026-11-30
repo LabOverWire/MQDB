@@ -194,8 +194,7 @@ impl BenchClient {
         Ok(())
     }
 
-    async fn run(mut self, op: DevDbOp, metrics: Arc<BenchMetrics>) -> Option<String> {
-        let mut first_error = None;
+    async fn run(mut self, op: DevDbOp, metrics: Arc<BenchMetrics>) {
         for i in 0..self.ops {
             let started = Instant::now();
             match self.run_step(step(op, i)).await {
@@ -205,13 +204,11 @@ impl BenchClient {
                 }
                 Err(e) => {
                     tracing::debug!(error = %e, "dev bench operation failed");
-                    metrics.errors.fetch_add(1, Ordering::Relaxed);
-                    first_error.get_or_insert(e);
+                    metrics.record_error(e);
                 }
             }
         }
         self.requester.disconnect().await;
-        first_error
     }
 }
 
@@ -233,11 +230,11 @@ async fn prepare_client(
         prefix: format!("{run}-{client}"),
         ops,
     };
-    if needs_existing_records(op) {
-        bench_client
-            .seed()
-            .await
-            .map_err(|e| format!("seeding records for {}: {e}", op.as_str()))?;
+    if needs_existing_records(op)
+        && let Err(e) = bench_client.seed().await
+    {
+        bench_client.requester.disconnect().await;
+        return Err(format!("seeding records for {}: {e}", op.as_str()));
     }
     Ok(bench_client)
 }
@@ -256,10 +253,27 @@ async fn prepare_clients(
         })
         .collect();
     let mut clients = Vec::with_capacity(handles.len());
+    let mut first_error = None;
     for handle in handles {
-        clients.push(handle.await??);
+        match handle.await {
+            Ok(Ok(client)) => clients.push(client),
+            Ok(Err(e)) => {
+                first_error.get_or_insert(e);
+            }
+            Err(e) => {
+                first_error.get_or_insert(format!("bench client setup failed: {e}"));
+            }
+        }
     }
-    Ok(clients)
+    match first_error {
+        None => Ok(clients),
+        Some(e) => {
+            for client in clients {
+                client.requester.disconnect().await;
+            }
+            Err(e.into())
+        }
+    }
 }
 
 pub(super) async fn run_db_benchmark(
@@ -282,17 +296,16 @@ pub(super) async fn run_db_benchmark(
         .into_iter()
         .map(|client| tokio::spawn(client.run(op, Arc::clone(&metrics))))
         .collect();
-    let mut first_error = None;
     for handle in handles {
-        let client_error = handle
+        handle
             .await
             .map_err(|e| format!("bench client failed: {e}"))?;
-        first_error = first_error.or(client_error);
     }
     let elapsed = start_time.elapsed();
 
     let completed = metrics.messages_sent.load(Ordering::Relaxed);
     let errors = metrics.errors.load(Ordering::Relaxed);
+    let first_error = metrics.first_error();
     if completed == 0 {
         return Err(format!(
             "no {op_name} operation succeeded ({errors} errors); first error: {}",
