@@ -10,7 +10,9 @@ use mqtt5::client::MqttClient;
 use mqtt5::types::{PublishOptions, PublishProperties};
 
 use crate::cli_types::ConnectionArgs;
-use crate::commands::dev::{DEV_ADMIN_PASS, DEV_ADMIN_USER, ensure_dev_passwd};
+use crate::commands::dev::{
+    DEV_ADMIN_PASS, DEV_ADMIN_USER, ensure_dev_passwd, refuse_passwd_in_use,
+};
 use crate::common::connect_with_timeout;
 
 pub(super) fn broker_listening(port: u16) -> bool {
@@ -18,9 +20,43 @@ pub(super) fn broker_listening(port: u16) -> bool {
     TcpStream::connect_timeout(&local, Duration::from_millis(300)).is_ok()
 }
 
+fn passwd_prefix(db: &str) -> &str {
+    match db.trim_end_matches(std::path::is_separator) {
+        "" => db,
+        trimmed => trimmed,
+    }
+}
+
+fn is_dev_passwd(contents: &str) -> bool {
+    contents
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .all(|line| {
+            line.split_once(':')
+                .is_some_and(|(user, _)| user == DEV_ADMIN_USER)
+        })
+}
+
+fn refuse_foreign_passwd(path: &Path) -> Result<(), String> {
+    match std::fs::read_to_string(path) {
+        Ok(contents) if !is_dev_passwd(&contents) => Err(format!(
+            "{} holds users other than {DEV_ADMIN_USER}; pass a different --db",
+            path.display()
+        )),
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(format!("read {}: {e}", path.display()))
+        }
+        Ok(_) | Err(_) => Ok(()),
+    }
+}
+
 pub(super) fn bench_passwd(db: &str) -> Result<String, Box<dyn std::error::Error>> {
+    let prefix = passwd_prefix(db);
+    let planned = std::path::PathBuf::from(format!("{prefix}-passwd"));
+    refuse_passwd_in_use(&planned)?;
+    refuse_foreign_passwd(&planned)?;
     let exe = std::env::current_exe()?;
-    let path = ensure_dev_passwd(&exe, db)?;
+    let path = ensure_dev_passwd(&exe, prefix)?;
     path.into_os_string()
         .into_string()
         .map_err(|path| format!("passwd path {} is not valid UTF-8", path.display()).into())
@@ -55,8 +91,8 @@ pub(super) fn start_agent_for_bench(
     db: &str,
     port: u16,
 ) -> Result<u32, Box<dyn std::error::Error>> {
-    std::fs::create_dir_all(db)?;
     let passwd = bench_passwd(db)?;
+    std::fs::create_dir_all(db)?;
     let log_file = std::fs::File::create(format!("{db}/mqdb.log"))?;
 
     let agent = Command::new(exe)
@@ -325,7 +361,24 @@ impl BenchMetrics {
 
 #[cfg(test)]
 mod tests {
-    use super::{ProcessEntry, mqdb_processes_below};
+    use super::{ProcessEntry, is_dev_passwd, mqdb_processes_below, passwd_prefix};
+
+    #[test]
+    fn the_bench_passwd_sits_beside_the_db_even_with_a_trailing_slash() {
+        assert_eq!(passwd_prefix("/tmp/bench"), "/tmp/bench");
+        assert_eq!(passwd_prefix("/tmp/bench/"), "/tmp/bench");
+        assert_eq!(passwd_prefix("/tmp/bench//"), "/tmp/bench");
+        assert_eq!(passwd_prefix("/"), "/");
+    }
+
+    #[test]
+    fn only_a_passwd_file_holding_just_the_dev_admin_counts_as_a_dev_passwd() {
+        assert!(is_dev_passwd("admin:$argon2id$v=19$abc\n"));
+        assert!(is_dev_passwd(""));
+        assert!(!is_dev_passwd("admin:$argon2id$abc\nbob:$argon2id$def\n"));
+        assert!(!is_dev_passwd("bob:$argon2id$def\n"));
+        assert!(!is_dev_passwd("not a passwd line\n"));
+    }
 
     fn entry(pid: u32, ppid: u32, executable: &str) -> ProcessEntry {
         ProcessEntry {

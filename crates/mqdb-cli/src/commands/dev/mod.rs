@@ -11,5 +11,6 @@ pub(crate) use cluster::{
 };
 pub(crate) use helpers::{
     cmd_dev_clean, cmd_dev_kill, cmd_dev_logs, cmd_dev_ps, pids_using_db, refuse_db_in_use,
+    refuse_passwd_in_use,
 };
 pub(crate) use tests::{DevTestOptions, Suite, cmd_dev_test};

@@ -54,6 +54,7 @@ pub(crate) fn cmd_dev_profile(
     let tool = ProfileTool::parse(run.tool)?;
     let port = run.port;
     refuse_busy_target(run.db, port)?;
+    let passwd = bench_passwd(run.db)?;
     std::fs::create_dir_all(run.db)?;
 
     let timestamp = chrono_timestamp();
@@ -81,7 +82,7 @@ pub(crate) fn cmd_dev_profile(
     let target = ProfileTarget {
         db: run.db,
         port,
-        passwd: bench_passwd(run.db)?,
+        passwd,
         output_path,
         bench_args,
     };
