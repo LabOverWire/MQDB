@@ -10,6 +10,9 @@ use mqtt5::client::MqttClient;
 use mqtt5::types::{PublishOptions, PublishProperties};
 
 use crate::cli_types::ConnectionArgs;
+use crate::commands::dev::{
+    DEV_ADMIN_PASS, DEV_ADMIN_USER, ensure_dev_passwd, refuse_passwd_in_use,
+};
 use crate::common::connect_with_timeout;
 
 pub(super) fn broker_listening(port: u16) -> bool {
@@ -17,32 +20,110 @@ pub(super) fn broker_listening(port: u16) -> bool {
     TcpStream::connect_timeout(&local, Duration::from_millis(300)).is_ok()
 }
 
-pub(super) fn agent_args(db: &str, port: u16) -> Vec<String> {
-    let mut args: Vec<String> = ["agent", "start", "--db", db, "--bind"]
-        .iter()
-        .map(ToString::to_string)
-        .collect();
-    args.push(format!("127.0.0.1:{port}"));
-    #[cfg(feature = "dev-insecure")]
-    args.push("--anonymous".to_string());
-    args
+fn passwd_prefix(db: &str) -> &str {
+    match db.trim_end_matches(std::path::is_separator) {
+        "" => db,
+        trimmed => trimmed,
+    }
+}
+
+fn is_dev_passwd(contents: &str) -> bool {
+    let mut entries = contents
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'));
+    match (entries.next(), entries.next()) {
+        (Some(entry), None) => entry.split_once(':').is_some_and(|(user, hash)| {
+            user.trim() == DEV_ADMIN_USER
+                && mqtt5::broker::auth::PasswordAuthProvider::verify_password(
+                    DEV_ADMIN_PASS,
+                    hash.trim(),
+                )
+        }),
+        _ => false,
+    }
+}
+
+fn refuse_foreign_passwd(path: &Path) -> Result<(), String> {
+    match std::fs::read_to_string(path) {
+        Ok(contents) if !is_dev_passwd(&contents) => Err(format!(
+            "{} is not a dev passwd file holding only {DEV_ADMIN_USER}/{DEV_ADMIN_PASS}; pass a different --db",
+            path.display()
+        )),
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(format!("read {}: {e}", path.display()))
+        }
+        Ok(_) | Err(_) => Ok(()),
+    }
+}
+
+pub(super) fn bench_passwd(db: &str) -> Result<String, Box<dyn std::error::Error>> {
+    let prefix = passwd_prefix(db);
+    let planned = std::path::PathBuf::from(format!("{prefix}-passwd"));
+    refuse_passwd_in_use(&planned)?;
+    refuse_foreign_passwd(&planned)?;
+    let exe = std::env::current_exe()?;
+    let path = ensure_dev_passwd(&exe, prefix)?;
+    path.into_os_string()
+        .into_string()
+        .map_err(|path| format!("passwd path {} is not valid UTF-8", path.display()).into())
+}
+
+pub(super) fn bench_credentials() -> [String; 4] {
+    [
+        "--user".to_string(),
+        DEV_ADMIN_USER.to_string(),
+        "--pass".to_string(),
+        DEV_ADMIN_PASS.to_string(),
+    ]
+}
+
+pub(super) fn agent_args(db: &str, port: u16, passwd: &str) -> [String; 10] {
+    [
+        "agent".to_string(),
+        "start".to_string(),
+        "--db".to_string(),
+        db.to_string(),
+        "--bind".to_string(),
+        format!("127.0.0.1:{port}"),
+        "--passwd".to_string(),
+        passwd.to_string(),
+        "--admin-users".to_string(),
+        DEV_ADMIN_USER.to_string(),
+    ]
+}
+
+fn mqdb_env_names(
+    vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+) -> Vec<std::ffi::OsString> {
+    vars.into_iter()
+        .map(|(name, _)| name)
+        .filter(|name| name.to_string_lossy().starts_with("MQDB_"))
+        .collect()
+}
+
+pub(super) fn without_mqdb_env(command: &mut Command) -> &mut Command {
+    for name in mqdb_env_names(std::env::vars_os()) {
+        command.env_remove(name);
+    }
+    command
 }
 
 pub(super) fn start_agent_for_bench(
     exe: &std::path::Path,
     db: &str,
     port: u16,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<std::process::Child, Box<dyn std::error::Error>> {
+    let passwd = bench_passwd(db)?;
     std::fs::create_dir_all(db)?;
     let log_file = std::fs::File::create(format!("{db}/mqdb.log"))?;
 
-    Command::new(exe)
-        .args(agent_args(db, port))
+    let agent = without_mqdb_env(Command::new(exe).args(agent_args(db, port, &passwd)))
         .stdout(log_file.try_clone()?)
         .stderr(log_file)
         .spawn()?;
 
-    Ok(())
+    Ok(agent)
 }
 
 struct ProcessEntry {
@@ -183,6 +264,12 @@ pub(super) fn kill_processes_below(root: u32) -> Result<(), String> {
     send_each("-KILL", &below)
 }
 
+async fn disconnect_probe(client: &MqttClient) {
+    if let Err(e) = client.disconnect().await {
+        tracing::debug!(error = %e, "readiness probe disconnect failed");
+    }
+}
+
 pub(super) async fn wait_for_broker_ready(
     conn: &ConnectionArgs,
     timeout_secs: u64,
@@ -213,7 +300,9 @@ pub(super) async fn wait_for_broker_ready(
 
             let sub_ok = client
                 .subscribe(&response_topic, move |msg| {
-                    let _ = payload_tx.try_send(msg.payload.clone());
+                    if let Err(e) = payload_tx.try_send(msg.payload.clone()) {
+                        tracing::trace!(error = %e, "drop extra health response");
+                    }
                 })
                 .await
                 .is_ok();
@@ -227,9 +316,12 @@ pub(super) async fn wait_for_broker_ready(
                     ..Default::default()
                 };
 
-                let _ = client
+                if let Err(e) = client
                     .publish_with_options("$DB/_health", b"{}".to_vec(), opts)
-                    .await;
+                    .await
+                {
+                    tracing::debug!(error = %e, "health request publish failed");
+                }
 
                 if let Ok(Ok(payload)) =
                     tokio::time::timeout(Duration::from_secs(2), payload_rx.recv_async()).await
@@ -240,12 +332,12 @@ pub(super) async fn wait_for_broker_ready(
                         .and_then(serde_json::Value::as_bool)
                         .unwrap_or(false)
                 {
-                    let _ = client.disconnect().await;
+                    disconnect_probe(&client).await;
                     println!(" ready!");
                     return Ok(());
                 }
             }
-            let _ = client.disconnect().await;
+            disconnect_probe(&client).await;
         }
 
         print!(".");
@@ -291,7 +383,63 @@ impl BenchMetrics {
 
 #[cfg(test)]
 mod tests {
-    use super::{ProcessEntry, mqdb_processes_below};
+    use super::{ProcessEntry, is_dev_passwd, mqdb_env_names, mqdb_processes_below, passwd_prefix};
+
+    #[test]
+    fn spawned_agents_drop_every_mqdb_setting_of_the_caller() {
+        let caller = [
+            ("MQDB_PASSWD", "bob:hash"),
+            ("MQDB_WS_BIND", "127.0.0.1:32812"),
+            ("MQDB_OWNERSHIP", "notes=owner"),
+            ("MQDB_MEMORY_BACKEND", "true"),
+            ("RUST_LOG", "debug"),
+            ("PATH", "/usr/bin"),
+        ]
+        .map(|(name, value)| (name.into(), value.into()));
+        assert_eq!(
+            mqdb_env_names(caller),
+            [
+                "MQDB_PASSWD",
+                "MQDB_WS_BIND",
+                "MQDB_OWNERSHIP",
+                "MQDB_MEMORY_BACKEND"
+            ]
+            .map(std::ffi::OsString::from)
+        );
+    }
+
+    #[test]
+    fn the_bench_passwd_sits_beside_the_db_even_with_a_trailing_slash() {
+        assert_eq!(passwd_prefix("/tmp/bench"), "/tmp/bench");
+        assert_eq!(passwd_prefix("/tmp/bench/"), "/tmp/bench");
+        assert_eq!(passwd_prefix("/tmp/bench//"), "/tmp/bench");
+        assert_eq!(passwd_prefix("/"), "/");
+    }
+
+    fn passwd_entry(user: &str, pass: &str) -> String {
+        let hash =
+            mqtt5::broker::auth::PasswordAuthProvider::hash_password(pass).expect("hash password");
+        format!("{user}:{hash}\n")
+    }
+
+    #[test]
+    fn only_a_passwd_file_holding_just_admin_admin_counts_as_a_dev_passwd() {
+        let dev = passwd_entry("admin", "admin");
+        assert!(is_dev_passwd(&dev));
+        assert!(is_dev_passwd(&format!("# dev\n{dev}\n")));
+        assert!(!is_dev_passwd(&passwd_entry("admin", "mysecret")));
+        assert!(!is_dev_passwd(&format!(
+            "{dev}{}",
+            passwd_entry("bob", "bob")
+        )));
+        assert!(!is_dev_passwd(&format!("{dev}{dev}")));
+        assert!(!is_dev_passwd(&passwd_entry("bob", "admin")));
+        assert!(!is_dev_passwd(
+            "admin:salt=abc,iterations=4096,stored_key=x,server_key=y\n"
+        ));
+        assert!(!is_dev_passwd(""));
+        assert!(!is_dev_passwd("not a passwd line\n"));
+    }
 
     fn entry(pid: u32, ppid: u32, executable: &str) -> ProcessEntry {
         ProcessEntry {

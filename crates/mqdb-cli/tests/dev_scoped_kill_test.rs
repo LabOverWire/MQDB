@@ -66,6 +66,7 @@ impl Shimmed {
             .args(args)
             .current_dir(self.dir.path())
             .env("PATH", path)
+            .env_remove("CARGO_TARGET_DIR")
             .env_remove("MQDB_BROKER")
             .env_remove("MQDB_LICENSE")
             .env_remove("MQDB_LICENSE_FILE")

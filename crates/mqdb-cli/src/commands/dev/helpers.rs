@@ -285,6 +285,17 @@ pub(crate) fn refuse_db_in_use(db: &str) -> Result<(), String> {
     }
 }
 
+pub(crate) fn refuse_passwd_in_use(passwd: &Path) -> Result<(), String> {
+    if paths_in_use(&[passwd.to_path_buf()])?.is_empty() {
+        Ok(())
+    } else {
+        Err(format!(
+            "another mqdb process uses {}; pass a different --db",
+            passwd.display()
+        ))
+    }
+}
+
 fn listed(dirs: &[PathBuf]) -> String {
     dirs.iter()
         .map(|dir| dir.display().to_string())
