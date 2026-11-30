@@ -22,6 +22,27 @@ impl Drop for StandIn {
     }
 }
 
+struct StartedAgent(Option<u32>);
+
+impl Drop for StartedAgent {
+    fn drop(&mut self) {
+        if let Some(pid) = self.0
+            && let Err(e) = Command::new("kill")
+                .args(["-KILL", &pid.to_string()])
+                .status()
+        {
+            tracing::warn!(pid, error = %e, "stop the bench agent");
+        }
+    }
+}
+
+fn started_pid(stdout: &str) -> Option<u32> {
+    stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("Agent started with PID: "))
+        .and_then(|pid| pid.trim().parse().ok())
+}
+
 impl StandIn {
     fn is_running(&mut self) -> bool {
         self.0.try_wait().expect("poll the stand-in").is_none()
@@ -76,12 +97,15 @@ fn agent_with_db(marker: &Path, db: &Path) -> StandIn {
 }
 
 fn mqdb(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_mqdb"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_mqdb"));
+    for (name, _) in std::env::vars_os() {
+        if name.to_string_lossy().starts_with("MQDB_") {
+            command.env_remove(name);
+        }
+    }
+    command
         .args(args)
         .env_remove("CARGO_TARGET_DIR")
-        .env_remove("MQDB_BROKER")
-        .env_remove("MQDB_LICENSE")
-        .env_remove("MQDB_LICENSE_FILE")
         .output()
         .expect("run mqdb")
 }
@@ -212,7 +236,12 @@ fn bench_refuses_a_db_given_only_through_mqdb_db() {
         "--operations",
         "1",
     ]);
+    let started = StartedAgent(started_pid(&String::from_utf8_lossy(&output.stdout)));
     let output_text = text(&output);
+    assert!(
+        started.0.is_none(),
+        "dev bench started an agent: {output_text}"
+    );
     assert!(!output.status.success(), "{output_text}");
     assert!(
         output_text.contains("another mqdb process uses --db"),
