@@ -10,6 +10,7 @@ use mqtt5::client::MqttClient;
 use mqtt5::types::{PublishOptions, PublishProperties};
 
 use crate::cli_types::ConnectionArgs;
+use crate::commands::dev::{DEV_ADMIN_PASS, DEV_ADMIN_USER, ensure_dev_passwd};
 use crate::common::connect_with_timeout;
 
 pub(super) fn broker_listening(port: u16) -> bool {
@@ -17,32 +18,54 @@ pub(super) fn broker_listening(port: u16) -> bool {
     TcpStream::connect_timeout(&local, Duration::from_millis(300)).is_ok()
 }
 
-pub(super) fn agent_args(db: &str, port: u16) -> Vec<String> {
-    let mut args: Vec<String> = ["agent", "start", "--db", db, "--bind"]
-        .iter()
-        .map(ToString::to_string)
-        .collect();
-    args.push(format!("127.0.0.1:{port}"));
-    #[cfg(feature = "dev-insecure")]
-    args.push("--anonymous".to_string());
-    args
+pub(super) fn bench_passwd(db: &str) -> Result<String, Box<dyn std::error::Error>> {
+    let exe = std::env::current_exe()?;
+    let path = ensure_dev_passwd(&exe, db)?;
+    path.into_os_string()
+        .into_string()
+        .map_err(|path| format!("passwd path {} is not valid UTF-8", path.display()).into())
+}
+
+pub(super) fn bench_credentials() -> [String; 4] {
+    [
+        "--user".to_string(),
+        DEV_ADMIN_USER.to_string(),
+        "--pass".to_string(),
+        DEV_ADMIN_PASS.to_string(),
+    ]
+}
+
+pub(super) fn agent_args(db: &str, port: u16, passwd: &str) -> [String; 10] {
+    [
+        "agent".to_string(),
+        "start".to_string(),
+        "--db".to_string(),
+        db.to_string(),
+        "--bind".to_string(),
+        format!("127.0.0.1:{port}"),
+        "--passwd".to_string(),
+        passwd.to_string(),
+        "--admin-users".to_string(),
+        DEV_ADMIN_USER.to_string(),
+    ]
 }
 
 pub(super) fn start_agent_for_bench(
     exe: &std::path::Path,
     db: &str,
     port: u16,
-) -> Result<(), Box<dyn std::error::Error>> {
+) -> Result<u32, Box<dyn std::error::Error>> {
     std::fs::create_dir_all(db)?;
+    let passwd = bench_passwd(db)?;
     let log_file = std::fs::File::create(format!("{db}/mqdb.log"))?;
 
-    Command::new(exe)
-        .args(agent_args(db, port))
+    let agent = Command::new(exe)
+        .args(agent_args(db, port, &passwd))
         .stdout(log_file.try_clone()?)
         .stderr(log_file)
         .spawn()?;
 
-    Ok(())
+    Ok(agent.id())
 }
 
 struct ProcessEntry {
@@ -183,6 +206,12 @@ pub(super) fn kill_processes_below(root: u32) -> Result<(), String> {
     send_each("-KILL", &below)
 }
 
+async fn disconnect_probe(client: &MqttClient) {
+    if let Err(e) = client.disconnect().await {
+        tracing::debug!(error = %e, "readiness probe disconnect failed");
+    }
+}
+
 pub(super) async fn wait_for_broker_ready(
     conn: &ConnectionArgs,
     timeout_secs: u64,
@@ -213,7 +242,9 @@ pub(super) async fn wait_for_broker_ready(
 
             let sub_ok = client
                 .subscribe(&response_topic, move |msg| {
-                    let _ = payload_tx.try_send(msg.payload.clone());
+                    if let Err(e) = payload_tx.try_send(msg.payload.clone()) {
+                        tracing::trace!(error = %e, "drop extra health response");
+                    }
                 })
                 .await
                 .is_ok();
@@ -227,9 +258,12 @@ pub(super) async fn wait_for_broker_ready(
                     ..Default::default()
                 };
 
-                let _ = client
+                if let Err(e) = client
                     .publish_with_options("$DB/_health", b"{}".to_vec(), opts)
-                    .await;
+                    .await
+                {
+                    tracing::debug!(error = %e, "health request publish failed");
+                }
 
                 if let Ok(Ok(payload)) =
                     tokio::time::timeout(Duration::from_secs(2), payload_rx.recv_async()).await
@@ -240,12 +274,12 @@ pub(super) async fn wait_for_broker_ready(
                         .and_then(serde_json::Value::as_bool)
                         .unwrap_or(false)
                 {
-                    let _ = client.disconnect().await;
+                    disconnect_probe(&client).await;
                     println!(" ready!");
                     return Ok(());
                 }
             }
-            let _ = client.disconnect().await;
+            disconnect_probe(&client).await;
         }
 
         print!(".");

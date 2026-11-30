@@ -37,8 +37,8 @@ pub(crate) async fn cmd_dev_bench(
     let exe = std::env::current_exe()?;
     let conn = ConnectionArgs {
         broker: format!("127.0.0.1:{port}"),
-        user: None,
-        pass: None,
+        user: Some(crate::commands::dev::DEV_ADMIN_USER.to_string()),
+        pass: Some(crate::commands::dev::DEV_ADMIN_PASS.to_string()),
         timeout: 30,
         insecure: false,
     };
@@ -46,7 +46,8 @@ pub(crate) async fn cmd_dev_bench(
     if !broker_listening(port) {
         crate::commands::dev::refuse_db_in_use(db)?;
         println!("Starting agent for benchmark on port {port}...");
-        start_agent_for_bench(&exe, db, port)?;
+        let pid = start_agent_for_bench(&exe, db, port)?;
+        println!("Agent started with PID: {pid}");
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
 
