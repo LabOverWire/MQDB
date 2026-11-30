@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use super::helpers::{
     agent_args, bench_credentials, bench_passwd, broker_listening, chrono_timestamp,
     kill_processes_below, mqdb_agents_below, only_mqdb_binaries, signal_pids, wait_until_gone,
+    without_agent_auth_env,
 };
 use super::runners::build_bench_args;
 use crate::cli_types::DevBenchScenario;
@@ -345,20 +346,22 @@ fn profile_with_samply(target: &ProfileTarget) -> Result<(), Box<dyn std::error:
     println!("Starting agent under samply profiler...");
 
     let samply = Profiler {
-        child: Command::new("samply")
-            .args([
-                "record",
-                "--save-only",
-                "--unstable-presymbolicate",
-                "--symbol-dir",
-            ])
-            .arg(&symbol_dir)
-            .arg("-o")
-            .arg(&target.output_path)
-            .arg("--")
-            .arg(&profiling_exe)
-            .args(agent_args(target.db, target.port, &target.passwd))
-            .spawn()?,
+        child: without_agent_auth_env(
+            Command::new("samply")
+                .args([
+                    "record",
+                    "--save-only",
+                    "--unstable-presymbolicate",
+                    "--symbol-dir",
+                ])
+                .arg(&symbol_dir)
+                .arg("-o")
+                .arg(&target.output_path)
+                .arg("--")
+                .arg(&profiling_exe)
+                .args(agent_args(target.db, target.port, &target.passwd)),
+        )
+        .spawn()?,
         name: "Samply",
         db: target.db.to_string(),
         stopped: false,
@@ -381,12 +384,14 @@ fn profile_with_flamegraph(target: &ProfileTarget) -> Result<(), Box<dyn std::er
     println!("Starting agent under flamegraph profiler...\n");
 
     let flamegraph = Profiler {
-        child: Command::new("cargo")
-            .args(["flamegraph", "--profile=profiling", "-o"])
-            .arg(&target.output_path)
-            .arg("--")
-            .args(agent_args(target.db, target.port, &target.passwd))
-            .spawn()?,
+        child: without_agent_auth_env(
+            Command::new("cargo")
+                .args(["flamegraph", "--profile=profiling", "-o"])
+                .arg(&target.output_path)
+                .arg("--")
+                .args(agent_args(target.db, target.port, &target.passwd)),
+        )
+        .spawn()?,
         name: "Flamegraph",
         db: target.db.to_string(),
         stopped: false,
@@ -409,11 +414,14 @@ fn profile_with_sample(
 
     println!("Starting agent...");
     let agent = OwnedChild {
-        child: Command::new(&profiling_exe)
-            .args(agent_args(target.db, target.port, &target.passwd))
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()?,
+        child: without_agent_auth_env(Command::new(&profiling_exe).args(agent_args(
+            target.db,
+            target.port,
+            &target.passwd,
+        )))
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()?,
         name: "agent",
     };
 

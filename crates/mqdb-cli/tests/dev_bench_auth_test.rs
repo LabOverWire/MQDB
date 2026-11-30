@@ -29,8 +29,27 @@ fn started_pid(stdout: &str) -> Option<u32> {
         .and_then(|pid| pid.trim().parse().ok())
 }
 
+fn mqdb() -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_mqdb"));
+    for (name, _) in std::env::vars_os() {
+        if name.to_string_lossy().starts_with("MQDB_") {
+            command.env_remove(name);
+        }
+    }
+    command
+}
+
+fn passwd_line(user: &str, pass: &str) -> String {
+    let output = mqdb()
+        .args(["passwd", user, "-b", pass])
+        .output()
+        .expect("run mqdb passwd");
+    assert!(output.status.success(), "mqdb passwd must succeed");
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
 fn list_as(port: u16, credentials: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_mqdb"))
+    mqdb()
         .args([
             "list",
             "bench_probe",
@@ -40,18 +59,24 @@ fn list_as(port: u16, credentials: &[&str]) -> Output {
             "5",
         ])
         .args(credentials)
-        .env_remove("MQDB_USER")
-        .env_remove("MQDB_PASS")
-        .env_remove("MQDB_BROKER")
         .output()
         .expect("run mqdb list")
 }
 
-fn run_bench(db: &Path, port: u16) -> (Output, StartedAgent, String) {
-    let output = Command::new(env!("CARGO_BIN_EXE_mqdb"))
+fn run_bench(
+    db: &Path,
+    port: u16,
+    mut command: Command,
+    baseline: Option<&Path>,
+) -> (Output, StartedAgent, String) {
+    command
         .args(["dev", "bench", "--db"])
         .arg(db)
-        .args(["--port", &port.to_string()])
+        .args(["--port", &port.to_string()]);
+    if let Some(baseline) = baseline {
+        command.arg("--baseline").arg(baseline);
+    }
+    let output = command
         .args([
             "pubsub",
             "--publishers",
@@ -69,7 +94,30 @@ fn run_bench(db: &Path, port: u16) -> (Output, StartedAgent, String) {
     (output, agent, text)
 }
 
-const DEV_PASSWD: &str = "admin:$argon2id$v=19$m=19456,t=2,p=1$c2FsdA$aGFzaA\n";
+fn assert_refused_and_kept(passwd: &Path, contents: &str, port: u16) {
+    let db = passwd.with_file_name("bench");
+    let (output, agent, text) = run_bench(&db, port, mqdb(), None);
+
+    assert!(
+        agent.0.is_none(),
+        "dev bench must not start an agent: {text}"
+    );
+    assert!(!output.status.success(), "dev bench must refuse: {text}");
+    assert!(text.contains("is not a dev passwd file"), "{text}");
+    assert_eq!(
+        std::fs::read_to_string(passwd).expect("read passwd"),
+        contents,
+        "the passwd file must be left as it was"
+    );
+}
+
+fn is_running(pid: u32) -> bool {
+    Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
 
 #[test]
 fn dev_bench_starts_an_authenticated_agent_and_benchmarks_it() {
@@ -78,7 +126,7 @@ fn dev_bench_starts_an_authenticated_agent_and_benchmarks_it() {
     let dir = TempDir::new().expect("temp dir");
     let db = dir.path().join("bench");
 
-    let (output, agent, text) = run_bench(&db, port);
+    let (output, agent, text) = run_bench(&db, port, mqdb(), None);
 
     assert!(
         agent.0.is_some(),
@@ -101,28 +149,70 @@ fn dev_bench_starts_an_authenticated_agent_and_benchmarks_it() {
 }
 
 #[test]
-fn dev_bench_keeps_a_passwd_file_with_other_users() {
+fn dev_bench_ignores_the_callers_agent_auth_env() {
     let block = free_port_block(1);
     let port = block.port;
     let dir = TempDir::new().expect("temp dir");
     let db = dir.path().join("bench");
-    let passwd = dir.path().join("bench-passwd");
-    let users = format!("{DEV_PASSWD}bob:$argon2id$v=19$m=19456,t=2,p=1$c2FsdA$aGFzaA\n");
-    std::fs::write(&passwd, &users).expect("write passwd");
+    let mut command = mqdb();
+    command.env("MQDB_PASSWD", passwd_line("bob", "bob"));
 
-    let (output, agent, text) = run_bench(&db, port);
+    let (output, agent, text) = run_bench(&db, port, command, None);
 
     assert!(
-        agent.0.is_none(),
-        "dev bench must not start an agent: {text}"
+        agent.0.is_some(),
+        "dev bench must start its own agent: {text}"
     );
-    assert!(!output.status.success(), "dev bench must refuse: {text}");
-    assert!(text.contains("holds users other than admin"), "{text}");
-    assert_eq!(
-        std::fs::read_to_string(&passwd).expect("read passwd"),
-        users,
-        "the passwd file must be left as it was"
+    assert!(output.status.success(), "dev bench must succeed: {text}");
+}
+
+#[test]
+fn a_failing_dev_bench_stops_the_agent_it_started() {
+    let block = free_port_block(1);
+    let port = block.port;
+    let dir = TempDir::new().expect("temp dir");
+    let db = dir.path().join("bench");
+    let baseline = dir.path().join("missing.json");
+
+    let (output, mut agent, text) = run_bench(&db, port, mqdb(), Some(&baseline));
+
+    let pid = agent.0.expect("dev bench must start its own agent");
+    assert!(!output.status.success(), "dev bench must fail: {text}");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while is_running(pid) {
+        assert!(
+            Instant::now() < deadline,
+            "the agent dev bench started must be stopped: {text}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    agent.0 = None;
+}
+
+#[test]
+fn dev_bench_keeps_a_passwd_file_with_other_users() {
+    let block = free_port_block(1);
+    let dir = TempDir::new().expect("temp dir");
+    let passwd = dir.path().join("bench-passwd");
+    let users = format!(
+        "{}{}",
+        passwd_line("admin", "admin"),
+        passwd_line("bob", "bob")
     );
+    std::fs::write(&passwd, &users).expect("write passwd");
+
+    assert_refused_and_kept(&passwd, &users, block.port);
+}
+
+#[test]
+fn dev_bench_keeps_an_admin_passwd_with_a_chosen_password() {
+    let block = free_port_block(1);
+    let dir = TempDir::new().expect("temp dir");
+    let passwd = dir.path().join("bench-passwd");
+    let users = passwd_line("admin", "mysecret");
+    std::fs::write(&passwd, &users).expect("write passwd");
+
+    assert_refused_and_kept(&passwd, &users, block.port);
 }
 
 struct StandIn(Child);
@@ -149,7 +239,8 @@ fn dev_bench_keeps_a_passwd_file_another_agent_uses() {
     let dir = TempDir::new().expect("temp dir");
     let db = dir.path().join("bench");
     let passwd = dir.path().join("bench-passwd");
-    std::fs::write(&passwd, DEV_PASSWD).expect("write passwd");
+    let dev_passwd = passwd_line("admin", "admin");
+    std::fs::write(&passwd, &dev_passwd).expect("write passwd");
     let other_db = dir.path().join("other");
     std::fs::create_dir_all(&other_db).expect("other db");
     let stand_in = StandIn(
@@ -174,7 +265,7 @@ fn dev_bench_keeps_a_passwd_file_another_agent_uses() {
         std::thread::sleep(Duration::from_millis(50));
     }
 
-    let (output, agent, text) = run_bench(&db, port);
+    let (output, agent, text) = run_bench(&db, port, mqdb(), None);
     drop(stand_in);
 
     assert!(
@@ -185,7 +276,7 @@ fn dev_bench_keeps_a_passwd_file_another_agent_uses() {
     assert!(text.contains("another mqdb process uses"), "{text}");
     assert_eq!(
         std::fs::read_to_string(&passwd).expect("read passwd"),
-        DEV_PASSWD,
+        dev_passwd,
         "the passwd file must be left as it was"
     );
 }
@@ -203,10 +294,14 @@ fn dev_profile_keeps_a_passwd_file_with_other_users() {
         .expect("make cargo stand-in executable");
     let db = dir.path().join("profile");
     let passwd = dir.path().join("profile-passwd");
-    let users = format!("{DEV_PASSWD}bob:$argon2id$v=19$m=19456,t=2,p=1$c2FsdA$aGFzaA\n");
+    let users = format!(
+        "{}{}",
+        passwd_line("admin", "admin"),
+        passwd_line("bob", "bob")
+    );
     std::fs::write(&passwd, &users).expect("write passwd");
 
-    let output = Command::new(env!("CARGO_BIN_EXE_mqdb"))
+    let output = mqdb()
         .args(["dev", "profile", "--tool", "sample", "--output"])
         .arg(dir.path().join("out"))
         .arg("--db")
@@ -230,7 +325,7 @@ fn dev_profile_keeps_a_passwd_file_with_other_users() {
     );
 
     assert!(!output.status.success(), "dev profile must refuse: {text}");
-    assert!(text.contains("holds users other than admin"), "{text}");
+    assert!(text.contains("is not a dev passwd file"), "{text}");
     assert_eq!(
         std::fs::read_to_string(&passwd).expect("read passwd"),
         users,

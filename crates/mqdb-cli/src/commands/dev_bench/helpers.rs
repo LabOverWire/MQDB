@@ -28,19 +28,26 @@ fn passwd_prefix(db: &str) -> &str {
 }
 
 fn is_dev_passwd(contents: &str) -> bool {
-    contents
+    let mut entries = contents
         .lines()
-        .filter(|line| !line.trim().is_empty())
-        .all(|line| {
-            line.split_once(':')
-                .is_some_and(|(user, _)| user == DEV_ADMIN_USER)
-        })
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'));
+    match (entries.next(), entries.next()) {
+        (Some(entry), None) => entry.split_once(':').is_some_and(|(user, hash)| {
+            user.trim() == DEV_ADMIN_USER
+                && mqtt5::broker::auth::PasswordAuthProvider::verify_password(
+                    DEV_ADMIN_PASS,
+                    hash.trim(),
+                )
+        }),
+        _ => false,
+    }
 }
 
 fn refuse_foreign_passwd(path: &Path) -> Result<(), String> {
     match std::fs::read_to_string(path) {
         Ok(contents) if !is_dev_passwd(&contents) => Err(format!(
-            "{} holds users other than {DEV_ADMIN_USER}; pass a different --db",
+            "{} is not a dev passwd file holding only {DEV_ADMIN_USER}/{DEV_ADMIN_PASS}; pass a different --db",
             path.display()
         )),
         Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
@@ -86,22 +93,40 @@ pub(super) fn agent_args(db: &str, port: u16, passwd: &str) -> [String; 10] {
     ]
 }
 
+fn agent_auth_env() -> Vec<std::ffi::OsString> {
+    use clap::Args;
+    let command = crate::cli_types::OAuthArgs::augment_args(
+        crate::cli_types::AuthArgs::augment_args(clap::Command::new("agent")),
+    );
+    command
+        .get_arguments()
+        .filter_map(clap::Arg::get_env)
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+pub(super) fn without_agent_auth_env(command: &mut Command) -> &mut Command {
+    for name in agent_auth_env() {
+        command.env_remove(name);
+    }
+    command
+}
+
 pub(super) fn start_agent_for_bench(
     exe: &std::path::Path,
     db: &str,
     port: u16,
-) -> Result<u32, Box<dyn std::error::Error>> {
+) -> Result<std::process::Child, Box<dyn std::error::Error>> {
     let passwd = bench_passwd(db)?;
     std::fs::create_dir_all(db)?;
     let log_file = std::fs::File::create(format!("{db}/mqdb.log"))?;
 
-    let agent = Command::new(exe)
-        .args(agent_args(db, port, &passwd))
+    let agent = without_agent_auth_env(Command::new(exe).args(agent_args(db, port, &passwd)))
         .stdout(log_file.try_clone()?)
         .stderr(log_file)
         .spawn()?;
 
-    Ok(agent.id())
+    Ok(agent)
 }
 
 struct ProcessEntry {
@@ -361,7 +386,36 @@ impl BenchMetrics {
 
 #[cfg(test)]
 mod tests {
-    use super::{ProcessEntry, is_dev_passwd, mqdb_processes_below, passwd_prefix};
+    use super::{
+        ProcessEntry, is_dev_passwd, mqdb_processes_below, passwd_prefix, without_agent_auth_env,
+    };
+
+    #[test]
+    fn spawned_agents_drop_the_callers_auth_env() {
+        let mut command = std::process::Command::new("true");
+        let removed: Vec<String> = without_agent_auth_env(&mut command)
+            .get_envs()
+            .filter(|(_, value)| value.is_none())
+            .map(|(name, _)| name.to_string_lossy().into_owned())
+            .collect();
+        for name in [
+            "MQDB_PASSWD_FILE",
+            "MQDB_PASSWD",
+            "MQDB_ACL_FILE",
+            "MQDB_ACL",
+            "MQDB_SCRAM_FILE",
+            "MQDB_SCRAM",
+            "MQDB_JWT_ALGORITHM",
+            "MQDB_JWT_KEY_FILE",
+            "MQDB_JWT_KEY",
+            "MQDB_FEDERATED_JWT_CONFIG_FILE",
+            "MQDB_CERT_AUTH_FILE",
+            "MQDB_ADMIN_USERS",
+            "MQDB_EMAIL_AUTH",
+        ] {
+            assert!(removed.iter().any(|removed| removed == name), "{name}");
+        }
+    }
 
     #[test]
     fn the_bench_passwd_sits_beside_the_db_even_with_a_trailing_slash() {
@@ -371,12 +425,28 @@ mod tests {
         assert_eq!(passwd_prefix("/"), "/");
     }
 
+    fn passwd_entry(user: &str, pass: &str) -> String {
+        let hash =
+            mqtt5::broker::auth::PasswordAuthProvider::hash_password(pass).expect("hash password");
+        format!("{user}:{hash}\n")
+    }
+
     #[test]
-    fn only_a_passwd_file_holding_just_the_dev_admin_counts_as_a_dev_passwd() {
-        assert!(is_dev_passwd("admin:$argon2id$v=19$abc\n"));
-        assert!(is_dev_passwd(""));
-        assert!(!is_dev_passwd("admin:$argon2id$abc\nbob:$argon2id$def\n"));
-        assert!(!is_dev_passwd("bob:$argon2id$def\n"));
+    fn only_a_passwd_file_holding_just_admin_admin_counts_as_a_dev_passwd() {
+        let dev = passwd_entry("admin", "admin");
+        assert!(is_dev_passwd(&dev));
+        assert!(is_dev_passwd(&format!("# dev\n{dev}\n")));
+        assert!(!is_dev_passwd(&passwd_entry("admin", "mysecret")));
+        assert!(!is_dev_passwd(&format!(
+            "{dev}{}",
+            passwd_entry("bob", "bob")
+        )));
+        assert!(!is_dev_passwd(&format!("{dev}{dev}")));
+        assert!(!is_dev_passwd(&passwd_entry("bob", "admin")));
+        assert!(!is_dev_passwd(
+            "admin:salt=abc,iterations=4096,stored_key=x,server_key=y\n"
+        ));
+        assert!(!is_dev_passwd(""));
         assert!(!is_dev_passwd("not a passwd line\n"));
     }
 
