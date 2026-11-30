@@ -332,3 +332,100 @@ fn dev_profile_keeps_a_passwd_file_with_other_users() {
         "the passwd file must be left as it was"
     );
 }
+
+fn write_stand_in(path: &Path, body: &str) {
+    std::fs::write(path, format!("#!/bin/sh\n{body}\n")).expect("write stand-in");
+    std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+        .expect("make stand-in executable");
+}
+
+fn env_seen_by_profiled_agent(tool: &str) -> (String, String) {
+    let block = free_port_block(1);
+    let dir = TempDir::new().expect("temp dir");
+    let bin = dir.path().join("bin");
+    std::fs::create_dir_all(&bin).expect("stand-in bin dir");
+    let profiling = dir.path().join("target/profiling");
+    std::fs::create_dir_all(&profiling).expect("profiling dir");
+    let recorded = dir.path().join("agent-env");
+    let record = format!("env > '{}'", recorded.display());
+    write_stand_in(
+        &bin.join("cargo"),
+        &format!("[ \"$1\" = flamegraph ] && {record}\nexit 0"),
+    );
+    write_stand_in(&bin.join("samply"), &format!("{record}\nexit 0"));
+    write_stand_in(&bin.join("sample"), "exit 0");
+    write_stand_in(
+        &profiling.join("mqdb"),
+        &format!(
+            "[ \"$1\" = agent ] && {record} && exec sleep 30 </dev/null >/dev/null 2>&1\nexit 0"
+        ),
+    );
+
+    let output = mqdb()
+        .args([
+            "dev",
+            "profile",
+            "--tool",
+            tool,
+            "--duration",
+            "1",
+            "--output",
+        ])
+        .arg(dir.path().join("out"))
+        .arg("--db")
+        .arg(dir.path().join("db"))
+        .args(["--port", &block.port.to_string(), "db"])
+        .current_dir(dir.path())
+        .env_remove("CARGO_TARGET_DIR")
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                bin.display(),
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        )
+        .env("MQDB_OWNERSHIP", "notes=owner")
+        .env("MQDB_WS_BIND", "127.0.0.1:32599")
+        .env("MQDB_PASSWD", "bob:hash")
+        .output()
+        .expect("run mqdb dev profile");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let env = std::fs::read_to_string(&recorded).unwrap_or_default();
+    (env, text)
+}
+
+fn assert_no_caller_mqdb_env(tool: &str) {
+    let (env, text) = env_seen_by_profiled_agent(tool);
+    assert!(
+        env.contains("PATH="),
+        "the {tool} agent spawn never ran: {text}"
+    );
+    let leaked: Vec<&str> = env
+        .lines()
+        .filter(|line| line.starts_with("MQDB_"))
+        .collect();
+    assert!(
+        leaked.is_empty(),
+        "the {tool} agent spawn inherited {leaked:?}: {text}"
+    );
+}
+
+#[test]
+fn dev_profile_with_sample_drops_the_callers_mqdb_env() {
+    assert_no_caller_mqdb_env("sample");
+}
+
+#[test]
+fn dev_profile_with_samply_drops_the_callers_mqdb_env() {
+    assert_no_caller_mqdb_env("samply");
+}
+
+#[test]
+fn dev_profile_with_flamegraph_drops_the_callers_mqdb_env() {
+    assert_no_caller_mqdb_env("flamegraph");
+}
