@@ -3044,7 +3044,7 @@ fn now_unix() -> u64 {
 #[cfg(test)]
 mod reset_credentials_tests {
     use super::create_or_update_credentials;
-    use crate::agent::MqdbAgent;
+    use crate::agent::{MqdbAgent, StartedAgent};
     use crate::database::Database;
     use mqdb_core::config::DatabaseConfig;
     use mqdb_core::schema::{FieldDefinition, FieldType, Schema};
@@ -3082,27 +3082,28 @@ mod reset_credentials_tests {
         let passwd = dir.path().join("passwd.txt");
         std::fs::write(&passwd, "").unwrap();
         let service_password = uuid::Uuid::new_v4().to_string();
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        let (handle, mut ready, shutdown) = MqdbAgent::new(db.clone())
+        let StartedAgent {
+            task: handle,
+            mut ready,
+            shutdown,
+            mqtt_addr,
+            ..
+        } = MqdbAgent::new(db.clone())
             .with_password_file(passwd)
             .with_service_credentials(SERVICE_USER.to_string(), service_password.clone())
-            .with_bind_address(SocketAddr::from(([127, 0, 0, 1], port)))
-            .start()
+            .with_bind_address(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .start_bound()
             .await
             .unwrap();
         tokio::time::timeout(Duration::from_secs(10), ready.wait_for(|up| *up))
             .await
             .unwrap()
             .unwrap();
-        let client_id = format!("reset-test-{port}");
+        let client_id = format!("reset-test-{}", mqtt_addr.port());
         let client = MqttClient::new(client_id.clone());
         let options = mqtt5::types::ConnectOptions::new(client_id)
             .with_credentials(SERVICE_USER, service_password);
-        Box::pin(client.connect_with_options(&format!("127.0.0.1:{port}"), options))
+        Box::pin(client.connect_with_options(&mqtt_addr.to_string(), options))
             .await
             .unwrap();
         Broker {

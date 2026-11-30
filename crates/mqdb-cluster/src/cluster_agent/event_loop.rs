@@ -1065,21 +1065,19 @@ mod tests {
     }
 
     async fn start_broker_with_max_packet_size(max_packet_size: usize) -> String {
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
         let config = mqtt5::broker::BrokerConfig::default()
-            .with_bind_address(std::net::SocketAddr::from(([127, 0, 0, 1], port)))
+            .with_bind_address(std::net::SocketAddr::from(([127, 0, 0, 1], 0)))
             .with_max_packet_size(max_packet_size);
         let mut broker = mqtt5::broker::MqttBroker::with_config(config)
             .await
             .unwrap();
+        let address = broker
+            .local_addr()
+            .expect("the broker reports the address it bound");
         let mut ready = broker.ready_receiver();
         tokio::spawn(async move { broker.run().await });
         ready.changed().await.unwrap();
-        format!("127.0.0.1:{port}")
+        address.to_string()
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

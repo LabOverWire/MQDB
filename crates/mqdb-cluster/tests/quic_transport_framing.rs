@@ -980,11 +980,8 @@ async fn a_redial_skips_a_peer_that_is_already_being_dialled() {
     first_dial.await.unwrap();
 }
 
-fn free_udp_addr() -> SocketAddr {
-    std::net::UdpSocket::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
+fn ephemeral_loopback() -> SocketAddr {
+    SocketAddr::from(([127, 0, 0, 1], 0))
 }
 
 #[tokio::test]
@@ -1001,13 +998,12 @@ async fn a_node_restarted_without_peers_dials_the_peers_that_once_dialled_it() {
 
     let seed_id = NodeId::validated(1).unwrap();
     let joiner_id = NodeId::validated(2).unwrap();
-    let seed_addr = free_udp_addr();
-    let joiner_addr = free_udp_addr();
 
     let seed = QuicDirectTransport::remembering_addresses_in(seed_id, book.clone());
     seed.set_ca_file(ca_path.clone());
     seed.set_cert_key_files(leaf_path.clone(), leaf_key_path.clone());
-    seed.bind(seed_addr, &leaf_path, &leaf_key_path)
+    let seed_addr = seed
+        .bind(ephemeral_loopback(), &leaf_path, &leaf_key_path)
         .await
         .unwrap();
     assert!(seed.peers_needing_dial(&[]).await.is_empty());
@@ -1016,7 +1012,7 @@ async fn a_node_restarted_without_peers_dials_the_peers_that_once_dialled_it() {
     joiner.set_ca_file(ca_path.clone());
     joiner.set_cert_key_files(leaf_path.clone(), leaf_key_path.clone());
     joiner
-        .bind(joiner_addr, &leaf_path, &leaf_key_path)
+        .bind(ephemeral_loopback(), &leaf_path, &leaf_key_path)
         .await
         .unwrap();
     connect(&joiner, seed_id, seed_addr).await;
@@ -1038,7 +1034,7 @@ async fn a_node_restarted_without_peers_dials_the_peers_that_once_dialled_it() {
     restarted.set_ca_file(ca_path);
     restarted.set_cert_key_files(leaf_path.clone(), leaf_key_path.clone());
     restarted
-        .bind(free_udp_addr(), &leaf_path, &leaf_key_path)
+        .bind(ephemeral_loopback(), &leaf_path, &leaf_key_path)
         .await
         .unwrap();
     assert_eq!(
@@ -1195,11 +1191,10 @@ async fn a_remembered_address_that_answers_as_another_node_is_forgotten() {
     let new_id = NodeId::validated(6).unwrap();
     let old_id = NodeId::validated(4).unwrap();
     let local_id = NodeId::validated(1).unwrap();
-    let new_addr = free_udp_addr();
     let new_node = QuicDirectTransport::new(new_id);
     new_node.set_ca_file(ca_path.clone());
-    new_node
-        .bind(new_addr, &leaf_path, &leaf_key_path)
+    let new_addr = new_node
+        .bind(ephemeral_loopback(), &leaf_path, &leaf_key_path)
         .await
         .unwrap();
 
@@ -1209,7 +1204,7 @@ async fn a_remembered_address_that_answers_as_another_node_is_forgotten() {
     local.set_ca_file(ca_path);
     local.set_cert_key_files(leaf_path.clone(), leaf_key_path.clone());
     local
-        .bind(free_udp_addr(), &leaf_path, &leaf_key_path)
+        .bind(ephemeral_loopback(), &leaf_path, &leaf_key_path)
         .await
         .unwrap();
     local.redial(&[old_id]).await;
@@ -1275,17 +1270,17 @@ async fn node_remembering_itself_as(
     local_id: NodeId,
     remembered: NodeId,
 ) -> (QuicDirectTransport, std::path::PathBuf, SocketAddr) {
-    let local_addr = free_udp_addr();
     let book = files.dir.path().join("peer_addrs");
-    std::fs::write(&book, format!("{} {local_addr}\n", remembered.get())).unwrap();
     let local = QuicDirectTransport::remembering_addresses_in(local_id, book.clone());
     local.set_ca_file(files.ca.clone());
     local.set_cert_key_files(files.leaf.clone(), files.leaf_key.clone());
-    local
-        .bind(local_addr, &files.leaf, &files.leaf_key)
+    let local_addr = local
+        .bind(ephemeral_loopback(), &files.leaf, &files.leaf_key)
         .await
         .unwrap();
-    local.redial(&[remembered]).await;
+    local
+        .connect_configured_peers(&[(remembered, local_addr)])
+        .await;
     (local, book, local_addr)
 }
 
@@ -1315,7 +1310,7 @@ async fn a_remembered_address_that_is_this_node_is_forgotten() {
     returning.set_ca_file(files.ca.clone());
     returning.set_cert_key_files(files.leaf.clone(), files.leaf_key.clone());
     returning
-        .bind(free_udp_addr(), &files.leaf, &files.leaf_key)
+        .bind(ephemeral_loopback(), &files.leaf, &files.leaf_key)
         .await
         .unwrap();
     connect(&returning, local_id, local_addr).await;
@@ -1509,4 +1504,49 @@ async fn a_bind_on_a_taken_port_is_reported_as_a_bind_error() {
         message.starts_with("failed to bind QUIC endpoint"),
         "{message}"
     );
+}
+
+#[tokio::test]
+async fn a_bind_on_port_zero_returns_the_address_it_listens_on() {
+    let certs = generate_certs();
+    let dir = tempfile::tempdir().unwrap();
+    let ca_path = dir.path().join("ca.pem");
+    let leaf_path = dir.path().join("leaf.pem");
+    let leaf_key_path = dir.path().join("leaf.key");
+    std::fs::write(&ca_path, &certs.ca_pem).unwrap();
+    std::fs::write(&leaf_path, &certs.leaf_pem).unwrap();
+    std::fs::write(&leaf_key_path, &certs.leaf_key_pem).unwrap();
+    let listener_id = NodeId::validated(1).unwrap();
+    let dialler_id = NodeId::validated(2).unwrap();
+    let listener = QuicDirectTransport::new(listener_id);
+    listener.set_ca_file(ca_path.clone());
+
+    let bound = listener
+        .bind(ephemeral_loopback(), &leaf_path, &leaf_key_path)
+        .await
+        .unwrap();
+
+    assert_eq!(bound.ip(), ephemeral_loopback().ip());
+    assert_ne!(bound.port(), 0);
+    let rebind = std::net::UdpSocket::bind(bound).map_err(|e| e.kind());
+    assert_eq!(
+        rebind.err(),
+        Some(std::io::ErrorKind::AddrInUse),
+        "the transport holds the port it reported"
+    );
+    let dialler = QuicDirectTransport::new(dialler_id);
+    dialler.set_ca_file(ca_path);
+    dialler.set_cert_key_files(leaf_path.clone(), leaf_key_path.clone());
+    dialler
+        .bind(ephemeral_loopback(), &leaf_path, &leaf_key_path)
+        .await
+        .unwrap();
+    connect(&dialler, listener_id, bound).await;
+    for _ in 0..200 {
+        if listener.direct_peers().await.unwrap().contains(&dialler_id) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(listener.direct_peers().await.unwrap().contains(&dialler_id));
 }
