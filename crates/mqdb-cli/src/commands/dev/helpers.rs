@@ -66,19 +66,114 @@ pub(crate) fn cmd_dev_ps() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-fn until_next_flag(rest: &str) -> &str {
-    rest.split_once(" --").map_or(rest, |(db, _)| db).trim()
+const PATH_OPTIONS: [(&str, &str); 14] = [
+    ("--db", "MQDB_DB"),
+    ("--passwd", "MQDB_PASSWD_FILE"),
+    ("--acl", "MQDB_ACL_FILE"),
+    ("--scram-file", "MQDB_SCRAM_FILE"),
+    ("--jwt-key", "MQDB_JWT_KEY_FILE"),
+    ("--federated-jwt-config", "MQDB_FEDERATED_JWT_CONFIG_FILE"),
+    ("--cert-auth-file", "MQDB_CERT_AUTH_FILE"),
+    ("--oauth-client-secret", "MQDB_OAUTH_CLIENT_SECRET_FILE"),
+    ("--identity-key-file", "MQDB_IDENTITY_KEY_FILE"),
+    ("--quic-cert", "MQDB_QUIC_CERT_FILE"),
+    ("--quic-key", "MQDB_QUIC_KEY_FILE"),
+    ("--quic-ca", "MQDB_QUIC_CA_FILE"),
+    ("--passphrase-file", "MQDB_PASSPHRASE_FILE"),
+    ("--license", "MQDB_LICENSE_FILE"),
+];
+
+enum Environment {
+    Entries(String),
+    Unreadable,
 }
 
-fn flag_argument<'a>(command: &'a str, flag: &str) -> Option<&'a str> {
-    command
-        .split_once(&format!(" {flag}="))
-        .or_else(|| command.split_once(&format!(" {flag} ")))
-        .map(|(_, rest)| until_next_flag(rest))
+fn environment_value<'a>(entries: &'a str, variable: &str) -> Option<&'a str> {
+    entries
+        .split('\0')
+        .find_map(|entry| entry.strip_prefix(variable)?.strip_prefix('='))
+        .filter(|value| !value.is_empty())
 }
 
-fn db_argument(command: &str) -> Option<&str> {
-    flag_argument(command, "--db")
+fn starts_variable(text: &str) -> bool {
+    let name_len = text
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(text.len());
+    name_len > 0
+        && !text.starts_with(|c: char| c.is_ascii_digit())
+        && text[name_len..].starts_with('=')
+}
+
+fn ps_environment_entries(command: &str, with_environment: &str) -> Option<String> {
+    let environment = with_environment
+        .trim()
+        .strip_prefix(command.trim_end())?
+        .trim_start_matches(' ');
+    Some(
+        environment
+            .char_indices()
+            .map(|(at, c)| {
+                if c == ' ' && starts_variable(&environment[at + 1..]) {
+                    '\0'
+                } else {
+                    c
+                }
+            })
+            .collect(),
+    )
+}
+
+fn ps_command(pid: u32, with_environment: bool) -> Option<String> {
+    let pid = pid.to_string();
+    let args = ["-ww", "-o", "command=", "-p", &pid];
+    let output = if with_environment {
+        Command::new("ps").arg("-E").args(args).output()
+    } else {
+        Command::new("ps").args(args).output()
+    }
+    .ok()?;
+    Some(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn ps_environment(pid: u32) -> Option<String> {
+    let with_environment = ps_command(pid, true)?;
+    let command = ps_command(pid, false).filter(|command| !command.trim().is_empty())?;
+    ps_environment_entries(&command, &with_environment)
+}
+
+const ENVIRONMENT_READS: usize = 3;
+
+fn process_environment(process: &ListedProcess, own_uid: Option<&str>) -> Environment {
+    if Path::new("/proc/self/environ").exists() {
+        return std::fs::read(format!("/proc/{}/environ", process.pid))
+            .map_or(Environment::Unreadable, |bytes| {
+                Environment::Entries(String::from_utf8_lossy(&bytes).into_owned())
+            });
+    }
+    if own_uid != Some(process.uid) {
+        return Environment::Unreadable;
+    }
+    (0..ENVIRONMENT_READS)
+        .find_map(|_| ps_environment(process.pid))
+        .map_or(Environment::Unreadable, Environment::Entries)
+}
+
+fn locate_option(
+    process: &LiveProcess,
+    command: &str,
+    environment: &Environment,
+    (flag, variable): (&str, &str),
+) -> Option<PathLocation> {
+    if let Some(location) = locate_flag(process, command, flag) {
+        return Some(location);
+    }
+    match environment {
+        Environment::Entries(entries) => {
+            Some(process.locate(environment_value(entries, variable)?))
+        }
+        Environment::Unreadable if process_exists(process.pid) => Some(PathLocation::Unresolved),
+        Environment::Unreadable => None,
+    }
 }
 
 fn flag_values<'a>(command: &'a str, flag: &str) -> Option<Vec<&'a str>> {
@@ -93,16 +188,10 @@ fn flag_values<'a>(command: &'a str, flag: &str) -> Option<Vec<&'a str>> {
     Some(values)
 }
 
-fn locate_flag(pid: u32, command: &str, flag: &str) -> Option<PathLocation> {
-    let values = flag_values(command, flag)?;
-    let cwd = if values.iter().any(|value| Path::new(value).is_relative()) {
-        process_cwd(pid)
-    } else {
-        None
-    };
-    let located: Vec<PathLocation> = values
+fn locate_flag(process: &LiveProcess, command: &str, flag: &str) -> Option<PathLocation> {
+    let located: Vec<PathLocation> = flag_values(command, flag)?
         .iter()
-        .map(|value| locate_in(pid, cwd.as_deref(), value))
+        .map(|value| process.locate(value))
         .collect();
     if located
         .iter()
@@ -119,17 +208,34 @@ fn locate_flag(pid: u32, command: &str, flag: &str) -> Option<PathLocation> {
     )
 }
 
-fn locate_in(pid: u32, cwd: Option<&Path>, path: &str) -> PathLocation {
-    let path = Path::new(path);
-    let full = if path.is_absolute() {
-        Some(path.to_path_buf())
-    } else {
-        cwd.map(|cwd| cwd.join(path))
-    };
-    match full {
-        Some(full) => std::fs::canonicalize(full).map_or(PathLocation::Gone, PathLocation::Dir),
-        None if process_exists(pid) => PathLocation::Unresolved,
-        None => PathLocation::Gone,
+struct LiveProcess {
+    pid: u32,
+    cwd: std::cell::OnceCell<Option<PathBuf>>,
+}
+
+impl LiveProcess {
+    fn new(pid: u32) -> Self {
+        Self {
+            pid,
+            cwd: std::cell::OnceCell::new(),
+        }
+    }
+
+    fn locate(&self, path: &str) -> PathLocation {
+        let path = Path::new(path);
+        let full = if path.is_absolute() {
+            Some(path.to_path_buf())
+        } else {
+            self.cwd
+                .get_or_init(|| process_cwd(self.pid))
+                .as_ref()
+                .map(|cwd| cwd.join(path))
+        };
+        match full {
+            Some(full) => std::fs::canonicalize(full).map_or(PathLocation::Gone, PathLocation::Dir),
+            None if process_exists(self.pid) => PathLocation::Unresolved,
+            None => PathLocation::Gone,
+        }
     }
 }
 
@@ -146,14 +252,36 @@ enum PathLocation {
 
 struct NodeProcess {
     pid: u32,
-    db: PathLocation,
-    passwd: Option<PathLocation>,
+    paths: [Option<PathLocation>; PATH_OPTIONS.len()],
 }
 
 impl NodeProcess {
-    fn locations(&self) -> impl Iterator<Item = &PathLocation> {
-        std::iter::once(&self.db).chain(self.passwd.as_ref())
+    fn db(&self) -> Option<&PathLocation> {
+        self.paths.first().and_then(Option::as_ref)
     }
+
+    fn locations(&self) -> impl Iterator<Item = &PathLocation> {
+        self.paths.iter().flatten()
+    }
+}
+
+struct ListedProcess<'a> {
+    pid: u32,
+    uid: &'a str,
+    state: &'a str,
+    command: &'a str,
+}
+
+fn listed_process(line: &str) -> Option<ListedProcess<'_>> {
+    let (pid, rest) = line.trim_start().split_once(char::is_whitespace)?;
+    let (uid, rest) = rest.trim_start().split_once(char::is_whitespace)?;
+    let (state, command) = rest.trim_start().split_once(char::is_whitespace)?;
+    Some(ListedProcess {
+        pid: pid.parse().ok()?,
+        uid,
+        state,
+        command: command.trim_start(),
+    })
 }
 
 fn process_cwd(pid: u32) -> Option<PathBuf> {
@@ -184,7 +312,7 @@ fn process_exists(pid: u32) -> bool {
 
 fn node_processes() -> Result<Vec<NodeProcess>, String> {
     let output = Command::new("ps")
-        .args(["-ww", "-ax", "-o", "pid=,stat=,command="])
+        .args(["-ww", "-ax", "-o", "pid=,uid=,stat=,command="])
         .output()
         .map_err(|e| format!("run ps: {e}"))?;
     if !output.status.success() {
@@ -194,18 +322,23 @@ fn node_processes() -> Result<Vec<NodeProcess>, String> {
         ));
     }
     let table = String::from_utf8_lossy(&output.stdout);
-    Ok(table
-        .lines()
-        .filter_map(|line| {
-            let (pid, rest) = line.trim_start().split_once(char::is_whitespace)?;
-            let (state, command) = rest.trim_start().split_once(char::is_whitespace)?;
-            let pid = pid.parse().ok().filter(|_| !is_zombie(state))?;
-            db_argument(command).filter(|_| is_node_command(command))?;
-            Some(NodeProcess {
-                pid,
-                db: locate_flag(pid, command, "--db")?,
-                passwd: locate_flag(pid, command, "--passwd"),
-            })
+    let listed: Vec<ListedProcess> = table.lines().filter_map(listed_process).collect();
+    let own_pid = std::process::id();
+    let own_uid = listed
+        .iter()
+        .find(|process| process.pid == own_pid)
+        .map(|process| process.uid);
+    Ok(listed
+        .iter()
+        .filter(|process| !is_zombie(process.state) && is_node_command(process.command))
+        .map(|process| {
+            let environment = process_environment(process, own_uid);
+            let live = LiveProcess::new(process.pid);
+            NodeProcess {
+                pid: process.pid,
+                paths: PATH_OPTIONS
+                    .map(|option| locate_option(&live, process.command, &environment, option)),
+            }
         })
         .collect())
 }
@@ -216,23 +349,31 @@ enum NodeState {
 }
 
 fn node_state(processes: &[NodeProcess], pid: u32, node_dir: &Path) -> Result<NodeState, String> {
-    match processes.iter().find(|process| process.pid == pid) {
-        Some(NodeProcess {
-            db: PathLocation::Unresolved,
-            ..
-        }) => Err(format!(
-            "pid {pid} runs an mqdb node whose relative --db cannot be resolved"
+    match processes
+        .iter()
+        .find(|process| process.pid == pid)
+        .and_then(NodeProcess::db)
+    {
+        Some(PathLocation::Unresolved) => Err(format!(
+            "pid {pid} runs an mqdb node whose --db cannot be resolved ({UNRESOLVED_CAUSES})"
         )),
-        Some(NodeProcess {
-            db: PathLocation::Dir(db),
-            ..
-        }) if std::fs::canonicalize(node_dir).is_ok_and(|dir| &dir == db) => Ok(NodeState::Running),
-        Some(_) | None => Ok(NodeState::Stopped),
+        Some(PathLocation::Dir(db))
+            if std::fs::canonicalize(node_dir).is_ok_and(|dir| &dir == db) =>
+        {
+            Ok(NodeState::Running)
+        }
+        Some(PathLocation::Dir(_) | PathLocation::Gone) | None => Ok(NodeState::Stopped),
     }
 }
 
-fn paths_in_use(paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
-    let processes = node_processes()?;
+const UNRESOLVED_CAUSES: &str =
+    "a relative path whose working directory cannot be read, or an environment that cannot be read";
+
+fn overlaps(used: &Path, path: &Path) -> bool {
+    used.starts_with(path) || path.starts_with(used)
+}
+
+fn used_paths(processes: &[NodeProcess], paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
     let unresolved: Vec<String> = processes
         .iter()
         .filter(|process| {
@@ -244,7 +385,7 @@ fn paths_in_use(paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
         .collect();
     if !unresolved.is_empty() {
         return Err(format!(
-            "cannot tell which paths mqdb pids {} use (relative --db or --passwd); refusing",
+            "cannot tell which paths mqdb pids {} use ({UNRESOLVED_CAUSES}); refusing",
             unresolved.join(", ")
         ));
     }
@@ -258,9 +399,16 @@ fn paths_in_use(paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
         .collect();
     Ok(paths
         .iter()
-        .filter(|path| std::fs::canonicalize(path).is_ok_and(|path| live.contains(&&path)))
+        .filter(|path| {
+            std::fs::canonicalize(path)
+                .is_ok_and(|path| live.iter().any(|used| overlaps(used, &path)))
+        })
         .cloned()
         .collect())
+}
+
+fn paths_in_use(paths: &[PathBuf]) -> Result<Vec<PathBuf>, String> {
+    used_paths(&node_processes()?, paths)
 }
 
 pub(crate) fn pids_using_db(db: &str) -> Result<Vec<u32>, String> {
@@ -269,7 +417,7 @@ pub(crate) fn pids_using_db(db: &str) -> Result<Vec<u32>, String> {
     };
     Ok(node_processes()?
         .into_iter()
-        .filter(|process| matches!(&process.db, PathLocation::Dir(used) if *used == dir))
+        .filter(|process| matches!(process.db(), Some(PathLocation::Dir(used)) if *used == dir))
         .map(|process| process.pid)
         .collect())
 }
@@ -804,18 +952,35 @@ pub(crate) fn cmd_dev_logs(
 #[cfg(test)]
 mod tests {
     use super::{
-        NodeProcess, NodeState, PathLocation, db_argument, is_dev_entry, is_dev_test_prefix,
-        is_node_command, legacy_node_pattern, node_state,
+        Environment, LiveProcess, NodeProcess, NodeState, PATH_OPTIONS, PathLocation, flag_values,
+        is_dev_entry, is_dev_test_prefix, is_node_command, legacy_node_pattern, locate_option,
+        node_state, ps_environment_entries, used_paths,
     };
+    use std::path::{Path, PathBuf};
     use std::process::{Child, Command};
 
     struct Sleeper(Child);
 
     impl Drop for Sleeper {
         fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
+            if let Err(e) = self.0.kill().and_then(|()| self.0.wait()) {
+                tracing::warn!(pid = self.0.id(), error = %e, "stop the stand-in");
+            }
         }
+    }
+
+    const LICENSE: usize = PATH_OPTIONS.len() - 1;
+
+    fn node(pid: u32, located: [(usize, PathLocation); 1]) -> NodeProcess {
+        let mut paths: [Option<PathLocation>; PATH_OPTIONS.len()] = std::array::from_fn(|_| None);
+        for (option, location) in located {
+            paths[option] = Some(location);
+        }
+        NodeProcess { pid, paths }
+    }
+
+    fn canonical(path: &Path) -> PathLocation {
+        PathLocation::Dir(std::fs::canonicalize(path).expect("canonical path"))
     }
 
     fn sleeper(node_id: &str) -> Sleeper {
@@ -864,9 +1029,9 @@ mod tests {
         }];
         let stopped = super::stop_started_nodes(&mut nodes);
         let still_running = nodes[0].child.try_wait().expect("poll").is_none();
-        if still_running {
-            let _ = nodes[0].child.kill();
-            let _ = nodes[0].child.wait();
+        if still_running && let Err(e) = nodes[0].child.kill().and_then(|()| nodes[0].child.wait())
+        {
+            tracing::warn!(error = %e, "stop the stand-in");
         }
         assert_eq!(stopped, Ok(()));
         assert!(!still_running, "the stand-in was still running");
@@ -927,16 +1092,9 @@ mod tests {
         std::fs::create_dir_all(&node_1).expect("create node 1 dir");
         std::fs::create_dir_all(&node_10).expect("create node 10 dir");
         let processes = [
-            NodeProcess {
-                pid: 1,
-                db: PathLocation::Dir(std::fs::canonicalize(&node_1).expect("canonical dir")),
-                passwd: None,
-            },
-            NodeProcess {
-                pid: 2,
-                db: PathLocation::Unresolved,
-                passwd: None,
-            },
+            node(1, [(0, canonical(&node_1))]),
+            node(2, [(0, PathLocation::Unresolved)]),
+            node(4, [(LICENSE, canonical(&node_1))]),
         ];
         assert!(matches!(
             node_state(&processes, 1, &node_1),
@@ -951,22 +1109,133 @@ mod tests {
             Ok(NodeState::Stopped)
         ));
         assert!(node_state(&processes, 2, &node_1).is_err());
+        assert!(matches!(
+            node_state(&processes, 4, &node_1),
+            Ok(NodeState::Stopped)
+        ));
     }
 
     #[test]
     fn the_db_argument_is_read_in_both_forms() {
         assert_eq!(
-            db_argument("mqdb cluster start --db /a/e2e-1 --bind x"),
+            flag_values("mqdb cluster start --db /a/e2e-1 --bind x", "--db")
+                .and_then(|values| values.first().copied()),
             Some("/a/e2e-1")
         );
         assert_eq!(
-            db_argument("mqdb cluster start --db=/a/e2e-1 --bind x"),
+            flag_values("mqdb cluster start --db=/a/e2e-1 --bind x", "--db")
+                .and_then(|values| values.first().copied()),
             Some("/a/e2e-1")
         );
-        assert_eq!(db_argument("mqdb agent start --db rel"), Some("rel"));
-        assert_eq!(db_argument("mqdb cluster start --bind x"), None);
+        assert_eq!(
+            flag_values("mqdb agent start --db rel", "--db"),
+            Some(vec!["rel"])
+        );
+        assert_eq!(flag_values("mqdb cluster start --bind x", "--db"), None);
+        assert_eq!(
+            flag_values("mqdb cluster start --db-prefix x", "--db"),
+            None
+        );
         assert!(is_node_command("mqdb agent start --db x"));
         assert!(is_node_command("mqdb cluster start --db x"));
         assert!(!is_node_command("mqdb dev clean --db-prefix x"));
+    }
+
+    #[test]
+    fn a_path_is_in_use_when_a_live_path_is_it_below_it_or_above_it() {
+        let root = tempfile::TempDir::new().expect("temp dir");
+        let nested = root.path().join("n-1");
+        let outer = root.path().join("outer");
+        let sibling = root.path().join("n-10");
+        let license = root.path().join("l-1").join("license.key");
+        for dir in [nested.join("sub"), outer.join("c-1"), sibling.clone()] {
+            std::fs::create_dir_all(dir).expect("create dir");
+        }
+        std::fs::create_dir_all(root.path().join("l-1")).expect("create license dir");
+        std::fs::write(&license, "key").expect("write license");
+        let processes = [
+            node(1, [(0, canonical(&nested.join("sub")))]),
+            node(2, [(0, canonical(&outer))]),
+            node(3, [(LICENSE, canonical(&license))]),
+        ];
+        let asked: Vec<PathBuf> = vec![
+            nested.clone(),
+            outer.join("c-1"),
+            sibling,
+            root.path().join("l-1"),
+            license.clone(),
+        ];
+        assert_eq!(
+            used_paths(&processes, &asked),
+            Ok(vec![
+                nested,
+                outer.join("c-1"),
+                root.path().join("l-1"),
+                license
+            ])
+        );
+    }
+
+    #[test]
+    fn an_unresolved_path_of_any_option_refuses() {
+        let processes = [node(1, [(LICENSE, PathLocation::Unresolved)])];
+        let refused = used_paths(&processes, &[PathBuf::from("/nonexistent")]);
+        assert!(
+            refused
+                .as_ref()
+                .is_err_and(|e| e.contains("cannot tell which paths mqdb pids 1 use")),
+            "{refused:?}"
+        );
+    }
+
+    #[test]
+    fn an_option_missing_from_the_command_line_is_read_from_the_environment() {
+        let root = tempfile::TempDir::new().expect("temp dir");
+        let from_env = root.path().join("env-1");
+        let from_argv = root.path().join("argv-1");
+        std::fs::create_dir_all(&from_env).expect("env dir");
+        std::fs::create_dir_all(&from_argv).expect("argv dir");
+        let environment = Environment::Entries(format!(
+            "HOME=/x\0MQDB_DB={}\0MQDB_PASSWD_FILE=",
+            from_env.display()
+        ));
+        let live = LiveProcess::new(std::process::id());
+        let bare = "mqdb agent start --bind 127.0.0.1:1";
+        assert!(matches!(
+            locate_option(&live, bare, &environment, PATH_OPTIONS[0]),
+            Some(PathLocation::Dir(dir)) if dir == std::fs::canonicalize(&from_env).expect("canonical")
+        ));
+        assert!(locate_option(&live, bare, &environment, PATH_OPTIONS[1]).is_none());
+        let with_db = format!("{bare} --db {}", from_argv.display());
+        assert!(matches!(
+            locate_option(&live, &with_db, &environment, PATH_OPTIONS[0]),
+            Some(PathLocation::Dir(dir)) if dir == std::fs::canonicalize(&from_argv).expect("canonical")
+        ));
+        assert!(matches!(
+            locate_option(&live, bare, &Environment::Unreadable, PATH_OPTIONS[0]),
+            Some(PathLocation::Unresolved)
+        ));
+        assert!(matches!(
+            locate_option(&live, &with_db, &Environment::Unreadable, PATH_OPTIONS[0]),
+            Some(PathLocation::Dir(_))
+        ));
+    }
+
+    #[test]
+    fn the_environment_ps_prints_after_the_command_is_split_into_variables() {
+        let command = "./loop mqdb agent start --bind x y";
+        assert_eq!(
+            ps_environment_entries(command, &format!("{command} MQDB_DB=/tmp/a b X_1=1=2\n")),
+            Some("MQDB_DB=/tmp/a b\0X_1=1=2".to_string())
+        );
+        assert_eq!(
+            ps_environment_entries(command, &format!("{command} A=x 1B=y\n")),
+            Some("A=x 1B=y".to_string())
+        );
+        assert_eq!(
+            ps_environment_entries(command, &format!("{command}\n")),
+            Some(String::new())
+        );
+        assert_eq!(ps_environment_entries(command, "./other\n"), None);
     }
 }

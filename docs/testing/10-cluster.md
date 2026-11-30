@@ -363,13 +363,21 @@ prefix `/tmp/mqdb-test` it also removes what older `dev test` versions left ther
 `/tmp/mqdb-test-{own,share,presence}-N` directories and `/tmp/mqdb-test-{ownership,sharing,presence}-passwd`
 files. Current `dev test` suites keep their nodes under `<db-prefix>-{own,share,presence}-<base-port>`,
 which a plain `dev clean` leaves alone (see Run Built-in Tests below). It waits up to 10s while an `mqdb cluster start` or `mqdb agent start` process still uses
-one of those directories as its `--db` or one of those files as its `--passwd`, then refuses. `dev start-cluster` without `--clean` refuses right away
-if a node still runs on one of its `<prefix>-N` directories, or, when no `--passwd` is given, still
-uses the `<prefix>-passwd` file it would regenerate. A process is matched by its
-`--db <dir>` or `--db=<dir>` argument; a relative `--db` is resolved against that process's
-working directory with `lsof`, and so is a relative `--passwd`; if either cannot be resolved,
-`dev clean` and `dev start-cluster` refuse. A node given its
-database only through `MQDB_DB` is not detected.
+one of those entries, then refuses. `dev start-cluster` without `--clean` refuses right away
+if a node still uses one of its `<prefix>-N` directories, or, when no `--passwd` is given, still
+uses the `<prefix>-passwd` file it would regenerate.
+
+A process uses an entry when one of its paths is that entry, lies inside it, or contains it.
+Its paths are `--db`, `--passwd`, `--acl`, `--scram-file`, `--jwt-key`, `--federated-jwt-config`,
+`--cert-auth-file`, `--oauth-client-secret`, `--identity-key-file`, `--quic-cert`, `--quic-key`,
+`--quic-ca`, `--passphrase-file` and `--license`, each read from its command line (`--db <dir>`
+or `--db=<dir>`) or, when the flag is absent there, from its environment variable (`MQDB_DB`,
+`MQDB_PASSWD_FILE`, `MQDB_ACL_FILE` and the other `MQDB_*_FILE` variables). The environment is
+read from `/proc/<pid>/environ` on Linux and with `ps -E` on macOS. A relative path is resolved
+against that process's working directory with `lsof`. If a path cannot be resolved, or the
+process's environment cannot be read (on macOS, a process of another user; on Linux, one whose
+`environ` is not readable), `dev clean` and `dev start-cluster` refuse. macOS shows no
+environment for its own system binaries such as `/bin/sh`; such a process counts as having none.
 
 ### View Logs
 
@@ -537,9 +545,11 @@ At the end it stops only what it started: with `samply` or `flamegraph` it sends
 mqdb agent, found below the profiler or, if the profiler already exited, by its `--db`. If no
 agent is found, a signal cannot be delivered, or the profiler does not exit within 30 s, it kills
 the profiler's process tree and the agent and exits with an error instead of reporting a saved
-profile; with `sample` it kills the agent and benchmark it spawned. Like `dev clean`, `dev bench` and `dev profile` refuse to start an agent when any
-mqdb process on the machine has a relative `--db` or `--passwd` whose directory cannot be
-resolved, because they cannot tell whether it uses the same `--db` or `<db>-passwd`.
+profile; with `sample` it kills the agent and benchmark it spawned. Like `dev clean`, `dev bench` and `dev profile` refuse to start an agent when another
+mqdb process uses its `--db` or `<db>-passwd` (the path itself, inside it or containing it,
+see Clean Test Data above), and when any mqdb process on the machine has a path that cannot be
+resolved or an environment that cannot be read, because they cannot tell whether it uses
+the same `--db` or `<db>-passwd`.
 
 ```bash
 # Profile pub/sub with samply (default tool, 30s)
