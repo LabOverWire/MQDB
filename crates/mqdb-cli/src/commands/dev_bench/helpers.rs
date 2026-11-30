@@ -93,20 +93,17 @@ pub(super) fn agent_args(db: &str, port: u16, passwd: &str) -> [String; 10] {
     ]
 }
 
-fn agent_auth_env() -> Vec<std::ffi::OsString> {
-    use clap::Args;
-    let command = crate::cli_types::OAuthArgs::augment_args(
-        crate::cli_types::AuthArgs::augment_args(clap::Command::new("agent")),
-    );
-    command
-        .get_arguments()
-        .filter_map(clap::Arg::get_env)
-        .map(ToOwned::to_owned)
+fn mqdb_env_names(
+    vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+) -> Vec<std::ffi::OsString> {
+    vars.into_iter()
+        .map(|(name, _)| name)
+        .filter(|name| name.to_string_lossy().starts_with("MQDB_"))
         .collect()
 }
 
-pub(super) fn without_agent_auth_env(command: &mut Command) -> &mut Command {
-    for name in agent_auth_env() {
+pub(super) fn without_mqdb_env(command: &mut Command) -> &mut Command {
+    for name in mqdb_env_names(std::env::vars_os()) {
         command.env_remove(name);
     }
     command
@@ -121,7 +118,7 @@ pub(super) fn start_agent_for_bench(
     std::fs::create_dir_all(db)?;
     let log_file = std::fs::File::create(format!("{db}/mqdb.log"))?;
 
-    let agent = without_agent_auth_env(Command::new(exe).args(agent_args(db, port, &passwd)))
+    let agent = without_mqdb_env(Command::new(exe).args(agent_args(db, port, &passwd)))
         .stdout(log_file.try_clone()?)
         .stderr(log_file)
         .spawn()?;
@@ -386,35 +383,29 @@ impl BenchMetrics {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        ProcessEntry, is_dev_passwd, mqdb_processes_below, passwd_prefix, without_agent_auth_env,
-    };
+    use super::{ProcessEntry, is_dev_passwd, mqdb_env_names, mqdb_processes_below, passwd_prefix};
 
     #[test]
-    fn spawned_agents_drop_the_callers_auth_env() {
-        let mut command = std::process::Command::new("true");
-        let removed: Vec<String> = without_agent_auth_env(&mut command)
-            .get_envs()
-            .filter(|(_, value)| value.is_none())
-            .map(|(name, _)| name.to_string_lossy().into_owned())
-            .collect();
-        for name in [
-            "MQDB_PASSWD_FILE",
-            "MQDB_PASSWD",
-            "MQDB_ACL_FILE",
-            "MQDB_ACL",
-            "MQDB_SCRAM_FILE",
-            "MQDB_SCRAM",
-            "MQDB_JWT_ALGORITHM",
-            "MQDB_JWT_KEY_FILE",
-            "MQDB_JWT_KEY",
-            "MQDB_FEDERATED_JWT_CONFIG_FILE",
-            "MQDB_CERT_AUTH_FILE",
-            "MQDB_ADMIN_USERS",
-            "MQDB_EMAIL_AUTH",
-        ] {
-            assert!(removed.iter().any(|removed| removed == name), "{name}");
-        }
+    fn spawned_agents_drop_every_mqdb_setting_of_the_caller() {
+        let caller = [
+            ("MQDB_PASSWD", "bob:hash"),
+            ("MQDB_WS_BIND", "127.0.0.1:32812"),
+            ("MQDB_OWNERSHIP", "notes=owner"),
+            ("MQDB_MEMORY_BACKEND", "true"),
+            ("RUST_LOG", "debug"),
+            ("PATH", "/usr/bin"),
+        ]
+        .map(|(name, value)| (name.into(), value.into()));
+        assert_eq!(
+            mqdb_env_names(caller),
+            [
+                "MQDB_PASSWD",
+                "MQDB_WS_BIND",
+                "MQDB_OWNERSHIP",
+                "MQDB_MEMORY_BACKEND"
+            ]
+            .map(std::ffi::OsString::from)
+        );
     }
 
     #[test]

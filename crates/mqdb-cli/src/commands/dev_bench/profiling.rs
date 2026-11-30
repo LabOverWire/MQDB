@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use super::helpers::{
     agent_args, bench_credentials, bench_passwd, broker_listening, chrono_timestamp,
     kill_processes_below, mqdb_agents_below, only_mqdb_binaries, signal_pids, wait_until_gone,
-    without_agent_auth_env,
+    without_mqdb_env,
 };
 use super::runners::build_bench_args;
 use crate::cli_types::DevBenchScenario;
@@ -346,7 +346,7 @@ fn profile_with_samply(target: &ProfileTarget) -> Result<(), Box<dyn std::error:
     println!("Starting agent under samply profiler...");
 
     let samply = Profiler {
-        child: without_agent_auth_env(
+        child: without_mqdb_env(
             Command::new("samply")
                 .args([
                     "record",
@@ -384,7 +384,7 @@ fn profile_with_flamegraph(target: &ProfileTarget) -> Result<(), Box<dyn std::er
     println!("Starting agent under flamegraph profiler...\n");
 
     let flamegraph = Profiler {
-        child: without_agent_auth_env(
+        child: without_mqdb_env(
             Command::new("cargo")
                 .args(["flamegraph", "--profile=profiling", "-o"])
                 .arg(&target.output_path)
@@ -414,7 +414,7 @@ fn profile_with_sample(
 
     println!("Starting agent...");
     let agent = OwnedChild {
-        child: without_agent_auth_env(Command::new(&profiling_exe).args(agent_args(
+        child: without_mqdb_env(Command::new(&profiling_exe).args(agent_args(
             target.db,
             target.port,
             &target.passwd,
