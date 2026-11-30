@@ -89,7 +89,7 @@ fn wait_for_cluster_ready(ports: &[u16], timeout_secs: u64) -> Result<(), String
     while Instant::now() < deadline {
         unready.retain(|&port| {
             let left = deadline.saturating_duration_since(Instant::now());
-            left.is_zero() || !node_accepts_admin(port, left)
+            left < MIN_ADMIN_PROBE || !node_accepts_admin(port, left)
         });
         if unready.is_empty() {
             if !wait_for_partitions_settled(ports, timeout_secs) {
@@ -643,6 +643,7 @@ fn record_operations(output: &str) -> Vec<(String, String)> {
 }
 
 const ADMIN_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+const MIN_ADMIN_PROBE: Duration = Duration::from_millis(100);
 const PROBE_INTERVAL: Duration = Duration::from_millis(200);
 const SUBSCRIPTION_TIMEOUT: Duration = Duration::from_secs(10);
 const DELIVERY_TIMEOUT: Duration = Duration::from_secs(5);
@@ -1027,7 +1028,7 @@ fn wait_for_suite_cluster(
         }
         if ports.iter().all(|&port| {
             let left = deadline.saturating_duration_since(Instant::now());
-            !left.is_zero() && node_accepts_admin(port, left)
+            left >= MIN_ADMIN_PROBE && node_accepts_admin(port, left)
         }) {
             return if wait_for_partitions_settled(ports, timeout_secs * 2) {
                 Ok(())
