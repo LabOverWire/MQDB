@@ -8,9 +8,10 @@ use super::super::protocol::{Operation, ReplicationWrite};
 use super::super::session::session_partition;
 use super::super::transport::ClusterTransport;
 use super::{
-    ClusterEventHandler, LwtPublisher, RETAINED_SET_PROCESSED, RETAINED_SET_SKIPPED,
-    RETAINED_SET_TOTAL, SubAckReasonCodeExt, clear_client_subscriptions, collect_pending_retained,
+    ClusterEventHandler, RETAINED_SET_PROCESSED, RETAINED_SET_SKIPPED, RETAINED_SET_TOTAL,
+    SubAckReasonCodeExt, broadcast_or_warn, clear_client_subscriptions, collect_pending_retained,
     current_time_ms, deliver_retained_messages, handle_clean_session_cleanup, qos_to_u8,
+    remove_session, unsubscribe_topic,
 };
 use bebytes::BeBytes;
 use mqdb_agent::topic_protection::is_reserved_client_id;
@@ -37,6 +38,8 @@ impl<T: ClusterTransport + 'static> BrokerEventHandler for ClusterEventHandler<T
             }
 
             self.live_connections.register(&event.client_id);
+            let will = self.stored_will(&event.client_id).await;
+            self.wills.connected(&event.client_id, will);
             self.update_local_shares(|shares| {
                 shares.connected(&event.client_id, event.clean_start);
             });
@@ -65,7 +68,7 @@ impl<T: ClusterTransport + 'static> BrokerEventHandler for ClusterEventHandler<T
             if event.clean_start && ctrl.stores().sessions.get(client_id).is_some() {
                 debug!(client_id, "clean_start=true, clearing old session state");
                 clear_client_subscriptions(&mut ctrl, client_id).await;
-                let _ = ctrl.stores_mut().remove_session_replicated(client_id);
+                remove_session(&ctrl, client_id);
             }
 
             if ctrl.stores().sessions.get(client_id).is_none()
@@ -134,6 +137,11 @@ impl<T: ClusterTransport + 'static> BrokerEventHandler for ClusterEventHandler<T
             }
 
             let last_connection = self.live_connections.is_last(&event.client_id);
+            let will = if last_connection {
+                self.wills.disconnected(&event.client_id)
+            } else {
+                None
+            };
             if self.presence
                 && last_connection
                 && !self.client_is_live_elsewhere(&event.client_id).await
@@ -161,19 +169,7 @@ impl<T: ClusterTransport + 'static> BrokerEventHandler for ClusterEventHandler<T
             self.reconcile_local_shares(&event.client_id, false).await;
 
             let will_shares = if event.unexpected {
-                let will_topic = self
-                    .controller
-                    .read()
-                    .await
-                    .stores()
-                    .sessions
-                    .get(&event.client_id)
-                    .map(|session| String::from_utf8_lossy(&session.will_topic).to_string())
-                    .filter(|topic| !topic.is_empty());
-                match will_topic {
-                    Some(topic) => self.held_local_shares(&topic).await,
-                    None => Vec::new(),
-                }
+                self.will_shares(&event.client_id).await
             } else {
                 Vec::new()
             };
@@ -207,44 +203,19 @@ impl<T: ClusterTransport + 'static> BrokerEventHandler for ClusterEventHandler<T
             );
             ctrl.write_or_forward(location_delete).await;
 
-            if event.unexpected
-                && let Some(lwt_data) = self.prepare_lwt_forwarding(&ctrl, client_id, &will_shares)
-            {
-                let is_clean = lwt_data.is_clean_session;
-                let token = lwt_data.token;
-                drop(ctrl);
-
-                Self::forward_publish_to_remotes(
-                    &lwt_data.transport,
-                    node_id,
-                    &lwt_data.topic,
-                    lwt_data.qos,
-                    lwt_data.retain,
-                    &lwt_data.payload,
-                    crate::cluster::remote_forwards(lwt_data.remote_nodes, lwt_data.share_nodes),
-                )
-                .await;
-
-                let mut ctrl = self.controller.write().await;
-                let lwt_publisher = LwtPublisher::new(&ctrl.stores().sessions);
-                if let Err(e) = lwt_publisher.complete_lwt(client_id, token) {
-                    warn!(client_id, error = %e, "failed to mark LWT as published");
-                } else {
-                    debug!(client_id, "marked LWT as published");
-                }
-
-                if is_clean {
-                    debug!(
-                        client_id,
-                        "clean_session disconnect - clearing subscriptions"
-                    );
-                    clear_client_subscriptions(&mut ctrl, client_id).await;
-                    let _ = ctrl.stores_mut().remove_session_replicated(client_id);
-                }
+            if !event.unexpected {
+                handle_clean_session_cleanup(&mut ctrl, client_id).await;
                 return;
             }
 
-            handle_clean_session_cleanup(&mut ctrl, client_id).await;
+            self.publish_will(
+                ctrl,
+                client_id,
+                event.user_id.as_deref(),
+                will.as_ref(),
+                &will_shares,
+            )
+            .await;
         })
     }
 
@@ -397,14 +368,14 @@ impl<T: ClusterTransport + 'static> BrokerEventHandler for ClusterEventHandler<T
                         let broadcast = super::WildcardBroadcast::unsubscribe(topic, client_id);
                         let msg =
                             super::super::transport::ClusterMessage::WildcardBroadcast(broadcast);
-                        let _ = ctrl.transport().broadcast(msg).await;
+                        broadcast_or_warn(ctrl.transport(), msg).await;
                         debug!(
                             topic,
                             client_id, "broadcast wildcard unsubscription to cluster"
                         );
                     }
                 } else {
-                    let _ = ctrl.stores_mut().topics.unsubscribe(topic, client_id);
+                    unsubscribe_topic(&ctrl, topic, client_id);
                     let is_response_topic = crate::cluster::is_response_topic(topic);
                     if is_response_topic {
                         trace!(

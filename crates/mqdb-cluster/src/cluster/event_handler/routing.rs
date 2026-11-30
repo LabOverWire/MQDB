@@ -10,13 +10,26 @@ use super::super::{
     ForwardTarget, ForwardedPublish, LwtPublisher, NodeId, PublishRouter, SubscriptionType,
     TopicSubscriptionBroadcast, WildcardBroadcast,
 };
-use super::{ClusterEventHandler, LwtForwardingData, qos_to_u8};
-use crate::cluster::{LocalShare, RemoteForward, remote_forwards};
+use super::will::ConnectedWill;
+use super::{
+    ClusterEventHandler, LwtForwardingData, broadcast_or_warn, clear_client_subscriptions,
+    handle_clean_session_cleanup, qos_to_u8, remove_session,
+};
+use crate::cluster::{LocalShare, PublishProperties, RemoteForward, remote_forwards};
 use mqdb_agent::response_limit::{ReplyKind, fit_write_reply};
 use mqtt5::broker::events::ClientPublishEvent;
 use std::collections::HashMap;
 use tokio::sync::RwLockWriteGuard;
 use tracing::{debug, trace, warn};
+
+pub(super) struct OutgoingPublish<'a> {
+    pub(super) topic: &'a str,
+    pub(super) qos: u8,
+    pub(super) retain: bool,
+    pub(super) payload: &'a [u8],
+    pub(super) user_properties: Vec<(String, String)>,
+    pub(super) properties: PublishProperties,
+}
 
 impl<T: ClusterTransport + 'static> ClusterEventHandler<T> {
     pub(super) async fn client_is_live_elsewhere(&self, client_id: &str) -> bool {
@@ -54,9 +67,7 @@ impl<T: ClusterTransport + 'static> ClusterEventHandler<T> {
             warn!(topic, "presence message too large to broadcast");
             return;
         };
-        let _ = transport
-            .broadcast(ClusterMessage::PresenceBroadcast(broadcast))
-            .await;
+        broadcast_or_warn(&transport, ClusterMessage::PresenceBroadcast(broadcast)).await;
     }
 
     pub(super) async fn broadcast_topic_subscription(
@@ -64,35 +75,34 @@ impl<T: ClusterTransport + 'static> ClusterEventHandler<T> {
         broadcast: TopicSubscriptionBroadcast,
     ) {
         let msg = ClusterMessage::TopicSubscriptionBroadcast(broadcast);
-        let _ = ctrl.transport().broadcast(msg).await;
+        broadcast_or_warn(ctrl.transport(), msg).await;
     }
 
     pub(super) async fn forward_publish_to_remotes(
         transport: &T,
         origin: NodeId,
-        topic: &str,
-        qos: u8,
-        retain: bool,
-        payload: &[u8],
+        publish: &OutgoingPublish<'_>,
         forwards: HashMap<NodeId, RemoteForward>,
     ) {
         for (target_node, forward) in forwards {
             let fwd = ForwardedPublish::new(
                 origin,
-                topic.to_string(),
-                qos,
-                retain,
-                payload.to_vec(),
+                publish.topic.to_string(),
+                publish.qos,
+                publish.retain,
+                publish.payload.to_vec(),
                 forward.targets,
             )
-            .with_share_groups(forward.share_groups);
+            .with_user_properties(publish.user_properties.clone())
+            .with_share(forward.share_groups, publish.properties.clone());
             let fwd_msg = ClusterMessage::ForwardedPublish(fwd);
             if let Err(e) = transport.send(target_node, fwd_msg).await {
                 warn!(target = target_node.get(), error = %e, "failed to forward publish");
             } else {
                 debug!(
                     target = target_node.get(),
-                    topic, "forwarded publish to node"
+                    topic = publish.topic,
+                    "forwarded publish to node"
                 );
             }
         }
@@ -121,7 +131,7 @@ impl<T: ClusterTransport + 'static> ClusterEventHandler<T> {
                 SubscriptionType::Mqtt as u8,
             );
             let msg = ClusterMessage::WildcardBroadcast(broadcast);
-            let _ = ctrl.transport().broadcast(msg).await;
+            broadcast_or_warn(ctrl.transport(), msg).await;
             debug!(
                 topic,
                 client_id, "broadcast wildcard subscription to cluster"
@@ -144,10 +154,13 @@ impl<T: ClusterTransport + 'static> ClusterEventHandler<T> {
             ?client_partition,
             "adding topic subscription"
         );
-        let _ = ctrl
-            .stores_mut()
+        if let Err(error) = ctrl
+            .stores()
             .topics
-            .subscribe(topic, client_id, client_partition, qos);
+            .subscribe(topic, client_id, client_partition, qos)
+        {
+            warn!(topic, client_id, %error, "failed to index topic subscription");
+        }
         let is_response_topic = crate::cluster::is_response_topic(topic);
         if is_response_topic {
             trace!(topic, client_id, "skipping broadcast for response topic");
@@ -373,10 +386,14 @@ impl<T: ClusterTransport + 'static> ClusterEventHandler<T> {
             Self::forward_publish_to_remotes(
                 &transport,
                 node_id,
-                topic,
-                qos_to_u8(event.qos),
-                event.retain,
-                &event.payload,
+                &OutgoingPublish {
+                    topic,
+                    qos: qos_to_u8(event.qos),
+                    retain: event.retain,
+                    payload: &event.payload,
+                    user_properties: Vec::new(),
+                    properties: PublishProperties::default(),
+                },
                 remote_forwards(remote_nodes, share_nodes),
             )
             .await;
@@ -434,6 +451,84 @@ impl<T: ClusterTransport + 'static> ClusterEventHandler<T> {
             share_nodes,
             is_clean_session,
         })
+    }
+
+    pub(super) async fn stored_will(&self, client_id: &str) -> Option<ConnectedWill> {
+        let view = self.broker_view.get()?;
+        match view.stored_session(client_id).await {
+            Ok(session) => session.as_ref().and_then(ConnectedWill::from_session),
+            Err(error) => {
+                warn!(client_id, %error, "stored session unreadable, will forwarded without its properties");
+                None
+            }
+        }
+    }
+
+    pub(super) async fn will_shares(&self, client_id: &str) -> Vec<LocalShare> {
+        let will_topic = self
+            .controller
+            .read()
+            .await
+            .stores()
+            .sessions
+            .get(client_id)
+            .map(|session| String::from_utf8_lossy(&session.will_topic).to_string())
+            .filter(|topic| !topic.is_empty());
+        match will_topic {
+            Some(topic) => self.held_local_shares(&topic).await,
+            None => Vec::new(),
+        }
+    }
+
+    pub(super) async fn publish_will(
+        &self,
+        mut ctrl: RwLockWriteGuard<'_, NodeController<T>>,
+        client_id: &str,
+        user_id: Option<&str>,
+        will: Option<&ConnectedWill>,
+        held: &[LocalShare],
+    ) {
+        let Some(lwt_data) = self.prepare_lwt_forwarding(&ctrl, client_id, held) else {
+            handle_clean_session_cleanup(&mut ctrl, client_id).await;
+            return;
+        };
+        drop(ctrl);
+        let will = will.filter(|will| will.is_for(&lwt_data.topic, &lwt_data.payload));
+
+        Self::forward_publish_to_remotes(
+            &lwt_data.transport,
+            self.node_id,
+            &OutgoingPublish {
+                topic: &lwt_data.topic,
+                qos: lwt_data.qos,
+                retain: lwt_data.retain,
+                payload: &lwt_data.payload,
+                user_properties: will
+                    .map(|will| will.user_properties(client_id, user_id))
+                    .unwrap_or_default(),
+                properties: will
+                    .map(ConnectedWill::publish_properties)
+                    .unwrap_or_default(),
+            },
+            remote_forwards(lwt_data.remote_nodes, lwt_data.share_nodes),
+        )
+        .await;
+
+        let mut ctrl = self.controller.write().await;
+        let lwt_publisher = LwtPublisher::new(&ctrl.stores().sessions);
+        match lwt_publisher.complete_lwt(client_id, lwt_data.token) {
+            Ok(()) => debug!(client_id, "marked LWT as published"),
+            Err(e) => warn!(client_id, error = %e, "failed to mark LWT as published"),
+        }
+
+        if lwt_data.is_clean_session {
+            debug!(
+                client_id,
+                "clean_session disconnect - clearing subscriptions"
+            );
+            clear_client_subscriptions(&mut ctrl, client_id).await;
+            remove_session(&ctrl, client_id);
+        }
     }
 }
 

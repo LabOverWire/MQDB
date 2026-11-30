@@ -1,7 +1,7 @@
 // Copyright 2025-2026 LabOverWire. All rights reserved.
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use super::LocalPublishRequest;
+use super::{LocalPublishRequest, PublishProperties};
 use mqtt5::QoS;
 use mqtt5::broker::router::MessageRouter;
 use mqtt5::packet::publish::PublishPacket;
@@ -35,7 +35,10 @@ impl RoutedDeliveryLanes {
     pub(crate) async fn deliver(&self, request: LocalPublishRequest) {
         let lane = &self.lanes[lane_of(&request)];
         let publish = request.user_properties.into_iter().fold(
-            PublishPacket::new(request.topic, request.payload, QoS::from(request.qos)),
+            with_properties(
+                PublishPacket::new(request.topic, request.payload, QoS::from(request.qos)),
+                request.properties,
+            ),
             |publish, (key, value)| publish.with_user_property(key, value),
         );
         let delivery = RoutedDelivery {
@@ -48,6 +51,27 @@ impl RoutedDeliveryLanes {
             warn!(topic = %e.0.publish.topic_name, "routed delivery lane closed, dropping message");
         }
     }
+}
+
+fn with_properties(mut publish: PublishPacket, properties: PublishProperties) -> PublishPacket {
+    if let Some(is_utf8) = properties.payload_format_indicator {
+        publish.properties.set_payload_format_indicator(is_utf8);
+    }
+    if let Some(expiry) = properties.message_expiry_interval {
+        publish.properties.set_message_expiry_interval(expiry);
+    }
+    if let Some(content_type) = properties.content_type {
+        publish.properties.set_content_type(content_type);
+    }
+    if let Some(response_topic) = properties.response_topic {
+        publish.properties.set_response_topic(response_topic);
+    }
+    if let Some(correlation_data) = properties.correlation_data {
+        publish
+            .properties
+            .set_correlation_data(correlation_data.into());
+    }
+    publish
 }
 
 fn lane_of(request: &LocalPublishRequest) -> usize {
@@ -112,7 +136,7 @@ mod tests {
             qos: 1,
             kind: LocalPublishKind::Routed,
             user_properties: Vec::new(),
-            correlation_data: None,
+            properties: PublishProperties::default(),
             order_key: None,
             share_groups: None,
         }
@@ -231,5 +255,36 @@ mod tests {
                 .get_user_property_value("x-origin-client-id"),
             Some("editor-1")
         );
+    }
+
+    #[tokio::test]
+    async fn publish_properties_reach_the_subscriber() {
+        let router = Arc::new(MessageRouter::new());
+        let mut receivers = subscribe_test_client(&router, "watcher", "status/holder", 8).await;
+        let delivery = RoutedDeliveryLanes::spawn(&router);
+
+        delivery
+            .deliver(LocalPublishRequest {
+                properties: PublishProperties {
+                    payload_format_indicator: Some(true),
+                    message_expiry_interval: Some(120),
+                    content_type: Some("text/x-will".to_string()),
+                    response_topic: Some("replies/holder".to_string()),
+                    correlation_data: Some(b"corr-1".to_vec()),
+                },
+                ..routed("status/holder", b"gone")
+            })
+            .await;
+
+        let delivered = tokio::time::timeout(Duration::from_secs(1), receivers.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        let properties = mqtt5::MessageProperties::from(delivered.publish.properties.clone());
+        assert_eq!(properties.content_type.as_deref(), Some("text/x-will"));
+        assert_eq!(properties.response_topic.as_deref(), Some("replies/holder"));
+        assert_eq!(properties.correlation_data.as_deref(), Some(&b"corr-1"[..]));
+        assert_eq!(properties.payload_format_indicator, Some(true));
+        assert_eq!(properties.message_expiry_interval, Some(120));
     }
 }

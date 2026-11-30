@@ -461,6 +461,8 @@ The check runs when a client subscribes and when a persistent session resumes. A
 | `$DB/_sub/{id}/heartbeat` | Send heartbeat for shared subscription |
 | `$DB/_sub/{id}/unsubscribe` | Remove subscription |
 
+These topics are agent mode only. A cluster answers them with a 403 `subscription endpoints not supported in cluster mode` error.
+
 ### ACL Configuration
 
 ACL rules control per-user topic access. MQDB supports direct user rules, RBAC roles, and role assignment.
