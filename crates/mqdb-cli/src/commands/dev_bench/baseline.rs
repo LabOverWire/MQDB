@@ -12,8 +12,73 @@ fn scenario_name(scenario: &DevBenchScenario) -> &'static str {
     }
 }
 
-fn bench_command(flag: &str, path: &Path, scenario: &str) -> String {
-    format!("mqdb dev bench {flag} {} {scenario}", path.display())
+fn scenario_args(scenario: &DevBenchScenario) -> Vec<String> {
+    match scenario {
+        DevBenchScenario::Pubsub {
+            publishers,
+            subscribers,
+            duration,
+            size,
+            qos,
+        } => vec![
+            "pubsub".to_string(),
+            "--publishers".to_string(),
+            publishers.to_string(),
+            "--subscribers".to_string(),
+            subscribers.to_string(),
+            "--duration".to_string(),
+            duration.to_string(),
+            "--size".to_string(),
+            size.to_string(),
+            "--qos".to_string(),
+            qos.to_string(),
+        ],
+        DevBenchScenario::Db {
+            operations,
+            concurrency,
+            op,
+        } => vec![
+            "db".to_string(),
+            "--operations".to_string(),
+            operations.to_string(),
+            "--concurrency".to_string(),
+            concurrency.to_string(),
+            "--op".to_string(),
+            op.as_str().to_string(),
+        ],
+    }
+}
+
+fn bench_command(flag: &str, path: &Path, scenario: &DevBenchScenario) -> Vec<String> {
+    ["mqdb", "dev", "bench", flag]
+        .into_iter()
+        .map(str::to_string)
+        .chain(std::iter::once(path.display().to_string()))
+        .chain(scenario_args(scenario))
+        .collect()
+}
+
+fn shell_quoted(arg: &str) -> String {
+    let plain = !arg.is_empty()
+        && arg
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_-./:=,@%+".contains(c));
+    if plain {
+        arg.to_string()
+    } else {
+        format!("'{}'", arg.replace('\'', r"'\''"))
+    }
+}
+
+fn shell_line(args: &[String]) -> String {
+    args.iter()
+        .map(|arg| shell_quoted(arg))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn baseline_path(baselines_dir: &Path, scenario: &DevBenchScenario, name: &str) -> PathBuf {
+    baselines_dir.join(format!("{}_{name}.json", scenario_name(scenario)))
 }
 
 pub(crate) fn cmd_dev_baseline(
@@ -24,12 +89,13 @@ pub(crate) fn cmd_dev_baseline(
     match action {
         DevBaselineAction::Save { name, scenario } => {
             std::fs::create_dir_all(&baselines_dir)?;
-
-            let scenario_name = scenario_name(&scenario);
-            let path = baselines_dir.join(format!("{scenario_name}_{name}.json"));
+            let path = baseline_path(&baselines_dir, &scenario, &name);
 
             println!("To save baseline, first run benchmark with --output:");
-            println!("  {}", bench_command("--output", &path, scenario_name));
+            println!(
+                "  {}",
+                shell_line(&bench_command("--output", &path, &scenario))
+            );
         }
         DevBaselineAction::List => {
             if !baselines_dir.exists() {
@@ -50,15 +116,17 @@ pub(crate) fn cmd_dev_baseline(
             }
         }
         DevBaselineAction::Compare { name, scenario } => {
-            let scenario_name = scenario_name(&scenario);
-            let path = baselines_dir.join(format!("{scenario_name}_{name}.json"));
+            let path = baseline_path(&baselines_dir, &scenario, &name);
 
             if !path.exists() {
                 return Err(format!("Baseline not found: {}", path.display()).into());
             }
 
             println!("To compare against baseline, run benchmark with --baseline:");
-            println!("  {}", bench_command("--baseline", &path, scenario_name));
+            println!(
+                "  {}",
+                shell_line(&bench_command("--baseline", &path, &scenario))
+            );
         }
     }
 
@@ -67,20 +135,73 @@ pub(crate) fn cmd_dev_baseline(
 
 #[cfg(test)]
 mod tests {
-    use super::bench_command;
-    use crate::cli_types::Cli;
+    use super::{baseline_path, bench_command, scenario_args, shell_line};
+    use crate::cli_types::{Cli, Commands, DevAction, DevBenchScenario, DevDbOp};
     use clap::Parser;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
+
+    fn scenarios() -> [DevBenchScenario; 2] {
+        [
+            DevBenchScenario::Pubsub {
+                publishers: 2,
+                subscribers: 3,
+                duration: 7,
+                size: 128,
+                qos: 1,
+            },
+            DevBenchScenario::Db {
+                operations: 50,
+                concurrency: 2,
+                op: DevDbOp::Get,
+            },
+        ]
+    }
 
     #[test]
-    fn the_printed_bench_commands_parse() {
-        let path = Path::new(".claude/benchmarks/baselines/db_v1.json");
-        for flag in ["--output", "--baseline"] {
-            for scenario in ["pubsub", "db"] {
-                let command = bench_command(flag, path, scenario);
-                let parsed = Cli::try_parse_from(command.split_whitespace());
-                assert!(parsed.is_ok(), "{command}: {:?}", parsed.err());
+    fn the_printed_bench_commands_run_the_same_benchmark() {
+        let dir = Path::new(".claude/benchmarks/baselines");
+        for scenario in scenarios() {
+            let path = baseline_path(dir, &scenario, "my v1");
+            for flag in ["--output", "--baseline"] {
+                let command = bench_command(flag, &path, &scenario);
+                let parsed = Cli::try_parse_from(&command);
+                let Ok(Cli {
+                    command:
+                        Commands::Dev {
+                            action:
+                                DevAction::Bench {
+                                    scenario: parsed_scenario,
+                                    output,
+                                    baseline,
+                                    ..
+                                },
+                        },
+                }) = parsed
+                else {
+                    panic!("{command:?} does not parse as dev bench");
+                };
+                let given = if flag == "--output" { output } else { baseline };
+                assert_eq!(given, Some(path.clone()), "{command:?}");
+                assert_eq!(
+                    scenario_args(&parsed_scenario),
+                    scenario_args(&scenario),
+                    "{command:?}"
+                );
             }
         }
+    }
+
+    #[test]
+    fn the_shell_line_quotes_what_the_shell_would_split() {
+        let args = [
+            "mqdb".to_string(),
+            "--output".to_string(),
+            PathBuf::from("dir/db_my v1.json").display().to_string(),
+            "it's".to_string(),
+        ];
+        assert_eq!(
+            shell_line(&args),
+            r"mqdb --output 'dir/db_my v1.json' 'it'\''s'"
+        );
     }
 }
