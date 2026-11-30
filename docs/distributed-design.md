@@ -437,7 +437,7 @@ Seven topic namespaces structure MQDB communication:
 | `$DB/_query/{query_id}/request` | Distributed query scatter |
 | `$DB/_query/{query_id}/response` | Distributed query gather |
 
-*Subscription patterns* (`agent.rs:49-63`):
+*Subscription patterns* (`parse_admin_topic` in `crates/mqdb-core/src/protocol/mod.rs`). Agent mode only; a cluster answers them with a 403 `subscription endpoints not supported in cluster mode` error:
 
 | Pattern | Purpose |
 |---------|---------|

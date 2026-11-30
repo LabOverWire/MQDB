@@ -565,6 +565,7 @@ pub(super) async fn subscribe_admin_topics(
         ("$DB/_health", "health topic"),
         ("$DB/_admin/#", "db admin topics"),
         ("$DB/_vault/#", "vault admin topics"),
+        ("$DB/_sub/#", "subscription topics"),
     ] {
         let tx = tx.clone();
         client

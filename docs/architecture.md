@@ -1111,7 +1111,7 @@ Response via response_topic (MQTT 5.0)
 - `$DB/_admin/consumer-groups` - List consumer groups
 - `$DB/_admin/consumer-groups/{name}` - Show consumer group details
 
-**Subscription Management Topics:**
+**Subscription Management Topics (agent mode only; a cluster answers them with a 403 error):**
 - `$DB/_sub/subscribe` - Create subscription (supports shared subscriptions)
 - `$DB/_sub/{id}/heartbeat` - Send heartbeat for shared subscription
 - `$DB/_sub/{id}/unsubscribe` - Remove subscription

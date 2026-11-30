@@ -461,8 +461,8 @@ pub(crate) async fn cmd_subscribe(
             eprintln!("unsubscribe failed: {e}");
         }
         client.disconnect().await?;
-    } else if let Some(error) = response.get("message").and_then(serde_json::Value::as_str) {
-        eprintln!("Error: {error}");
+    } else {
+        check_response_status(&response)?;
     }
 
     Ok(())
