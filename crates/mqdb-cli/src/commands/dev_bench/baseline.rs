@@ -88,6 +88,7 @@ pub(crate) fn cmd_dev_baseline(
 
     match action {
         DevBaselineAction::Save { name, scenario } => {
+            super::bench_run(&scenario)?;
             std::fs::create_dir_all(&baselines_dir)?;
             let path = baseline_path(&baselines_dir, &scenario, &name);
 
@@ -116,6 +117,7 @@ pub(crate) fn cmd_dev_baseline(
             }
         }
         DevBaselineAction::Compare { name, scenario } => {
+            super::bench_run(&scenario)?;
             let path = baseline_path(&baselines_dir, &scenario, &name);
 
             if !path.exists() {
@@ -135,8 +137,10 @@ pub(crate) fn cmd_dev_baseline(
 
 #[cfg(test)]
 mod tests {
-    use super::{baseline_path, bench_command, scenario_args, shell_line};
-    use crate::cli_types::{Cli, Commands, DevAction, DevBenchScenario, DevDbOp};
+    use super::{baseline_path, bench_command, cmd_dev_baseline, shell_line};
+    use crate::cli_types::{
+        Cli, Commands, DevAction, DevBaselineAction, DevBenchScenario, DevDbOp,
+    };
     use clap::Parser;
     use std::path::{Path, PathBuf};
 
@@ -182,12 +186,81 @@ mod tests {
                 };
                 let given = if flag == "--output" { output } else { baseline };
                 assert_eq!(given, Some(path.clone()), "{command:?}");
-                assert_eq!(
-                    scenario_args(&parsed_scenario),
-                    scenario_args(&scenario),
-                    "{command:?}"
-                );
+                assert!(same_scenario(&parsed_scenario, &scenario), "{command:?}");
             }
+        }
+    }
+
+    fn same_scenario(left: &DevBenchScenario, right: &DevBenchScenario) -> bool {
+        match (left, right) {
+            (
+                DevBenchScenario::Pubsub {
+                    publishers,
+                    subscribers,
+                    duration,
+                    size,
+                    qos,
+                },
+                DevBenchScenario::Pubsub {
+                    publishers: other_publishers,
+                    subscribers: other_subscribers,
+                    duration: other_duration,
+                    size: other_size,
+                    qos: other_qos,
+                },
+            ) => {
+                publishers == other_publishers
+                    && subscribers == other_subscribers
+                    && duration == other_duration
+                    && size == other_size
+                    && qos == other_qos
+            }
+            (
+                DevBenchScenario::Db {
+                    operations,
+                    concurrency,
+                    op,
+                },
+                DevBenchScenario::Db {
+                    operations: other_operations,
+                    concurrency: other_concurrency,
+                    op: other_op,
+                },
+            ) => {
+                operations == other_operations && concurrency == other_concurrency && op == other_op
+            }
+            (DevBenchScenario::Pubsub { .. }, DevBenchScenario::Db { .. })
+            | (DevBenchScenario::Db { .. }, DevBenchScenario::Pubsub { .. }) => false,
+        }
+    }
+
+    #[test]
+    fn a_scenario_dev_bench_refuses_gets_no_hint() {
+        let refused = [
+            DevBenchScenario::Db {
+                operations: 10,
+                concurrency: 1,
+                op: DevDbOp::Changefeed,
+            },
+            DevBenchScenario::Pubsub {
+                publishers: 1,
+                subscribers: 1,
+                duration: 1,
+                size: 4,
+                qos: 0,
+            },
+        ];
+        for scenario in refused {
+            let save = cmd_dev_baseline(DevBaselineAction::Save {
+                name: "refused".to_string(),
+                scenario: scenario.clone(),
+            });
+            assert!(save.is_err());
+            let compare = cmd_dev_baseline(DevBaselineAction::Compare {
+                name: "refused".to_string(),
+                scenario,
+            });
+            assert!(compare.is_err_and(|e| !e.to_string().contains("Baseline not found")));
         }
     }
 
