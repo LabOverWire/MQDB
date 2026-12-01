@@ -58,7 +58,7 @@ mqdb bench db \
 | `--concurrency` | Number of concurrent clients | `1` |
 | `--fields` | Fields per record | `5` |
 | `--field-size` | Size of each field value in bytes | `100` |
-| `--warmup` | Warmup operations, split across the clients; timing starts after every client has finished its share (ignored by `--async` and the extended ops) | (none) |
+| `--warmup` | Warmup operations, split across the clients; timing starts after every client has connected, subscribed and finished its share, so client setup and warmup are not in the duration (ignored by `--async` and the extended ops) | (none) |
 | `--cleanup` | After the run, delete every record still held: the seeded and inserted records the run did not delete and the records whose delete failed. Each delete waits for its reply; failures are reported with a count and the first error, and the run exits non-zero only when no cleanup delete succeeds (ignored by `--async` and the extended ops) | `false` |
 | `--seed` | Pre-populate N records for the measured run; required for `get`, `update` and `delete`. With `delete`, `--warmup` extra records are seeded for the warmup deletes, so seed `--operations` to have a record for every measured delete | `0` |
 | `--no-latency` | Disable latency tracking for pure throughput | `false` |
