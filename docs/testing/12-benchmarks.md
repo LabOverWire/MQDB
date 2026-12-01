@@ -86,7 +86,8 @@ with the error of its first failed setup request.
   `max(--seed, 1000)` records and stop when none of them was stored.
 - `unique`: registers a unique constraint on `bench_unique_field` and stops when that request
   gets no reply within 5 s or an error reply other than `409 constraint already exists`. A
-  create counts as a conflict only when the reply is a `409` unique-constraint violation. Any
+  create counts as a conflict only when the error message starts with `unique constraint
+  violation` (MQDB answers it with `409`, the paper's baseline bridge with `500`). Any
   other error reply, no reply within 10 s, or a failed subscribe or publish counts as an error,
   and a client that cannot connect counts all of its attempts as errors. A rerun on an entity
   that already holds the contested value has no successful create and exits non-zero.
@@ -99,8 +100,9 @@ with the error of its first failed setup request.
   `<entity>_child` to `<entity>_parent` and stops when that request gets no reply within 5 s or
   an error reply other than `409 constraint already exists`. A setup create (5 s timeout) or
   parent delete (30 s timeout) that is rejected or unanswered stops the run with its error.
-  Child delete events not received within 60 s of a parent delete are reported as
-  `events_missing`, not as a failure. `--runs` must be at least 1.
+  Child delete events (operation `Delete` or `delete`) not received within 60 s after the parent
+  delete is answered are reported as `events_missing`, not as a failure. `--runs` must be at
+  least 1.
 
 > **QoS Warning:** Async mode defaults to QoS 1 because QoS 0 causes connection resets at
 > ~5000 ops/s due to lack of flow control. QoS 1's PUBACK provides natural backpressure.

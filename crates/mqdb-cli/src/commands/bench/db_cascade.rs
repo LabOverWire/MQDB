@@ -6,7 +6,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use mqdb_core::Operation;
 use mqtt5::client::MqttClient;
 use serde_json::{Value, json};
 
@@ -22,6 +21,7 @@ const CREATE_TIMEOUT: Duration = Duration::from_secs(5);
 const DELETE_TIMEOUT: Duration = Duration::from_secs(30);
 const ADMIN_TIMEOUT: Duration = Duration::from_secs(5);
 const CASCADE_WAIT: Duration = Duration::from_mins(1);
+const DELETE: &str = "delete";
 const SUBSCRIBE_SETTLE: Duration = Duration::from_millis(200);
 
 #[derive(Default)]
@@ -319,8 +319,8 @@ async fn register_fk_cascade(
 fn is_delete_event(payload: &Value) -> bool {
     payload
         .get("operation")
-        .and_then(|operation| serde_json::from_value::<Operation>(operation.clone()).ok())
-        == Some(Operation::Delete)
+        .and_then(Value::as_str)
+        .is_some_and(|operation| operation.eq_ignore_ascii_case(DELETE))
 }
 
 #[cfg(test)]
@@ -328,9 +328,12 @@ mod tests {
     use super::is_delete_event;
 
     #[test]
-    fn delete_events_are_recognised_as_the_server_sends_them() {
+    fn delete_events_are_recognised_from_mqdb_and_the_baseline_bridge() {
         assert!(is_delete_event(
             &serde_json::json!({"operation": "Delete", "id": "c1"})
+        ));
+        assert!(is_delete_event(
+            &serde_json::json!({"operation": "delete", "id": "c1"})
         ));
         assert!(!is_delete_event(
             &serde_json::json!({"operation": "Create", "id": "c1"})

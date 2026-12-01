@@ -24,7 +24,7 @@ pub(super) enum ReplyError {
 
 impl ReplyError {
     pub(super) fn is_unique_violation(&self) -> bool {
-        matches!(self, Self::Rejected { code: CONFLICT, message } if message.starts_with(UNIQUE_VIOLATION))
+        matches!(self, Self::Rejected { message, .. } if message.starts_with(UNIQUE_VIOLATION))
     }
 
     pub(super) fn is_existing_constraint(&self) -> bool {
@@ -196,12 +196,15 @@ mod tests {
     use super::{ReplyError, as_f64, parse_reply, percentile_of_sorted};
 
     #[test]
-    fn only_a_409_unique_reply_is_a_unique_violation() {
+    fn a_unique_reply_is_a_unique_violation_whatever_its_code() {
         let agent = parse_reply(
             br#"{"status":"error","code":409,"message":"unique constraint violation: e.f"}"#,
         );
         let cluster = parse_reply(
             br#"{"status":"error","code":409,"message":"unique constraint violation on field 'f'"}"#,
+        );
+        let baseline_bridge = parse_reply(
+            br#"{"status":"error","code":500,"message":"unique constraint violation"}"#,
         );
         let foreign_key =
             parse_reply(br#"{"status":"error","code":409,"message":"foreign key violation: e.f"}"#);
@@ -210,6 +213,7 @@ mod tests {
         );
         assert!(agent.is_err_and(|e| e.is_unique_violation()));
         assert!(cluster.is_err_and(|e| e.is_unique_violation()));
+        assert!(baseline_bridge.is_err_and(|e| e.is_unique_violation()));
         assert!(foreign_key.is_err_and(|e| !e.is_unique_violation()));
         assert!(schema.is_err_and(|e| !e.is_unique_violation()));
     }
