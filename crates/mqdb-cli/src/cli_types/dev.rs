@@ -260,7 +260,7 @@ impl DevDbOp {
 
 #[derive(Subcommand)]
 pub(crate) enum DevBaselineAction {
-    #[command(about = "Save current benchmark as baseline")]
+    #[command(about = "Print the dev bench command that saves a baseline")]
     Save {
         name: String,
         #[command(subcommand)]
@@ -268,7 +268,7 @@ pub(crate) enum DevBaselineAction {
     },
     #[command(about = "List saved baselines")]
     List,
-    #[command(about = "Compare current results to a baseline")]
+    #[command(about = "Print the dev bench command that compares against a baseline")]
     Compare {
         name: String,
         #[command(subcommand)]

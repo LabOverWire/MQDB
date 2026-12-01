@@ -1538,6 +1538,7 @@ dependencies = [
  "comfy-table",
  "flume",
  "glob",
+ "libc",
  "mqdb-agent",
  "mqdb-cluster",
  "mqdb-core",

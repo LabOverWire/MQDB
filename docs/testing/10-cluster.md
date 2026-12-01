@@ -372,17 +372,15 @@ Its paths are `--db`, `--passwd`, `--acl`, `--scram-file`, `--jwt-key`, `--feder
 `--cert-auth-file`, `--oauth-client-secret`, `--identity-key-file`, `--quic-cert`, `--quic-key`,
 `--quic-ca`, `--passphrase-file` and `--license`, each read from its command line (`--db <dir>`
 or `--db=<dir>`) or, when the flag is absent there, from its environment variable (`MQDB_DB`,
-`MQDB_PASSWD_FILE`, `MQDB_ACL_FILE` and the other `MQDB_*_FILE` variables). The environment is
-read from `/proc/<pid>/environ` on Linux and with `ps -E` on macOS. `ps -E` prints the variables
-on one line, so a value that contains a space followed by `NAME=` is ambiguous: every place the
-variable could start and every way of cutting its value are tried, and every one that exists
-counts as a path the process uses. `ps` runs under a UTF-8 locale; a path that does not exist
-and shows `ps` escapes (`\`, `M-` or `?`, as for a newline or a character the locale cannot
-show) cannot be resolved. A relative path is resolved against that process's working
-directory, read from `/proc/<pid>/cwd` on Linux and with `lsof` on macOS. If a path cannot be
-resolved, or the process's environment cannot be read (on macOS, a process of another user; on
-Linux, one whose `environ` is not readable), `dev clean` and `dev start-cluster` refuse. macOS shows no
-environment for its own system binaries such as `/bin/sh`; such a process counts as having none.
+`MQDB_PASSWD_FILE`, `MQDB_ACL_FILE` and the other `MQDB_*_FILE` variables). The exact,
+NUL-separated arguments and environment are read from `/proc/<pid>/cmdline` and
+`/proc/<pid>/environ` on Linux and with the `KERN_PROCARGS2` sysctl on macOS, so spaces and
+unusual characters in a path are read as they are. A relative path is resolved against that
+process's working directory, read from `/proc/<pid>/cwd` on Linux and with `lsof` on macOS. If
+a path cannot be resolved, or the process's arguments and environment cannot be read (a process
+of another user, or any process on a platform other than Linux and macOS), `dev clean` and
+`dev start-cluster` refuse and name its pid. macOS shows no environment for its own system
+binaries such as `/bin/sh`; such a process counts as having none.
 
 ### View Logs
 
@@ -566,8 +564,8 @@ the profiler's process tree and the agent and exits with an error instead of rep
 profile; with `sample` it kills the agent and benchmark it spawned. Like `dev clean`, `dev bench` and `dev profile` refuse to start an agent when another
 mqdb process uses its `--db` or `<db>-passwd` (the path itself, inside it or containing it,
 see Clean Test Data above), and when any mqdb process on the machine has a path that cannot be
-resolved or an environment that cannot be read, because they cannot tell whether it uses
-the same `--db` or `<db>-passwd`.
+resolved, or arguments and environment that cannot be read, because they cannot tell whether it
+uses the same `--db` or `<db>-passwd`.
 
 ```bash
 # Profile pub/sub with samply (default tool, 30s)
@@ -582,17 +580,20 @@ mqdb dev profile --output profile.svg pubsub
 
 ### Dev Baseline (Benchmark Comparison)
 
-Save and compare benchmark baselines:
+`dev baseline save` and `dev baseline compare` print the `dev bench` command that writes or
+compares a baseline file under `.claude/benchmarks/baselines`, with the scenario's options; they
+run no benchmark themselves and refuse a scenario `dev bench` would refuse, or a name with a
+path separator:
 
 ```bash
-# Save a baseline
+# Print the command that saves a baseline
 mqdb dev baseline save v1.0 pubsub
 mqdb dev baseline save v1.0 db
 
 # List saved baselines
 mqdb dev baseline list
 
-# Compare current performance against a baseline
+# Print the command that compares against a baseline
 mqdb dev baseline compare v1.0 pubsub
 mqdb dev baseline compare v1.0 db
 ```
