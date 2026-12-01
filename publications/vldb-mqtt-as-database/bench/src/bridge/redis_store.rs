@@ -30,9 +30,7 @@ pub async fn insert_record(
     let json = serde_json::to_string(data)?;
 
     let mut pipe = redis::pipe();
-    pipe.atomic()
-        .set(&key, &json)
-        .sadd(&set_key, id);
+    pipe.atomic().set(&key, &json).sadd(&set_key, id);
     pipe.exec_async(&mut conn.clone()).await?;
     Ok(())
 }

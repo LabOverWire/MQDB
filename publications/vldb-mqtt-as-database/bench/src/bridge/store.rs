@@ -56,7 +56,12 @@ impl Store {
         }
     }
 
-    pub async fn insert_record(&self, id: &str, entity: &str, data: &Value) -> Result<(), BoxError> {
+    pub async fn insert_record(
+        &self,
+        id: &str,
+        entity: &str,
+        data: &Value,
+    ) -> Result<(), BoxError> {
         let registry = self.constraints().read().await;
         if let Some(uniques) = registry.unique_fields.get(entity) {
             for field_set in uniques {
@@ -65,7 +70,14 @@ impl Store {
         }
         if let Some(fks) = registry.foreign_keys.get(entity) {
             for fk in fks {
-                check_fk_target(self, &fk.target_entity, &fk.target_field, fk.child_field.as_str(), data).await?;
+                check_fk_target(
+                    self,
+                    &fk.target_entity,
+                    &fk.target_field,
+                    fk.child_field.as_str(),
+                    data,
+                )
+                .await?;
             }
         }
         drop(registry);
@@ -82,7 +94,12 @@ impl Store {
         }
     }
 
-    pub async fn update_record(&self, entity: &str, id: &str, data: &Value) -> Result<bool, BoxError> {
+    pub async fn update_record(
+        &self,
+        entity: &str,
+        id: &str,
+        data: &Value,
+    ) -> Result<bool, BoxError> {
         let registry = self.constraints().read().await;
         if let Some(uniques) = registry.unique_fields.get(entity) {
             for field_set in uniques {
@@ -144,7 +161,9 @@ impl Store {
         parent_id: &str,
     ) -> Result<Vec<(String, String)>, BoxError> {
         match self {
-            Self::Pg { pool, .. } => pg::find_children(pool, child_entity, child_field, parent_id).await,
+            Self::Pg { pool, .. } => {
+                pg::find_children(pool, child_entity, child_field, parent_id).await
+            }
             Self::Redis { conn, .. } => {
                 redis_store::find_children(conn, child_entity, child_field, parent_id).await
             }
@@ -158,7 +177,11 @@ impl Store {
         }
     }
 
-    pub async fn add_unique_constraint(&self, entity: &str, fields: &[String]) -> Result<(), BoxError> {
+    pub async fn add_unique_constraint(
+        &self,
+        entity: &str,
+        fields: &[String],
+    ) -> Result<(), BoxError> {
         let mut registry = self.constraints().write().await;
         registry
             .unique_fields
