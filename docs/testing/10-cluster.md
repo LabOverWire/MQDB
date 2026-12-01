@@ -530,8 +530,13 @@ repeats insert, get, update, list, delete on a fresh record. An error reply or a
 after 5 s counts as an error; the result shows completed and failed operations and the first
 error. A run where no operation succeeds exits non-zero. `dev bench pubsub --qos` takes 0, 1
 or 2 for both publishes and subscriptions, and a `--size` under 8 bytes is refused before an
-agent starts. A pub/sub run reports failed publishes and publishers that could not connect as
-errors, with the first one, and exits non-zero when nothing was published.
+agent starts, as is `--publishers 0`. A pub/sub run connects every publisher and subscriber,
+and subscribes the subscribers, before its timed window starts, so the duration and throughput
+cover only publishing; pub/sub baselines saved before this change included the publisher
+connect and a fixed 200 ms stop wait, so save them again before comparing. Publishers or
+subscribers that cannot connect or subscribe and failed publishes count as errors, with the
+first one shown; the run fails with `no publisher connected` when no publisher connected, and
+exits non-zero when nothing was published.
 
 > **Note:** `dev bench` uses higher defaults than standalone `bench`:
 > pub/sub defaults to 4 publishers/subscribers (vs 1), db defaults to 10000 operations
