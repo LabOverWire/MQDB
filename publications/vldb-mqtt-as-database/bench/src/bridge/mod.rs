@@ -215,35 +215,62 @@ mod tests {
         UPDATE_FILTER, constraint_entity, entity_and_id, entity_request,
     };
 
-    const FILTERS: [&str; 5] = [
-        HEALTH_FILTER,
-        CONSTRAINT_FILTER,
-        ENTITY_FILTER,
-        UPDATE_FILTER,
-        DELETE_FILTER,
+    const FILTERS: [(&str, &str); 5] = [
+        ("HEALTH_FILTER", HEALTH_FILTER),
+        ("CONSTRAINT_FILTER", CONSTRAINT_FILTER),
+        ("ENTITY_FILTER", ENTITY_FILTER),
+        ("UPDATE_FILTER", UPDATE_FILTER),
+        ("DELETE_FILTER", DELETE_FILTER),
     ];
 
     fn filters_overlap(first: &str, second: &str) -> bool {
-        first.split('/').count() == second.split('/').count()
-            && first
-                .split('/')
-                .zip(second.split('/'))
-                .all(|(a, b)| a == b || a == "+" || b == "+")
+        let mut first_levels = first.split('/');
+        let mut second_levels = second.split('/');
+        loop {
+            match (first_levels.next(), second_levels.next()) {
+                (Some("#"), _) | (_, Some("#")) | (None, None) => return true,
+                (Some(a), Some(b)) if a == b || a == "+" || b == "+" => {}
+                (None, Some(_)) | (Some(_), None) | (Some(_), Some(_)) => return false,
+            }
+        }
     }
 
     #[test]
     fn no_request_matches_two_bridge_subscriptions() {
-        for (at, first) in FILTERS.iter().enumerate() {
-            for second in &FILTERS[at + 1..] {
+        for (at, (first_name, first)) in FILTERS.iter().enumerate() {
+            for (second_name, second) in &FILTERS[at + 1..] {
                 assert!(
                     !filters_overlap(first, second),
-                    "{first} and {second} overlap"
+                    "{first_name} ({first}) and {second_name} ({second}) overlap"
                 );
             }
         }
         assert!(filters_overlap("$DB/+/create", "$DB/+/+"));
         assert!(filters_overlap("$DB/+/list", "$DB/users/+"));
+        assert!(filters_overlap("$DB/#", "$DB/+/+"));
+        assert!(filters_overlap("$DB/+/#", "$DB/+/+/update"));
+        assert!(filters_overlap("#", "$DB/_health"));
+        assert!(filters_overlap("$DB/+/+/#", "$DB/+/+"));
         assert!(!filters_overlap("$DB/+/+", "$DB/+/+/update"));
+        assert!(!filters_overlap("$DB/+/+/update", "$DB/+/+/delete"));
+    }
+
+    #[test]
+    fn every_subscription_uses_a_checked_filter() {
+        let needle = concat!(".subscribe", "(");
+        let source = include_str!("mod.rs");
+        let calls: Vec<&str> = source
+            .split(needle)
+            .skip(1)
+            .map(|call| call.split(',').next().unwrap_or_default().trim())
+            .collect();
+        assert_eq!(calls.len(), FILTERS.len(), "{calls:?}");
+        for call in calls {
+            assert!(
+                FILTERS.iter().any(|(name, _)| *name == call),
+                "subscription {call} is not in the overlap check"
+            );
+        }
     }
 
     #[test]
