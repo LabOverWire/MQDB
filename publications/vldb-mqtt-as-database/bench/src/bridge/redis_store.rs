@@ -107,13 +107,12 @@ async fn run_write_script(
 pub async fn ensure_unique_free(
     conn: &MultiplexedConnection,
     unique_keys: &[String],
-    id: &str,
 ) -> Result<(), BoxError> {
     if unique_keys.is_empty() {
         return Ok(());
     }
     let holders: Vec<Option<String>> = conn.clone().mget(unique_keys).await?;
-    if holders.iter().flatten().any(|holder| holder != id) {
+    if holders.iter().any(Option::is_some) {
         return Err("unique constraint violation".into());
     }
     Ok(())

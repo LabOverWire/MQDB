@@ -87,7 +87,7 @@ impl Store {
             }
             Self::Redis { conn, .. } => {
                 let keys = unique_keys(entity, &uniques, data);
-                redis_store::ensure_unique_free(conn, &keys, id).await?;
+                redis_store::ensure_unique_free(conn, &keys).await?;
                 check_fk_targets(self, &fks, data).await?;
                 redis_store::insert_record(conn, id, entity, data, &keys).await
             }
