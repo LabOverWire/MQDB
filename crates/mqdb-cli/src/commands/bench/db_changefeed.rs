@@ -248,6 +248,9 @@ pub(crate) async fn cmd_bench_db_changefeed(
     }
     tokio::time::sleep(DRAIN).await;
 
+    disconnect(&sub_client).await;
+    disconnect(&pub_client).await;
+
     let unanswered = feed.unanswered();
     if unanswered > 0 {
         feed.first_error.record(format!(
@@ -255,9 +258,6 @@ pub(crate) async fn cmd_bench_db_changefeed(
             DRAIN.as_secs()
         ));
     }
-
-    disconnect(&sub_client).await;
-    disconnect(&pub_client).await;
 
     print_results(&args, write_rate, duration_secs, unanswered, &feed)?;
 

@@ -14,6 +14,7 @@ use tokio::sync::{oneshot, watch};
 
 use super::common::{BenchDbArgs, DbOp, generate_record, wait_for_broker_ready};
 use super::db_async::cmd_bench_db_async;
+use super::reply::refuse_cleanup;
 use crate::cli_types::{ConnectionArgs, OutputFormat};
 use crate::common::connect_with_timeout;
 
@@ -691,6 +692,7 @@ pub(crate) async fn cmd_bench_db(args: BenchDbArgs) -> Result<(), Box<dyn std::e
     })?;
 
     if args.async_mode {
+        refuse_cleanup(&args, "--async")?;
         wait_for_broker_ready(&args.conn, 30).await?;
         return cmd_bench_db_async(&args, op).await;
     }

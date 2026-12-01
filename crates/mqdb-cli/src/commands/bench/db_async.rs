@@ -15,9 +15,7 @@ use crate::cli_types::OutputFormat;
 use crate::common::connect_with_timeout;
 
 use super::common::{BenchDbArgs, DbOp, generate_record};
-use super::reply::{
-    FirstError, as_f64, disconnect, parse_reply, percentile_of_sorted, refuse_cleanup, request,
-};
+use super::reply::{FirstError, as_f64, disconnect, parse_reply, percentile_of_sorted, request};
 
 const RAMP_INITIAL_RATE: u64 = 500;
 const RAMP_INITIAL_STEP_PERMILLE: u64 = 500;
@@ -412,7 +410,6 @@ pub(super) async fn cmd_bench_db_async(
     if op == DbOp::Mixed {
         return Err("Async mode does not support mixed operations".into());
     }
-    refuse_cleanup(args, "--async")?;
 
     let duration_secs = args.duration.unwrap_or(DEFAULT_DURATION_SECS);
     let qos = qos_level(args.qos);

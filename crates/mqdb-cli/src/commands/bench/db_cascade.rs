@@ -179,7 +179,10 @@ impl Cascade {
             .await
             .is_err()
         {
-            let remaining = watch.pending.lock().map_or(0, |set| set.len());
+            let remaining = watch
+                .pending
+                .lock()
+                .map_or(0, |mut set| std::mem::take(&mut *set).len());
             self.totals.events_missing.fetch_add(
                 u64::try_from(remaining).unwrap_or(u64::MAX),
                 Ordering::Relaxed,
