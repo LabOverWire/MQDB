@@ -569,7 +569,8 @@ mqdb dev profile --output profile.svg pubsub
 
 `dev baseline save` and `dev baseline compare` print the `dev bench` command that writes or
 compares a baseline file under `.claude/benchmarks/baselines`, with the scenario's options; they
-run no benchmark themselves and refuse a scenario `dev bench` would refuse:
+run no benchmark themselves and refuse a scenario `dev bench` would refuse, or a name with a
+path separator:
 
 ```bash
 # Print the command that saves a baseline

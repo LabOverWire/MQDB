@@ -77,8 +77,17 @@ fn shell_line(args: &[String]) -> String {
         .join(" ")
 }
 
-fn baseline_path(baselines_dir: &Path, scenario: &DevBenchScenario, name: &str) -> PathBuf {
-    baselines_dir.join(format!("{}_{name}.json", scenario_name(scenario)))
+fn baseline_path(
+    baselines_dir: &Path,
+    scenario: &DevBenchScenario,
+    name: &str,
+) -> Result<PathBuf, String> {
+    if name.is_empty() || name.contains(std::path::is_separator) {
+        return Err(format!(
+            "baseline name {name:?} must be a file name without path separators"
+        ));
+    }
+    Ok(baselines_dir.join(format!("{}_{name}.json", scenario_name(scenario))))
 }
 
 pub(crate) fn cmd_dev_baseline(
@@ -89,8 +98,8 @@ pub(crate) fn cmd_dev_baseline(
     match action {
         DevBaselineAction::Save { name, scenario } => {
             super::bench_run(&scenario)?;
+            let path = baseline_path(&baselines_dir, &scenario, &name)?;
             std::fs::create_dir_all(&baselines_dir)?;
-            let path = baseline_path(&baselines_dir, &scenario, &name);
 
             println!("To save baseline, first run benchmark with --output:");
             println!(
@@ -118,7 +127,7 @@ pub(crate) fn cmd_dev_baseline(
         }
         DevBaselineAction::Compare { name, scenario } => {
             super::bench_run(&scenario)?;
-            let path = baseline_path(&baselines_dir, &scenario, &name);
+            let path = baseline_path(&baselines_dir, &scenario, &name)?;
 
             if !path.exists() {
                 return Err(format!("Baseline not found: {}", path.display()).into());
@@ -165,7 +174,7 @@ mod tests {
     fn the_printed_bench_commands_run_the_same_benchmark() {
         let dir = Path::new(".claude/benchmarks/baselines");
         for scenario in scenarios() {
-            let path = baseline_path(dir, &scenario, "my v1");
+            let path = baseline_path(dir, &scenario, "my v1").expect("a plain name");
             for flag in ["--output", "--baseline"] {
                 let command = bench_command(flag, &path, &scenario);
                 let parsed = Cli::try_parse_from(&command);
@@ -231,6 +240,28 @@ mod tests {
             }
             (DevBenchScenario::Pubsub { .. }, DevBenchScenario::Db { .. })
             | (DevBenchScenario::Db { .. }, DevBenchScenario::Pubsub { .. }) => false,
+        }
+    }
+
+    #[test]
+    fn a_name_with_a_path_separator_gets_no_hint() {
+        for name in ["a/b", "../x", ""] {
+            for action in [
+                DevBaselineAction::Save {
+                    name: name.to_string(),
+                    scenario: scenarios()[1].clone(),
+                },
+                DevBaselineAction::Compare {
+                    name: name.to_string(),
+                    scenario: scenarios()[1].clone(),
+                },
+            ] {
+                let outcome = cmd_dev_baseline(action);
+                assert!(
+                    outcome.is_err_and(|e| e.to_string().contains("without path separators")),
+                    "{name:?}"
+                );
+            }
         }
     }
 
