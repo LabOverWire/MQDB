@@ -416,6 +416,7 @@ struct ClientPlan {
 struct StartGate {
     warmed_up: oneshot::Sender<()>,
     start: watch::Receiver<bool>,
+    measured: oneshot::Sender<()>,
 }
 
 async fn run_client(
@@ -460,6 +461,9 @@ async fn run_client(
             }
         }
     }
+    if gate.measured.send(()).is_err() {
+        tracing::debug!(client = plan.index, "nobody times the bench run");
+    }
     client.disconnect().await;
 }
 
@@ -472,7 +476,7 @@ async fn run_clients(
 ) -> Duration {
     let clients = u64::try_from(pools.len()).unwrap_or(u64::MAX);
     let (start_tx, start_rx) = watch::channel(false);
-    let (handles, warmups): (Vec<_>, Vec<_>) = (0..clients)
+    let (handles, phases): (Vec<_>, Vec<_>) = (0..clients)
         .zip(pools)
         .map(|(index, pool)| {
             let plan = ClientPlan {
@@ -481,9 +485,11 @@ async fn run_clients(
                 ops: ops_for_client(args.operations, clients, index),
             };
             let (warmed_up, warmup_done) = oneshot::channel();
+            let (measured, measured_done) = oneshot::channel();
             let gate = StartGate {
                 warmed_up,
                 start: start_rx.clone(),
+                measured,
             };
             let handle = tokio::spawn(run_client(
                 workload.with_pool(Arc::clone(pool)),
@@ -493,9 +499,10 @@ async fn run_clients(
                 Arc::clone(metrics),
                 gate,
             ));
-            (handle, warmup_done)
+            (handle, (warmup_done, measured_done))
         })
         .unzip();
+    let (warmups, measured): (Vec<_>, Vec<_>) = phases.into_iter().unzip();
     for warmup_done in warmups {
         if warmup_done.await.is_err() {
             tracing::debug!("a bench client has no measured phase");
@@ -503,12 +510,18 @@ async fn run_clients(
     }
     let started = Instant::now();
     start_tx.send_replace(true);
+    for measured_done in measured {
+        if measured_done.await.is_err() {
+            tracing::debug!("a bench client stopped before its measured phase ended");
+        }
+    }
+    let elapsed = started.elapsed();
     for handle in handles {
         if let Err(e) = handle.await {
             metrics.record_errors(1, format!("bench client failed: {e}"));
         }
     }
-    started.elapsed()
+    elapsed
 }
 
 struct Seeded {
@@ -729,7 +742,7 @@ pub(crate) async fn cmd_bench_db(args: BenchDbArgs) -> Result<(), Box<dyn std::e
     let elapsed = run_clients(&args, op, &workload, &pools, &metrics).await;
 
     let cleanup_failure = if args.cleanup {
-        println!("Cleaning up test entity...");
+        println!("Cleaning up the records left by the run...");
         match cleanup(&workload, &pools).await {
             Ok(report) => {
                 println!(
