@@ -385,6 +385,9 @@ async fn run_client(
     no_latency: bool,
     metrics: Arc<Metrics>,
 ) {
+    if plan.warmup + plan.ops == 0 {
+        return;
+    }
     let client = match SyncClient::connect(workload, format!("bench-db-{}", plan.index)).await {
         Ok(client) => client,
         Err(e) => {
