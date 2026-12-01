@@ -198,7 +198,11 @@ pub(crate) enum DevAction {
 pub(crate) enum DevBenchScenario {
     #[command(about = "Pub/sub throughput benchmark")]
     Pubsub {
-        #[arg(long, default_value = "4")]
+        #[arg(
+            long,
+            default_value = "4",
+            value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..)
+        )]
         publishers: usize,
         #[arg(long, default_value = "4")]
         subscribers: usize,

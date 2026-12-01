@@ -73,7 +73,7 @@ pub(crate) enum BenchAction {
         warmup: Option<u64>,
         #[arg(
             long,
-            help = "Delete the records left by the run after the benchmark (ignored by --async and the extended ops)"
+            help = "Delete the records left by the run after the benchmark (refused by --async, changefeed, unique and cascade)"
         )]
         cleanup: bool,
         #[arg(
