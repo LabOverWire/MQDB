@@ -230,6 +230,7 @@ async fn register_unique_constraint(args: &BenchDbArgs) -> Result<(), Box<dyn st
     connect_with_timeout(&client, &client_id, &args.conn).await?;
     let definition = json!({
         "type": "unique",
+        "name": format!("unique_{}_{UNIQUE_FIELD_NAME}", args.entity),
         "fields": [UNIQUE_FIELD_NAME],
     });
     let outcome = add_constraint(&client, &args.entity, &definition, ADMIN_TIMEOUT).await;

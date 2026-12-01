@@ -25,6 +25,8 @@ const DRAIN: Duration = Duration::from_secs(2);
 struct Feed {
     sent_ns: Mutex<HashMap<String, u64>>,
     awaiting_reply: Mutex<HashSet<String>>,
+    accepted: Mutex<HashSet<String>>,
+    delivered: Mutex<HashSet<String>>,
     latencies_ns: Mutex<Vec<u64>>,
     events_received: AtomicU64,
     writes_sent: AtomicU64,
@@ -61,6 +63,9 @@ impl Feed {
         if let Ok(mut latencies) = self.latencies_ns.lock() {
             latencies.push(recv_ns.saturating_sub(sent_ns));
         }
+        if let Ok(mut delivered) = self.delivered.lock() {
+            delivered.insert(id);
+        }
         self.events_received.fetch_add(1, Ordering::Relaxed);
     }
 
@@ -85,6 +90,9 @@ impl Feed {
         }
         match parse_reply(&msg.payload) {
             Ok(_) => {
+                if let Ok(mut accepted) = self.accepted.lock() {
+                    accepted.insert(id);
+                }
                 self.writes_ok.fetch_add(1, Ordering::Relaxed);
             }
             Err(e) => {
@@ -100,6 +108,13 @@ impl Feed {
         self.awaiting_reply.lock().map_or(0, |awaiting| {
             u64::try_from(awaiting.len()).unwrap_or(u64::MAX)
         })
+    }
+
+    fn accepted_without_event(&self) -> u64 {
+        let (Ok(accepted), Ok(delivered)) = (self.accepted.lock(), self.delivered.lock()) else {
+            return 0;
+        };
+        u64::try_from(accepted.difference(&delivered).count()).unwrap_or(u64::MAX)
     }
 
     fn count(counter: &AtomicU64) -> u64 {
@@ -269,7 +284,7 @@ fn print_results(
     let writes_ok_total = Feed::count(&feed.writes_ok);
     let write_errors_total = Feed::count(&feed.write_errors);
     let events_total = Feed::count(&feed.events_received);
-    let missing = writes_ok_total.saturating_sub(events_total);
+    let missing = feed.accepted_without_event();
     let first_error = feed.first_error.get();
     let [p50, p95, p99] = percentiles_us(&feed.latencies_ns);
 

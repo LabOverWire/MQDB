@@ -198,6 +198,9 @@ pub(crate) async fn cmd_bench_db_cascade(
     if runs == 0 {
         return Err("--runs must be at least 1".into());
     }
+    if children == 0 {
+        return Err("--children must be at least 1".into());
+    }
     wait_for_broker_ready(&args.conn, 30).await?;
 
     let parent_entity = format!("{}_parent", args.entity);

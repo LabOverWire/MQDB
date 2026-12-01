@@ -61,10 +61,13 @@ impl Responses {
             .rsplit('/')
             .next()
             .and_then(|s| s.parse::<u64>().ok());
-        if let Some(id) = corr_id
-            && let Some(sent_at) = self.sent_at.lock().ok().and_then(|mut s| s.remove(&id))
-            && let Ok(mut latencies) = self.latencies_ms.lock()
-        {
+        let Some(sent_at) =
+            corr_id.and_then(|id| self.sent_at.lock().ok().and_then(|mut s| s.remove(&id)))
+        else {
+            tracing::debug!(topic = %msg.topic, "skip a late, duplicate or unknown bench reply");
+            return;
+        };
+        if let Ok(mut latencies) = self.latencies_ms.lock() {
             latencies.push(sent_at.elapsed().as_secs_f64() * 1000.0);
         }
         self.replies.fetch_add(1, Ordering::Relaxed);

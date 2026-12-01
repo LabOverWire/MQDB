@@ -368,6 +368,33 @@ async fn extended_modes_refuse_cleanup() {
 }
 
 #[tokio::test]
+async fn cascade_refuses_runs_without_children() {
+    let agent = start_agent().await;
+
+    let (success, stdout, stderr) = run_bench(
+        agent.port,
+        &[
+            "--entity",
+            "no_children",
+            "--op",
+            "cascade",
+            "--children",
+            "0",
+            "--runs",
+            "1",
+        ],
+    )
+    .await;
+    assert!(!success, "--children 0 must be refused: {stdout}{stderr}");
+    assert!(
+        stderr.contains("--children must be at least 1"),
+        "{stdout}{stderr}"
+    );
+
+    agent.stop().await;
+}
+
+#[tokio::test]
 async fn async_and_changefeed_pass_when_writes_are_stored() {
     let agent = start_agent().await;
 

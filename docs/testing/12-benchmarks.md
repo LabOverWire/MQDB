@@ -81,8 +81,8 @@ database or entity instead. `--async`, `changefeed` and `unique` show the first 
 with the error of its first failed setup request.
 
 - `--async`: an operation succeeds only on an `ok` reply. Error replies, unreadable replies and
-  failed publishes count as `errors`; operations still without a reply 10 s after publishing
-  stops are reported as `unanswered`. `get`, `update` and `delete` first seed
+  failed publishes count as `errors`, and only the first reply to each request counts;
+  operations still without a reply 10 s after publishing stops are reported as `unanswered`. `get`, `update` and `delete` first seed
   `max(--seed, 1000)` records and stop when none of them was stored.
 - `unique`: registers a unique constraint on `bench_unique_field` and stops when that request
   gets no reply within 5 s or an error reply other than `409 constraint already exists`. A
@@ -94,15 +94,16 @@ with the error of its first failed setup request.
   `--concurrency` and `--attempts-per-client` must be at least 1.
 - `changefeed`: every write carries a response topic and correlation data. `writes_ok` counts
   `ok` replies; error replies and failed publishes count as `write_errors`; writes still without
-  a reply 2 s after the last write are `writes_unanswered`. `events_missing` is `writes_ok` minus
-  the change events received. `--write-rate` and `--duration` must be at least 1.
+  a reply 2 s after the last write are `writes_unanswered`. `events_missing` counts the writes
+  with an `ok` reply whose change event never arrived. `--write-rate` and `--duration` must be
+  at least 1.
 - `cascade`: registers a `parent_id` foreign key with `on_delete: cascade` from
   `<entity>_child` to `<entity>_parent` and stops when that request gets no reply within 5 s or
   an error reply other than `409 constraint already exists`. A setup create (5 s timeout) or
   parent delete (30 s timeout) that is rejected or unanswered stops the run with its error.
   Child delete events (operation `Delete` or `delete`) not received within 60 s after the parent
-  delete is answered are reported as `events_missing`, not as a failure. `--runs` must be at
-  least 1.
+  delete is answered are reported as `events_missing`, not as a failure. `--runs` and
+  `--children` must be at least 1.
 
 > **QoS Warning:** Async mode defaults to QoS 1 because QoS 0 causes connection resets at
 > ~5000 ops/s due to lack of flow control. QoS 1's PUBACK provides natural backpressure.
