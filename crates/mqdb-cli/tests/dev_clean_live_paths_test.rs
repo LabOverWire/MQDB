@@ -137,7 +137,10 @@ fn assert_clean_refused(prefix: &Path, kept: &Path) {
     let output_text = text(&output);
     assert!(!output.status.success(), "{output_text}");
     assert!(output_text.contains("still use"), "{output_text}");
-    assert!(kept.exists(), "dev clean removed {}", kept.display());
+    assert!(
+        kept.exists(),
+        "dev clean removed the passwd file a live node uses"
+    );
 }
 
 #[test]

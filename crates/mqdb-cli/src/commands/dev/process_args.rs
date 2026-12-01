@@ -96,7 +96,7 @@ fn from_procargs2(buffer: &[u8]) -> Option<ProcessArgs> {
     let mut fields = strings.split(|byte| *byte == 0);
     let args: Vec<Vec<u8>> = fields.by_ref().take(argc).map(<[u8]>::to_vec).collect();
     let environment = fields
-        .take_while(|entry| !entry.is_empty())
+        .filter(|entry| !entry.is_empty())
         .map(<[u8]>::to_vec)
         .collect();
     (args.len() == argc).then_some(ProcessArgs { args, environment })
@@ -229,7 +229,11 @@ mod tests {
             parsed,
             ProcessArgs {
                 args: fields(&[b"mqdb", b"cluster", b"start", b"--db=/x\\M-y"]),
-                environment: fields(&[b"MQDB_DB=/env", b"EMPTY="]),
+                environment: fields(&[
+                    b"MQDB_DB=/env",
+                    b"EMPTY=",
+                    b"executable_path=/usr/local/bin/mqdb"
+                ]),
             }
         );
         assert_eq!(parsed.flag_value("--db"), Some(&b"/x\\M-y"[..]));
@@ -253,6 +257,16 @@ mod tests {
         );
         assert_eq!(parsed.environment_value("MQDB_DB"), Some(&b"/live"[..]));
         assert!(parsed.is_node());
+    }
+
+    #[test]
+    fn procargs2_reads_variables_after_an_empty_environment_entry() {
+        let parsed = from_procargs2(&procargs2(
+            3,
+            b"/bin/mqd\0\0\0\0\0\0\0\0mqdb\0agent\0start\0\0MQDB_DB=/live\0\0\0executable_path=/bin/mqd\0",
+        ))
+        .expect("parsed");
+        assert_eq!(parsed.environment_value("MQDB_DB"), Some(&b"/live"[..]));
     }
 
     #[test]
