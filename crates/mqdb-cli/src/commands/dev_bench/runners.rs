@@ -8,6 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use mqtt5::QoS;
 use mqtt5::client::MqttClient;
 use mqtt5::types::SubscribeOptions;
+use tokio::task::JoinHandle;
 
 use super::DevBenchResult;
 use super::helpers::{BenchMetrics, chrono_timestamp};
@@ -54,83 +55,115 @@ fn sent_at(payload: &[u8]) -> Option<u64> {
         .map(u64::from_be_bytes)
 }
 
-async fn disconnect(client: &MqttClient, client_id: &str) {
-    if let Err(e) = client.disconnect().await {
-        tracing::debug!(client = client_id, error = %e, "dev bench disconnect failed");
+const STOP_GRACE: Duration = Duration::from_millis(200);
+
+struct Connected {
+    client: MqttClient,
+    client_id: String,
+}
+
+impl Connected {
+    async fn disconnect(self) {
+        if let Err(e) = self.client.disconnect().await {
+            tracing::debug!(client = %self.client_id, error = %e, "dev bench disconnect failed");
+        }
     }
 }
 
-async fn run_subscriber(
+async fn connect_client(conn: ConnectionArgs, client_id: String) -> Result<Connected, String> {
+    let client = MqttClient::new(&client_id);
+    match connect_with_timeout(&client, &client_id, &conn).await {
+        Ok(()) => Ok(Connected { client, client_id }),
+        Err(e) => Err(format!("{client_id}: connect: {e}")),
+    }
+}
+
+async fn connect_subscriber(
     conn: ConnectionArgs,
     sub_id: usize,
     qos: QoS,
     metrics: Arc<BenchMetrics>,
-    running: Arc<AtomicBool>,
-) {
-    let client_id = format!("dev-bench-sub-{sub_id}");
-    let client = MqttClient::new(&client_id);
-    if let Err(e) = connect_with_timeout(&client, &client_id, &conn).await {
-        tracing::warn!(client = %client_id, error = %e, "dev bench subscriber could not connect");
-        return;
-    }
-
+) -> Result<Connected, String> {
+    let connected = connect_client(conn, format!("dev-bench-sub-{sub_id}")).await?;
     let options = SubscribeOptions {
         qos,
         ..Default::default()
     };
-    let received = Arc::clone(&metrics);
-    let subscribed = client
+    let subscribed = connected
+        .client
         .subscribe_with_options(PUBSUB_TOPIC, options, move |msg| {
             if let Some(sent_ns) = sent_at(&msg.payload) {
                 let now = unix_nanos();
                 if now > sent_ns {
-                    received.record_latency(now - sent_ns);
+                    metrics.record_latency(now - sent_ns);
                 }
             }
-            received.messages_received.fetch_add(1, Ordering::Relaxed);
+            metrics.messages_received.fetch_add(1, Ordering::Relaxed);
         })
         .await;
-    if let Err(e) = subscribed {
-        tracing::warn!(client = %client_id, error = %e, "dev bench subscriber could not subscribe");
-        disconnect(&client, &client_id).await;
-        return;
+    match subscribed {
+        Ok(_) => Ok(connected),
+        Err(e) => {
+            let error = format!("{}: subscribe: {e}", connected.client_id);
+            connected.disconnect().await;
+            Err(error)
+        }
     }
+}
 
-    while running.load(Ordering::Relaxed) {
-        tokio::time::sleep(Duration::from_millis(100)).await;
+async fn connected_clients(
+    handles: Vec<JoinHandle<Result<Connected, String>>>,
+    metrics: &BenchMetrics,
+) -> Vec<Connected> {
+    let mut clients = Vec::with_capacity(handles.len());
+    for handle in handles {
+        match handle.await {
+            Ok(Ok(client)) => clients.push(client),
+            Ok(Err(e)) => {
+                tracing::warn!(error = %e, "dev bench client could not start");
+                metrics.record_error(e);
+            }
+            Err(e) => metrics.record_error(format!("dev bench client setup failed: {e}")),
+        }
     }
-    disconnect(&client, &client_id).await;
+    clients
 }
 
 async fn run_publisher(
-    conn: ConnectionArgs,
-    pub_id: usize,
+    publisher: Connected,
     size: usize,
     qos: QoS,
     metrics: Arc<BenchMetrics>,
     running: Arc<AtomicBool>,
 ) {
-    let client_id = format!("dev-bench-pub-{pub_id}");
-    let client = MqttClient::new(&client_id);
-    if let Err(e) = connect_with_timeout(&client, &client_id, &conn).await {
-        tracing::warn!(client = %client_id, error = %e, "dev bench publisher could not connect");
-        metrics.record_error(format!("{client_id}: connect: {e}"));
-        return;
-    }
-
     while running.load(Ordering::Relaxed) {
         let payload = stamped_payload(size, unix_nanos());
-        match client.publish_qos(PUBSUB_TOPIC, payload, qos).await {
+        match publisher
+            .client
+            .publish_qos(PUBSUB_TOPIC, payload, qos)
+            .await
+        {
             Ok(_) => {
                 metrics.messages_sent.fetch_add(1, Ordering::Relaxed);
             }
             Err(e) => {
-                tracing::debug!(client = %client_id, error = %e, "dev bench publish failed");
-                metrics.record_error(format!("{client_id}: publish: {e}"));
+                tracing::debug!(client = %publisher.client_id, error = %e, "dev bench publish failed");
+                metrics.record_error(format!("{}: publish: {e}", publisher.client_id));
             }
         }
     }
-    disconnect(&client, &client_id).await;
+    publisher.disconnect().await;
+}
+
+async fn stop_publishers(handles: Vec<JoinHandle<()>>) {
+    let deadline = tokio::time::Instant::now() + STOP_GRACE;
+    for mut handle in handles {
+        match tokio::time::timeout_at(deadline, &mut handle).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => tracing::debug!(error = %e, "dev bench publisher task failed"),
+            Err(_) => handle.abort(),
+        }
+    }
 }
 
 pub(super) async fn run_pubsub_benchmark(
@@ -155,24 +188,43 @@ pub(super) async fn run_pubsub_benchmark(
 
     let sub_handles: Vec<_> = (0..subscribers)
         .map(|sub_id| {
-            tokio::spawn(run_subscriber(
+            tokio::spawn(connect_subscriber(
                 conn.clone(),
                 sub_id,
                 qos,
                 Arc::clone(&metrics),
-                Arc::clone(&running),
             ))
         })
         .collect();
-
-    tokio::time::sleep(Duration::from_millis(500)).await;
-
-    let start_time = Instant::now();
     let pub_handles: Vec<_> = (0..publishers)
         .map(|pub_id| {
-            tokio::spawn(run_publisher(
+            tokio::spawn(connect_client(
                 conn.clone(),
-                pub_id,
+                format!("dev-bench-pub-{pub_id}"),
+            ))
+        })
+        .collect();
+    let subscribed = connected_clients(sub_handles, &metrics).await;
+    let connected = connected_clients(pub_handles, &metrics).await;
+
+    if connected.is_empty() {
+        for subscriber in subscribed {
+            subscriber.disconnect().await;
+        }
+        return Err(format!(
+            "no publisher connected ({} errors); first error: {}",
+            metrics.errors.load(Ordering::Relaxed),
+            metrics.first_error().as_deref().unwrap_or("none")
+        )
+        .into());
+    }
+
+    let start_time = Instant::now();
+    let pub_tasks: Vec<_> = connected
+        .into_iter()
+        .map(|publisher| {
+            tokio::spawn(run_publisher(
+                publisher,
                 size,
                 qos,
                 Arc::clone(&metrics),
@@ -182,15 +234,14 @@ pub(super) async fn run_pubsub_benchmark(
         .collect();
 
     tokio::time::sleep(Duration::from_secs(duration)).await;
-
     running.store(false, Ordering::Relaxed);
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    stop_publishers(pub_tasks).await;
+    let elapsed = start_time.elapsed();
 
-    for handle in pub_handles.iter().chain(&sub_handles) {
-        handle.abort();
+    for subscriber in subscribed {
+        subscriber.disconnect().await;
     }
 
-    let elapsed = start_time.elapsed();
     let sent = metrics.messages_sent.load(Ordering::Relaxed);
     let errors = metrics.errors.load(Ordering::Relaxed);
     let first_error = metrics.first_error();
