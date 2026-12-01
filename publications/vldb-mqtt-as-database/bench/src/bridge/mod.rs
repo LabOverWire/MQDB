@@ -9,34 +9,37 @@ use store::Store;
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 type Handler = Box<dyn Fn(Message) + Send + Sync>;
+type HandlerFactory = fn(&Bridge) -> Handler;
 
 const HEALTH_FILTER: &str = "$DB/_health";
 const CONSTRAINT_FILTER: &str = "$DB/_admin/constraint/+/add";
 const ENTITY_FILTER: &str = "$DB/+/+";
 const UPDATE_FILTER: &str = "$DB/+/+/update";
 const DELETE_FILTER: &str = "$DB/+/+/delete";
-const FILTERS: [&str; 5] = [
-    HEALTH_FILTER,
-    CONSTRAINT_FILTER,
-    ENTITY_FILTER,
-    UPDATE_FILTER,
-    DELETE_FILTER,
+const SUBSCRIPTIONS: [(&str, HandlerFactory); 5] = [
+    (HEALTH_FILTER, health_handler),
+    (CONSTRAINT_FILTER, constraint_handler),
+    (ENTITY_FILTER, entity_handler),
+    (UPDATE_FILTER, update_handler),
+    (DELETE_FILTER, delete_handler),
 ];
+
+struct Bridge {
+    client: MqttClient,
+    store: Store,
+}
 
 pub async fn run(broker: &str, store: Store) -> Result<(), BoxError> {
     let client = MqttClient::new("baseline-bridge");
     client.connect(broker).await?;
     tracing::info!("Connected to MQTT broker at {broker}");
 
-    let handlers: [Handler; 5] = [
-        health_handler(&client),
-        constraint_handler(&client, &store),
-        entity_handler(&client, &store),
-        update_handler(&client, &store),
-        delete_handler(&client, &store),
-    ];
-    for (filter, handler) in FILTERS.into_iter().zip(handlers) {
-        client.subscribe(filter, handler).await?;
+    let bridge = Bridge {
+        client: client.clone(),
+        store,
+    };
+    for (filter, handler) in SUBSCRIPTIONS {
+        client.subscribe(filter, handler(&bridge)).await?;
     }
 
     tracing::info!("Bridge ready");
@@ -49,8 +52,8 @@ pub async fn run(broker: &str, store: Store) -> Result<(), BoxError> {
     Ok(())
 }
 
-fn health_handler(client: &MqttClient) -> Handler {
-    let client_pub = client.clone();
+fn health_handler(bridge: &Bridge) -> Handler {
+    let client_pub = bridge.client.clone();
     Box::new(move |msg| {
         let Some(response_topic) = msg.properties.response_topic.clone() else {
             return;
@@ -63,9 +66,9 @@ fn health_handler(client: &MqttClient) -> Handler {
     })
 }
 
-fn constraint_handler(client: &MqttClient, store: &Store) -> Handler {
-    let client_pub = client.clone();
-    let store = store.clone();
+fn constraint_handler(bridge: &Bridge) -> Handler {
+    let client_pub = bridge.client.clone();
+    let store = bridge.store.clone();
     Box::new(move |msg| {
         let Some(response_topic) = msg.properties.response_topic.clone() else {
             return;
@@ -104,9 +107,9 @@ fn entity_request(topic: &str) -> Option<EntityRequest> {
     })
 }
 
-fn entity_handler(client: &MqttClient, store: &Store) -> Handler {
-    let client_pub = client.clone();
-    let store = store.clone();
+fn entity_handler(bridge: &Bridge) -> Handler {
+    let client_pub = bridge.client.clone();
+    let store = bridge.store.clone();
     Box::new(move |msg| {
         let Some(response_topic) = msg.properties.response_topic.clone() else {
             return;
@@ -134,9 +137,9 @@ fn entity_handler(client: &MqttClient, store: &Store) -> Handler {
     })
 }
 
-fn update_handler(client: &MqttClient, store: &Store) -> Handler {
-    let client_pub = client.clone();
-    let store = store.clone();
+fn update_handler(bridge: &Bridge) -> Handler {
+    let client_pub = bridge.client.clone();
+    let store = bridge.store.clone();
     Box::new(move |msg| {
         let Some(response_topic) = msg.properties.response_topic.clone() else {
             return;
@@ -154,9 +157,9 @@ fn update_handler(client: &MqttClient, store: &Store) -> Handler {
     })
 }
 
-fn delete_handler(client: &MqttClient, store: &Store) -> Handler {
-    let client_pub = client.clone();
-    let store = store.clone();
+fn delete_handler(bridge: &Bridge) -> Handler {
+    let client_pub = bridge.client.clone();
+    let store = bridge.store.clone();
     Box::new(move |msg| {
         let Some(response_topic) = msg.properties.response_topic.clone() else {
             return;
@@ -208,7 +211,7 @@ fn constraint_entity(topic: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{EntityRequest, FILTERS, constraint_entity, entity_and_id, entity_request};
+    use super::{EntityRequest, SUBSCRIPTIONS, constraint_entity, entity_and_id, entity_request};
 
     fn levels_overlap(first: &str, second: &str, depth: usize) -> bool {
         let starts_system = |level: &str| depth == 0 && level.starts_with('$');
@@ -236,8 +239,8 @@ mod tests {
 
     #[test]
     fn no_request_matches_two_bridge_subscriptions() {
-        for (at, first) in FILTERS.iter().enumerate() {
-            for second in &FILTERS[at + 1..] {
+        for (at, (first, _)) in SUBSCRIPTIONS.iter().enumerate() {
+            for (second, _) in &SUBSCRIPTIONS[at + 1..] {
                 assert!(
                     !filters_overlap(first, second),
                     "{first} and {second} overlap"
@@ -263,7 +266,7 @@ mod tests {
         assert_eq!(
             source.matches(needle).count(),
             1,
-            "the bridge must subscribe only in the FILTERS loop in run"
+            "the bridge must subscribe only in the SUBSCRIPTIONS loop in run"
         );
     }
 
