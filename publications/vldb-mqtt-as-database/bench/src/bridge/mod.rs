@@ -8,6 +8,12 @@ use store::Store;
 
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
+const HEALTH_FILTER: &str = "$DB/_health";
+const CONSTRAINT_FILTER: &str = "$DB/_admin/constraint/+/add";
+const ENTITY_FILTER: &str = "$DB/+/+";
+const UPDATE_FILTER: &str = "$DB/+/+/update";
+const DELETE_FILTER: &str = "$DB/+/+/delete";
+
 pub async fn run(broker: &str, store: Store) -> Result<(), BoxError> {
     let client = MqttClient::new("baseline-bridge");
     client.connect(broker).await?;
@@ -32,7 +38,7 @@ pub async fn run(broker: &str, store: Store) -> Result<(), BoxError> {
 async fn subscribe_health(client: &MqttClient) -> Result<(), BoxError> {
     let client_pub = client.clone();
     client
-        .subscribe("$DB/_health", move |msg| {
+        .subscribe(HEALTH_FILTER, move |msg| {
             let Some(response_topic) = msg.properties.response_topic.clone() else {
                 return;
             };
@@ -50,15 +56,13 @@ async fn subscribe_constraint(client: &MqttClient, store: &Store) -> Result<(), 
     let client_pub = client.clone();
     let store = store.clone();
     client
-        .subscribe("$DB/_admin/constraint/+/add", move |msg| {
+        .subscribe(CONSTRAINT_FILTER, move |msg| {
             let Some(response_topic) = msg.properties.response_topic.clone() else {
                 return;
             };
-            let parts: Vec<&str> = msg.topic.split('/').collect();
-            if parts.len() != 5 {
+            let Some(entity) = constraint_entity(&msg.topic) else {
                 return;
-            }
-            let entity = parts[3].to_string();
+            };
             let payload = msg.payload.clone();
             let cd = msg.properties.correlation_data.clone();
             let c = client_pub.clone();
@@ -96,7 +100,7 @@ async fn subscribe_entity_requests(client: &MqttClient, store: &Store) -> Result
     let client_pub = client.clone();
     let store = store.clone();
     client
-        .subscribe("$DB/+/+", move |msg| {
+        .subscribe(ENTITY_FILTER, move |msg| {
             let Some(response_topic) = msg.properties.response_topic.clone() else {
                 return;
             };
@@ -130,11 +134,11 @@ async fn subscribe_update(client: &MqttClient, store: &Store) -> Result<(), BoxE
     let client_pub = client.clone();
     let store = store.clone();
     client
-        .subscribe("$DB/+/+/update", move |msg| {
+        .subscribe(UPDATE_FILTER, move |msg| {
             let Some(response_topic) = msg.properties.response_topic.clone() else {
                 return;
             };
-            let Some((entity, id)) = parse_entity_id(&msg.topic, 4, 3, "update") else {
+            let Some((entity, id)) = entity_and_id(&msg.topic, "update") else {
                 return;
             };
             let payload = msg.payload.clone();
@@ -153,11 +157,11 @@ async fn subscribe_delete(client: &MqttClient, store: &Store) -> Result<(), BoxE
     let client_pub = client.clone();
     let store = store.clone();
     client
-        .subscribe("$DB/+/+/delete", move |msg| {
+        .subscribe(DELETE_FILTER, move |msg| {
             let Some(response_topic) = msg.properties.response_topic.clone() else {
                 return;
             };
-            let Some((entity, id)) = parse_entity_id(&msg.topic, 4, 3, "delete") else {
+            let Some((entity, id)) = entity_and_id(&msg.topic, "delete") else {
                 return;
             };
             let cd = msg.properties.correlation_data.clone();
@@ -171,23 +175,91 @@ async fn subscribe_delete(client: &MqttClient, store: &Store) -> Result<(), BoxE
     Ok(())
 }
 
-fn parse_entity_id(
-    topic: &str,
-    expected_len: usize,
-    suffix_idx: usize,
-    suffix: &str,
-) -> Option<(String, String)> {
-    let parts: Vec<&str> = topic.split('/').collect();
-    if parts.len() == expected_len && parts[0] == "$DB" && parts[suffix_idx] == suffix {
-        Some((parts[1].to_string(), parts[2].to_string()))
-    } else {
-        None
+fn entity_and_id(topic: &str, operation: &str) -> Option<(String, String)> {
+    let mut parts = topic.split('/');
+    match (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) {
+        (Some("$DB"), Some(entity), Some(id), Some(last), None) if last == operation => {
+            Some((entity.to_string(), id.to_string()))
+        }
+        _ => None,
+    }
+}
+
+fn constraint_entity(topic: &str) -> Option<String> {
+    let mut parts = topic.split('/');
+    match (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) {
+        (Some("$DB"), Some("_admin"), Some("constraint"), Some(entity), Some("add"), None) => {
+            Some(entity.to_string())
+        }
+        _ => None,
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{EntityRequest, entity_request};
+    use super::{
+        CONSTRAINT_FILTER, DELETE_FILTER, ENTITY_FILTER, EntityRequest, HEALTH_FILTER,
+        UPDATE_FILTER, constraint_entity, entity_and_id, entity_request,
+    };
+
+    const FILTERS: [&str; 5] = [
+        HEALTH_FILTER,
+        CONSTRAINT_FILTER,
+        ENTITY_FILTER,
+        UPDATE_FILTER,
+        DELETE_FILTER,
+    ];
+
+    fn filters_overlap(first: &str, second: &str) -> bool {
+        first.split('/').count() == second.split('/').count()
+            && first
+                .split('/')
+                .zip(second.split('/'))
+                .all(|(a, b)| a == b || a == "+" || b == "+")
+    }
+
+    #[test]
+    fn no_request_matches_two_bridge_subscriptions() {
+        for (at, first) in FILTERS.iter().enumerate() {
+            for second in &FILTERS[at + 1..] {
+                assert!(
+                    !filters_overlap(first, second),
+                    "{first} and {second} overlap"
+                );
+            }
+        }
+        assert!(filters_overlap("$DB/+/create", "$DB/+/+"));
+        assert!(filters_overlap("$DB/+/list", "$DB/users/+"));
+        assert!(!filters_overlap("$DB/+/+", "$DB/+/+/update"));
+    }
+
+    #[test]
+    fn update_delete_and_constraint_topics_are_parsed_exactly() {
+        assert_eq!(
+            entity_and_id("$DB/users/u1/update", "update"),
+            Some(("users".to_string(), "u1".to_string()))
+        );
+        assert_eq!(entity_and_id("$DB/users/u1/delete", "update"), None);
+        assert_eq!(entity_and_id("$DB/users/u1/update/x", "update"), None);
+        assert_eq!(
+            constraint_entity("$DB/_admin/constraint/users/add"),
+            Some("users".to_string())
+        );
+        assert_eq!(constraint_entity("$DB/_admin/constraint/users/drop"), None);
+    }
 
     #[test]
     fn each_entity_topic_maps_to_exactly_one_request() {
