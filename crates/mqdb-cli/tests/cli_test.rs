@@ -634,3 +634,153 @@ async fn test_cli_bench_db_counts_deletes_past_the_seeded_records_as_errors() {
 
     agent.stop().await;
 }
+
+#[tokio::test]
+async fn test_cli_bench_db_does_not_time_the_warmup() {
+    let agent = start_agent_background().await;
+
+    let launched = Instant::now();
+    let (success, stdout, stderr) = run_bench_db(
+        agent.port,
+        &[
+            "--entity",
+            "warmed",
+            "--op",
+            "list",
+            "--operations",
+            "10",
+            "--warmup",
+            "1000",
+            "--format",
+            "json",
+        ],
+    )
+    .await;
+    let wall = launched.elapsed().as_secs_f64();
+
+    assert!(success, "{stdout}{stderr}");
+    let result = bench_json(&stdout, &stderr);
+    assert_eq!(result["lists"], 10, "{stdout}");
+    assert_eq!(result["errors"], 0, "{stdout}");
+    let measured = result["duration_secs"].as_f64().expect("duration_secs");
+    assert!(
+        measured * 4.0 < wall,
+        "10 timed lists took {measured}s of a {wall}s run, so the 1000 warmup lists were timed: {stdout}"
+    );
+
+    agent.stop().await;
+}
+
+#[tokio::test]
+async fn test_cli_bench_db_mixed_clients_do_not_delete_each_others_records() {
+    let agent = start_agent_background().await;
+
+    let (success, stdout, stderr) = run_bench_db(
+        agent.port,
+        &[
+            "--entity",
+            "contended",
+            "--op",
+            "mixed",
+            "--operations",
+            "4000",
+            "--concurrency",
+            "16",
+            "--seed",
+            "20",
+            "--no-latency",
+            "--format",
+            "json",
+        ],
+    )
+    .await;
+
+    assert!(success, "{stdout}{stderr}");
+    let result = bench_json(&stdout, &stderr);
+    assert_eq!(result["errors"], 0, "{stdout}");
+    assert_eq!(result["total_ops"], 4000, "{stdout}");
+
+    agent.stop().await;
+}
+
+#[tokio::test]
+async fn test_cli_bench_db_warmup_deletes_leave_the_seeded_records() {
+    let agent = start_agent_background().await;
+
+    let (success, stdout, stderr) = run_bench_db(
+        agent.port,
+        &[
+            "--entity",
+            "warm_deletes",
+            "--op",
+            "delete",
+            "--seed",
+            "4",
+            "--warmup",
+            "6",
+            "--operations",
+            "8",
+            "--concurrency",
+            "3",
+            "--format",
+            "json",
+        ],
+    )
+    .await;
+
+    assert!(success, "{stdout}{stderr}");
+    let result = bench_json(&stdout, &stderr);
+    assert_eq!(result["deletes"], 4, "{stdout}");
+    assert_eq!(result["errors"], 4, "{stdout}");
+
+    agent.stop().await;
+}
+
+#[tokio::test]
+async fn test_cli_bench_db_cleanup_deletes_every_created_record() {
+    let agent = start_agent_background().await;
+
+    let (success, stdout, stderr) = run_bench_db(
+        agent.port,
+        &[
+            "--entity",
+            "cleaned",
+            "--op",
+            "insert",
+            "--operations",
+            "300",
+            "--concurrency",
+            "4",
+            "--cleanup",
+            "--format",
+            "json",
+        ],
+    )
+    .await;
+    assert!(success, "{stdout}{stderr}");
+
+    let (listed, list_out, list_err) = run_mqdb(&[
+        "list",
+        "cleaned",
+        "--limit",
+        "1000",
+        "--broker",
+        &format!("127.0.0.1:{}", agent.port),
+        "--format",
+        "json",
+    ])
+    .await;
+    assert!(listed, "{list_out}{list_err}");
+    let remaining = parse_json(&list_out, &list_err);
+    assert_eq!(
+        remaining["data"].as_array().map(Vec::len),
+        Some(0),
+        "{list_out}"
+    );
+    assert!(
+        stdout.contains("Cleanup deleted 300 of 300 records."),
+        "{stdout}{stderr}"
+    );
+
+    agent.stop().await;
+}

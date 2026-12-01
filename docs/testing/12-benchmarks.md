@@ -58,9 +58,9 @@ mqdb bench db \
 | `--concurrency` | Number of concurrent clients | `1` |
 | `--fields` | Fields per record | `5` |
 | `--field-size` | Size of each field value in bytes | `100` |
-| `--warmup` | Warmup operations before measuring | (none) |
-| `--cleanup` | Delete the records the benchmark created and did not delete itself (ignored by `--async` and the extended ops) | `false` |
-| `--seed` | Pre-populate N records; required for `get`, `update` and `delete` (for `delete`, seed `--operations` plus `--warmup`) | `0` |
+| `--warmup` | Warmup operations, split across the clients; timing starts after every client has finished its share (ignored by `--async` and the extended ops) | (none) |
+| `--cleanup` | After the run, delete every record still held: the seeded and inserted records the run did not delete and the records whose delete failed. Each delete waits for its reply; failures are reported with a count and the first error, and the run exits non-zero only when no cleanup delete succeeds (ignored by `--async` and the extended ops) | `false` |
+| `--seed` | Pre-populate N records for the measured run; required for `get`, `update` and `delete`. With `delete`, `--warmup` extra records are seeded for the warmup deletes, so seed `--operations` to have a record for every measured delete | `0` |
 | `--no-latency` | Disable latency tracking for pure throughput | `false` |
 | `--async` | Use pipelined mode (fire all ops, collect responses) | `false` |
 | `--qos` | MQTT QoS level for async mode | `1` |
@@ -76,8 +76,10 @@ mqdb bench db \
 after seeding when none of the seeded records was stored. An operation counts as completed only
 on an `ok` reply. An error reply, an unreadable reply, no reply within 5 s, and a `get`,
 `update` or `delete` with no stored record left to act on count as errors; `delete` removes
-each seeded record once, and warmup deletes take from the same records, so measured deletes
-beyond `--seed` minus `--warmup` are errors. The result shows the first
+each seeded record once and seeds `--warmup` extra records for the warmup deletes, so measured
+deletes beyond `--seed` are errors. In `mixed`, each client acts only on its own share of the
+seeded records and on the records it inserted, so one client never deletes a record another
+client is reading or updating. The result shows the first
 error (`first_error` in JSON). A run where no operation succeeds exits non-zero. These rules do
 not cover `--async`, `changefeed`, `unique` or `cascade`.
 

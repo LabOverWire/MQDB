@@ -10,6 +10,7 @@ use mqdb_core::Response;
 use mqtt5::client::MqttClient;
 use mqtt5::types::{Message, PublishOptions, PublishProperties};
 use serde_json::{Value, json};
+use tokio::sync::{oneshot, watch};
 
 use super::common::{BenchDbArgs, DbOp, generate_record, wait_for_broker_ready};
 use super::db_async::cmd_bench_db_async;
@@ -197,6 +198,9 @@ impl Metrics {
     }
 
     fn record_errors(&self, count: u64, error: String) {
+        if count == 0 {
+            return;
+        }
         self.errors.fetch_add(count, Ordering::Relaxed);
         if let Ok(mut first) = self.first_error.lock() {
             first.get_or_insert(error);
@@ -232,26 +236,50 @@ impl Metrics {
     }
 }
 
+type IdPool = Arc<Mutex<Vec<String>>>;
+
+fn locked<T>(pool: &IdPool, f: impl FnOnce(&mut Vec<String>) -> T) -> Result<T, String> {
+    pool.lock()
+        .map(|mut ids| f(&mut ids))
+        .map_err(|e| format!("stored record ids: {e}"))
+}
+
+fn new_pool(ids: Vec<String>) -> IdPool {
+    Arc::new(Mutex::new(ids))
+}
+
+fn client_pools(op: DbOp, clients: u64, seeded: Vec<String>) -> Vec<IdPool> {
+    if op != DbOp::Mixed {
+        let shared = new_pool(seeded);
+        return (0..clients).map(|_| Arc::clone(&shared)).collect();
+    }
+    let total = u64::try_from(seeded.len()).unwrap_or(u64::MAX);
+    let mut seeded = seeded.into_iter();
+    (0..clients)
+        .map(|client| {
+            let share = usize::try_from(ops_for_client(total, clients, client)).unwrap_or(0);
+            new_pool(seeded.by_ref().take(share).collect())
+        })
+        .collect()
+}
+
 #[derive(Clone)]
 struct Workload {
     conn: ConnectionArgs,
     entity: String,
     fields: usize,
     field_size: usize,
-    ids: Arc<Mutex<Vec<String>>>,
+    ids: IdPool,
+    undeleted: IdPool,
     next_record: Arc<AtomicU64>,
 }
 
 impl Workload {
-    fn with_ids<T>(&self, f: impl FnOnce(&mut Vec<String>) -> T) -> Result<T, String> {
-        self.ids
-            .lock()
-            .map(|mut ids| f(&mut ids))
-            .map_err(|e| format!("stored record ids: {e}"))
-    }
-
-    fn stored(&self) -> usize {
-        self.with_ids(|ids| ids.len()).unwrap_or(0)
+    fn with_pool(&self, ids: IdPool) -> Self {
+        Self {
+            ids,
+            ..self.clone()
+        }
     }
 
     fn next_record(&self) -> Value {
@@ -261,8 +289,8 @@ impl Workload {
 
     fn target(&self, step: Step, i: u64) -> Result<String, String> {
         let id = match step {
-            Step::Delete => self.with_ids(Vec::pop)?,
-            _ => self.with_ids(|ids| pick(ids, i))?,
+            Step::Delete => locked(&self.ids, Vec::pop)?,
+            _ => locked(&self.ids, |ids| pick(ids, i))?,
         };
         id.ok_or_else(|| format!("no stored record to {}", step.as_str()))
     }
@@ -325,6 +353,11 @@ impl SyncClient {
         }
     }
 
+    async fn delete(&self, id: &str) -> Result<(), String> {
+        let topic = format!("$DB/{}/{id}/delete", self.workload.entity);
+        self.request(&topic, &json!({})).await.map(drop)
+    }
+
     async fn run_step(&self, step: Step, i: u64) -> Result<(), String> {
         let entity = &self.workload.entity;
         match step {
@@ -332,7 +365,7 @@ impl SyncClient {
                 let topic = format!("$DB/{entity}/create");
                 let data = self.request(&topic, &self.workload.next_record()).await?;
                 if let Some(id) = data.get("id").and_then(Value::as_str) {
-                    self.workload.with_ids(|ids| ids.push(id.to_string()))?;
+                    locked(&self.workload.ids, |ids| ids.push(id.to_string()))?;
                 }
                 Ok(())
             }
@@ -351,9 +384,11 @@ impl SyncClient {
             }
             Step::Delete => {
                 let id = self.workload.target(step, i)?;
-                self.request(&format!("$DB/{entity}/{id}/delete"), &json!({}))
-                    .await
-                    .map(drop)
+                let outcome = self.delete(&id).await;
+                if outcome.is_err() {
+                    locked(&self.workload.undeleted, |ids| ids.push(id))?;
+                }
+                outcome
             }
             Step::List => self
                 .request(&format!("$DB/{entity}/list"), &json!({"limit": 10}))
@@ -378,12 +413,18 @@ struct ClientPlan {
     ops: u64,
 }
 
+struct StartGate {
+    warmed_up: oneshot::Sender<()>,
+    start: watch::Receiver<bool>,
+}
+
 async fn run_client(
     workload: Workload,
     plan: ClientPlan,
     op: DbOp,
     no_latency: bool,
     metrics: Arc<Metrics>,
+    gate: StartGate,
 ) {
     if plan.warmup + plan.ops == 0 {
         return;
@@ -396,17 +437,22 @@ async fn run_client(
             return;
         }
     };
-    for i in 0..plan.warmup + plan.ops {
+    for i in 0..plan.warmup {
+        if let Err(e) = client.run_step(step(op, i), i).await {
+            tracing::debug!(error = %e, "bench warmup operation failed");
+        }
+    }
+    if gate.warmed_up.send(()).is_err() {
+        tracing::debug!(client = plan.index, "nobody waits for the bench warmup");
+    }
+    let mut start = gate.start;
+    if let Err(e) = start.wait_for(|started| *started).await {
+        tracing::debug!(client = plan.index, error = %e, "bench start signal lost");
+    }
+    for i in plan.warmup..plan.warmup + plan.ops {
         let current = step(op, i);
         let started = (!no_latency).then(Instant::now);
-        let outcome = client.run_step(current, i).await;
-        if i < plan.warmup {
-            if let Err(e) = outcome {
-                tracing::debug!(error = %e, "bench warmup operation failed");
-            }
-            continue;
-        }
-        match outcome {
+        match client.run_step(current, i).await {
             Ok(()) => metrics.record_success(current, started.map(elapsed_ns)),
             Err(e) => {
                 tracing::debug!(error = %e, "bench operation failed");
@@ -417,36 +463,69 @@ async fn run_client(
     client.disconnect().await;
 }
 
-async fn run_clients(args: &BenchDbArgs, op: DbOp, workload: &Workload, metrics: &Arc<Metrics>) {
-    let clients = u64::try_from(args.concurrency).unwrap_or(u64::MAX);
-    let handles: Vec<_> = (0..clients)
-        .map(|index| {
+async fn run_clients(
+    args: &BenchDbArgs,
+    op: DbOp,
+    workload: &Workload,
+    pools: &[IdPool],
+    metrics: &Arc<Metrics>,
+) -> Duration {
+    let clients = u64::try_from(pools.len()).unwrap_or(u64::MAX);
+    let (start_tx, start_rx) = watch::channel(false);
+    let (handles, warmups): (Vec<_>, Vec<_>) = (0..clients)
+        .zip(pools)
+        .map(|(index, pool)| {
             let plan = ClientPlan {
                 index,
                 warmup: ops_for_client(args.warmup, clients, index),
                 ops: ops_for_client(args.operations, clients, index),
             };
-            tokio::spawn(run_client(
-                workload.clone(),
+            let (warmed_up, warmup_done) = oneshot::channel();
+            let gate = StartGate {
+                warmed_up,
+                start: start_rx.clone(),
+            };
+            let handle = tokio::spawn(run_client(
+                workload.with_pool(Arc::clone(pool)),
                 plan,
                 op,
                 args.no_latency,
                 Arc::clone(metrics),
-            ))
+                gate,
+            ));
+            (handle, warmup_done)
         })
-        .collect();
+        .unzip();
+    for warmup_done in warmups {
+        if warmup_done.await.is_err() {
+            tracing::debug!("a bench client has no measured phase");
+        }
+    }
+    let started = Instant::now();
+    start_tx.send_replace(true);
     for handle in handles {
         if let Err(e) = handle.await {
             metrics.record_errors(1, format!("bench client failed: {e}"));
         }
     }
+    started.elapsed()
 }
 
-async fn seed(seed: u64, workload: &Workload) -> Result<Option<String>, String> {
-    println!("Seeding {seed} records...");
-    let client = SyncClient::connect(workload.clone(), "bench-db-seeder".to_string()).await?;
+struct Seeded {
+    ids: Vec<String>,
+    first_error: Option<String>,
+}
+
+async fn seed(count: u64, workload: &Workload) -> Result<Seeded, String> {
+    println!("Seeding {count} records...");
+    let pool = new_pool(Vec::new());
+    let client = SyncClient::connect(
+        workload.with_pool(Arc::clone(&pool)),
+        "bench-db-seeder".to_string(),
+    )
+    .await?;
     let mut first_error = None;
-    for i in 0..seed {
+    for i in 0..count {
         if let Err(e) = client.run_step(Step::Insert, i).await {
             first_error.get_or_insert(e);
         }
@@ -455,36 +534,52 @@ async fn seed(seed: u64, workload: &Workload) -> Result<Option<String>, String> 
         }
     }
     client.disconnect().await;
-    println!(
-        "Seeding complete. {} of {seed} records ready.",
-        workload.stored()
-    );
+    let ids = locked(&pool, std::mem::take)?;
+    println!("Seeding complete. {} of {count} records ready.", ids.len());
     if let Some(e) = &first_error {
         eprintln!("First seeding error: {e}");
     }
-    Ok(first_error)
+    Ok(Seeded { ids, first_error })
 }
 
-async fn cleanup(workload: &Workload) {
-    let ids = workload.with_ids(std::mem::take).unwrap_or_default();
+struct CleanupReport {
+    attempted: usize,
+    deleted: usize,
+    first_error: Option<String>,
+}
+
+async fn cleanup(workload: &Workload, pools: &[IdPool]) -> Result<CleanupReport, String> {
+    let mut ids = locked(&workload.undeleted, std::mem::take)?;
+    for pool in pools {
+        ids.extend(locked(pool, std::mem::take)?);
+    }
+    let mut report = CleanupReport {
+        attempted: ids.len(),
+        deleted: 0,
+        first_error: None,
+    };
     if ids.is_empty() {
-        return;
+        return Ok(report);
     }
-    let cleanup_id = "bench-cleanup".to_string();
-    let client = MqttClient::new(cleanup_id.clone());
-    if let Err(e) = connect_with_timeout(&client, &cleanup_id, &workload.conn).await {
-        tracing::warn!(error = %e, "connect for cleanup failed");
-        return;
-    }
+    let client = SyncClient::connect(workload.clone(), "bench-db-cleanup".to_string()).await?;
     for id in &ids {
-        let topic = format!("$DB/{}/{id}/delete", workload.entity);
-        if let Err(e) = client.publish(&topic, b"{}".to_vec()).await {
-            tracing::warn!(topic, error = %e, "cleanup delete failed");
+        match client.delete(id).await {
+            Ok(()) => report.deleted += 1,
+            Err(e) => {
+                tracing::debug!(error = %e, "cleanup delete failed");
+                report.first_error.get_or_insert(e);
+            }
         }
     }
-    if let Err(e) = client.disconnect().await {
-        tracing::debug!(error = %e, "cleanup disconnect failed");
+    client.disconnect().await;
+    if report.deleted == 0 {
+        return Err(format!(
+            "deleted none of {} records; first error: {}",
+            report.attempted,
+            report.first_error.as_deref().unwrap_or("none")
+        ));
     }
+    Ok(report)
 }
 
 fn refuse_unrunnable(args: &BenchDbArgs, op: DbOp) -> Result<(), String> {
@@ -607,32 +702,56 @@ pub(crate) async fn cmd_bench_db(args: BenchDbArgs) -> Result<(), Box<dyn std::e
         entity: args.entity.clone(),
         fields: args.fields,
         field_size: args.field_size,
-        ids: Arc::new(Mutex::new(Vec::new())),
+        ids: new_pool(Vec::new()),
+        undeleted: new_pool(Vec::new()),
         next_record: Arc::new(AtomicU64::new(0)),
     };
 
-    if args.seed > 0 {
-        let seed_error = seed(args.seed, &workload).await?;
-        if op.needs_existing_records() && workload.stored() == 0 {
+    let seed_count = records_to_seed(&args, op);
+    let seeded = if seed_count > 0 {
+        let seeded = seed(seed_count, &workload).await?;
+        if op.needs_existing_records() && seeded.ids.is_empty() {
             return Err(format!(
-                "seeding stored none of the {} records, so --op {} has nothing to act on; first error: {}",
-                args.seed,
+                "seeding stored none of the {seed_count} records, so --op {} has nothing to act on; first error: {}",
                 op.as_str(),
-                seed_error.as_deref().unwrap_or("none")
+                seeded.first_error.as_deref().unwrap_or("none")
             )
             .into());
         }
-    }
+        seeded.ids
+    } else {
+        Vec::new()
+    };
 
+    let clients = u64::try_from(args.concurrency).unwrap_or(u64::MAX);
+    let pools = client_pools(op, clients, seeded);
     let metrics = Arc::new(Metrics::default());
-    let started = Instant::now();
-    run_clients(&args, op, &workload, &metrics).await;
-    let elapsed = started.elapsed();
+    let elapsed = run_clients(&args, op, &workload, &pools, &metrics).await;
 
-    if args.cleanup {
+    let cleanup_failure = if args.cleanup {
         println!("Cleaning up test entity...");
-        cleanup(&workload).await;
-    }
+        match cleanup(&workload, &pools).await {
+            Ok(report) => {
+                println!(
+                    "Cleanup deleted {} of {} records.",
+                    report.deleted, report.attempted
+                );
+                if let Some(e) = report.first_error {
+                    eprintln!(
+                        "Cleanup failed for {} records; first error: {e}",
+                        report.attempted - report.deleted
+                    );
+                }
+                None
+            }
+            Err(e) => {
+                eprintln!("Cleanup failed: {e}");
+                Some(e)
+            }
+        }
+    } else {
+        None
+    };
 
     print_results(&args, &metrics, elapsed)?;
 
@@ -645,12 +764,27 @@ pub(crate) async fn cmd_bench_db(args: BenchDbArgs) -> Result<(), Box<dyn std::e
         )
         .into());
     }
+    if let Some(e) = cleanup_failure {
+        return Err(format!("cleanup failed: {e}").into());
+    }
     Ok(())
+}
+
+fn records_to_seed(args: &BenchDbArgs, op: DbOp) -> u64 {
+    match op {
+        DbOp::Delete => args.seed.saturating_add(args.warmup),
+        _ => args.seed,
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{DbOp, Metrics, Step, correlation_id, ops_for_client, pick, reply_data, step};
+    use std::sync::Arc;
+
+    use super::{
+        DbOp, Metrics, Step, client_pools, correlation_id, locked, ops_for_client, pick,
+        reply_data, step,
+    };
 
     #[test]
     fn error_and_unreadable_replies_are_failures() {
@@ -714,5 +848,47 @@ mod tests {
         assert_eq!(metrics.errors(), 3);
         assert_eq!(metrics.total(), 1);
         assert_eq!(metrics.percentile_us(50), 4);
+    }
+
+    #[test]
+    fn errors_with_no_count_leave_no_first_error() {
+        let metrics = Metrics::default();
+        metrics.record_errors(0, "idle client failed".to_string());
+        assert_eq!(metrics.errors(), 0);
+        assert_eq!(metrics.first_error(), None);
+    }
+
+    #[test]
+    fn mixed_clients_never_share_a_record() {
+        let seeded: Vec<String> = (0..7).map(|i| format!("r{i}")).collect();
+        let pools = client_pools(DbOp::Mixed, 3, seeded);
+        assert_eq!(pools.len(), 3);
+        let shares: Vec<Vec<String>> = pools
+            .iter()
+            .map(|pool| locked(pool, |ids| ids.clone()).expect("pool"))
+            .collect();
+        assert_eq!(
+            shares,
+            [
+                vec!["r0".to_string(), "r1".to_string(), "r2".to_string()],
+                vec!["r3".to_string(), "r4".to_string()],
+                vec!["r5".to_string(), "r6".to_string()],
+            ]
+        );
+        locked(&pools[0], |ids| ids.push("own".to_string())).expect("pool");
+        assert!(
+            pools
+                .iter()
+                .skip(1)
+                .all(|pool| !Arc::ptr_eq(pool, &pools[0]))
+        );
+        assert_eq!(locked(&pools[1], |ids| ids.len()).expect("pool"), 2);
+    }
+
+    #[test]
+    fn single_op_clients_share_one_pool() {
+        let pools = client_pools(DbOp::Delete, 3, vec!["a".to_string(), "b".to_string()]);
+        assert!(pools.iter().all(|pool| Arc::ptr_eq(pool, &pools[0])));
+        assert_eq!(locked(&pools[2], |ids| ids.len()).expect("pool"), 2);
     }
 }
