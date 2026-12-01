@@ -39,13 +39,13 @@ return 'ok'
 ";
 
 const UPDATE_SCRIPT: &str = r"
-if redis.call('EXISTS', KEYS[1]) == 0 then return 'missing' end
 local kept = {}
 for i = 4, #KEYS do
     local holder = redis.call('GET', KEYS[i])
     if holder and holder ~= ARGV[1] then return 'conflict' end
     kept[KEYS[i]] = true
 end
+if redis.call('EXISTS', KEYS[1]) == 0 then return 'missing' end
 for _, key in ipairs(redis.call('SMEMBERS', KEYS[3])) do
     if not kept[key] then
         if redis.call('GET', key) == ARGV[1] then redis.call('DEL', key) end
@@ -102,6 +102,21 @@ async fn run_write_script(
     invocation.key(keys).arg(args);
     let status: String = invocation.invoke_async(&mut conn.clone()).await?;
     write_outcome(&status)
+}
+
+pub async fn ensure_unique_free(
+    conn: &MultiplexedConnection,
+    unique_keys: &[String],
+    id: &str,
+) -> Result<(), BoxError> {
+    if unique_keys.is_empty() {
+        return Ok(());
+    }
+    let holders: Vec<Option<String>> = conn.clone().mget(unique_keys).await?;
+    if holders.iter().flatten().any(|holder| holder != id) {
+        return Err("unique constraint violation".into());
+    }
+    Ok(())
 }
 
 pub async fn insert_record(
