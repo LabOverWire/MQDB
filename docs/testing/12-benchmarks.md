@@ -59,7 +59,7 @@ mqdb bench db \
 | `--fields` | Fields per record | `5` |
 | `--field-size` | Size of each field value in bytes | `100` |
 | `--warmup` | Warmup operations, split across the clients; timing starts after every client has connected, subscribed and finished its share, so client setup and warmup are not in the duration (ignored by `--async` and the extended ops) | (none) |
-| `--cleanup` | After the run, delete every record still held: the seeded and inserted records the run did not delete and the records whose delete failed. Each delete waits for its reply; failures are reported with a count and the first error, and the run exits non-zero only when no cleanup delete succeeds (ignored by `--async` and the extended ops) | `false` |
+| `--cleanup` | After the run, delete every record still held: the seeded and inserted records the run did not delete and the records whose delete failed. Each delete waits for its reply; failures are reported with a count and the first error, and the run exits non-zero only when no cleanup delete succeeds (refused by `--async`, `changefeed`, `unique` and `cascade`) | `false` |
 | `--seed` | Pre-populate N records for the measured run; required for `get`, `update` and `delete`. With `delete`, `--warmup` extra records are seeded for the warmup deletes, so seed `--operations` to have a record for every measured delete | `0` |
 | `--no-latency` | Disable latency tracking for pure throughput | `false` |
 | `--async` | Use pipelined mode (fire all ops, collect responses) | `false` |
@@ -86,6 +86,39 @@ not cover `--async`, `changefeed`, `unique` or `cascade`.
 > **Extended ops:** `changefeed` measures live event-delivery latency (drives writes with `--write-rate`
 > for `--duration`); `unique` stress-tests unique-constraint contention (`--attempts-per-client`);
 > `cascade` measures cascade-delete fan-out (`--children` per parent over `--runs` iterations).
+
+`--async`, `changefeed`, `unique` and `cascade` refuse `--cleanup`; run them against a fresh
+database or entity instead. `--async`, `changefeed` and `unique` show the first error they saw
+(`first_error` in JSON) and exit non-zero when no operation or write succeeded; `cascade` stops
+with the error of its first failed setup request.
+
+- `--async`: an operation succeeds only on an `ok` reply. Error replies, unreadable replies and
+  failed publishes count as `errors`, and only the first reply to each request counts. Latency
+  percentiles cover `ok` replies only, and the first error names the request topic. Operations
+  still without a reply 10 s after publishing stops are reported as `unanswered`. `get`,
+  `update` and `delete` first seed `max(--seed, 1000)` records and stop when none of them was
+  stored.
+- `unique`: registers a unique constraint on `bench_unique_field` and stops when that request
+  gets no reply within 5 s or an error reply other than `409 constraint already exists`. A
+  create counts as a conflict only when the error message starts with `unique constraint
+  violation` (MQDB answers it with `409`, the paper's baseline bridge with `500`). Any
+  other error reply, no reply within 10 s, or a failed subscribe or publish counts as an error,
+  and a client that cannot connect counts all of its attempts as errors. A rerun on an entity
+  that already holds the contested value has no successful create and exits non-zero.
+  `--concurrency` and `--attempts-per-client` must be at least 1.
+- `changefeed`: every write carries a response topic and correlation data. `writes_ok` counts
+  `ok` replies; error replies and failed publishes count as `write_errors`; writes still without
+  a reply 2 s after the last write are `writes_unanswered`. These three add up to
+  `writes_planned`; `writes_sent` leaves out failed publishes. `events_missing` counts the
+  writes with an `ok` reply whose change event never arrived. `--write-rate` and `--duration`
+  must be at least 1.
+- `cascade`: registers a `parent_id` foreign key with `on_delete: cascade` from
+  `<entity>_child` to `<entity>_parent` and stops when that request gets no reply within 5 s or
+  an error reply other than `409 constraint already exists`. A setup create (5 s timeout) or
+  parent delete (30 s timeout) that is rejected or unanswered stops the run with its error.
+  Child delete events (operation `Delete` or `delete`) not received within 60 s after the parent
+  delete is answered are reported as `events_missing`, not as a failure. `--runs` and
+  `--children` must be at least 1.
 
 > **QoS Warning:** Async mode defaults to QoS 1 because QoS 0 causes connection resets at
 > ~5000 ops/s due to lack of flow control. QoS 1's PUBACK provides natural backpressure.
