@@ -134,3 +134,22 @@ fn a_connect_slower_than_the_duration_still_publishes() {
         "messages must be published: {text}"
     );
 }
+
+#[test]
+fn a_run_without_publishers_is_refused_before_an_agent_starts() {
+    let dir = TempDir::new().expect("temp dir");
+    let output = mqdb()
+        .args(["dev", "bench", "--db"])
+        .arg(dir.path().join("bench"))
+        .args(["pubsub", "--publishers", "0"])
+        .output()
+        .expect("run mqdb dev bench");
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!output.status.success(), "{text}");
+    assert!(text.contains("--publishers"), "{text}");
+    assert!(!text.contains("Agent started"), "{text}");
+}
