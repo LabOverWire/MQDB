@@ -93,9 +93,11 @@ database or entity instead. `--async`, `changefeed` and `unique` show the first 
 with the error of its first failed setup request.
 
 - `--async`: an operation succeeds only on an `ok` reply. Error replies, unreadable replies and
-  failed publishes count as `errors`, and only the first reply to each request counts;
-  operations still without a reply 10 s after publishing stops are reported as `unanswered`. `get`, `update` and `delete` first seed
-  `max(--seed, 1000)` records and stop when none of them was stored.
+  failed publishes count as `errors`, and only the first reply to each request counts. Latency
+  percentiles cover `ok` replies only, and the first error names the request topic. Operations
+  still without a reply 10 s after publishing stops are reported as `unanswered`. `get`,
+  `update` and `delete` first seed `max(--seed, 1000)` records and stop when none of them was
+  stored.
 - `unique`: registers a unique constraint on `bench_unique_field` and stops when that request
   gets no reply within 5 s or an error reply other than `409 constraint already exists`. A
   create counts as a conflict only when the error message starts with `unique constraint
@@ -106,9 +108,10 @@ with the error of its first failed setup request.
   `--concurrency` and `--attempts-per-client` must be at least 1.
 - `changefeed`: every write carries a response topic and correlation data. `writes_ok` counts
   `ok` replies; error replies and failed publishes count as `write_errors`; writes still without
-  a reply 2 s after the last write are `writes_unanswered`. `events_missing` counts the writes
-  with an `ok` reply whose change event never arrived. `--write-rate` and `--duration` must be
-  at least 1.
+  a reply 2 s after the last write are `writes_unanswered`. These three add up to
+  `writes_planned`; `writes_sent` leaves out failed publishes. `events_missing` counts the
+  writes with an `ok` reply whose change event never arrived. `--write-rate` and `--duration`
+  must be at least 1.
 - `cascade`: registers a `parent_id` foreign key with `on_delete: cascade` from
   `<entity>_child` to `<entity>_parent` and stops when that request gets no reply within 5 s or
   an error reply other than `409 constraint already exists`. A setup create (5 s timeout) or

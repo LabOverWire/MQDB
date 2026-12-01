@@ -37,12 +37,17 @@ fn op_name(op: DbOp) -> String {
     format!("{op:?}").to_lowercase()
 }
 
+struct Pending {
+    sent_at: Instant,
+    topic: String,
+}
+
 #[derive(Default)]
 struct Responses {
     ok: AtomicU64,
     errors: AtomicU64,
     replies: AtomicU64,
-    sent_at: Mutex<HashMap<u64, Instant>>,
+    pending: Mutex<HashMap<u64, Pending>>,
     latencies_ms: Mutex<Vec<f64>>,
     first_error: FirstError,
 }
@@ -59,21 +64,21 @@ impl Responses {
             .rsplit('/')
             .next()
             .and_then(|s| s.parse::<u64>().ok());
-        let Some(sent_at) =
-            corr_id.and_then(|id| self.sent_at.lock().ok().and_then(|mut s| s.remove(&id)))
+        let Some(pending) =
+            corr_id.and_then(|id| self.pending.lock().ok().and_then(|mut s| s.remove(&id)))
         else {
             tracing::debug!(topic = %msg.topic, "skip a late, duplicate or unknown bench reply");
             return;
         };
-        if let Ok(mut latencies) = self.latencies_ms.lock() {
-            latencies.push(sent_at.elapsed().as_secs_f64() * 1000.0);
-        }
         self.replies.fetch_add(1, Ordering::Relaxed);
         match parse_reply(&msg.payload) {
             Ok(_) => {
+                if let Ok(mut latencies) = self.latencies_ms.lock() {
+                    latencies.push(pending.sent_at.elapsed().as_secs_f64() * 1000.0);
+                }
                 self.ok.fetch_add(1, Ordering::Relaxed);
             }
-            Err(e) => self.record_error(format!("{}: {e}", msg.topic)),
+            Err(e) => self.record_error(format!("{}: {e}", pending.topic)),
         }
     }
 
@@ -180,16 +185,22 @@ impl Publisher {
             },
             ..Default::default()
         };
-        if let Ok(mut sent_at) = self.responses.sent_at.lock() {
-            sent_at.insert(i, Instant::now());
+        if let Ok(mut pending) = self.responses.pending.lock() {
+            pending.insert(
+                i,
+                Pending {
+                    sent_at: Instant::now(),
+                    topic: topic.to_string(),
+                },
+            );
         }
         match self.client.publish_with_options(topic, body, opts).await {
             Ok(_) => {
                 self.published.fetch_add(1, Ordering::Relaxed);
             }
             Err(e) => {
-                if let Ok(mut sent_at) = self.responses.sent_at.lock() {
-                    sent_at.remove(&i);
+                if let Ok(mut pending) = self.responses.pending.lock() {
+                    pending.remove(&i);
                 }
                 self.responses
                     .record_error(format!("{topic}: publish: {e}"));
