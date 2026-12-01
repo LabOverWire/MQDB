@@ -50,51 +50,20 @@ impl DbOp {
             _ => None,
         }
     }
-}
 
-#[derive(Default)]
-pub(super) struct DbBenchMetrics {
-    pub(super) inserts: std::sync::atomic::AtomicU64,
-    pub(super) gets: std::sync::atomic::AtomicU64,
-    pub(super) updates: std::sync::atomic::AtomicU64,
-    pub(super) deletes: std::sync::atomic::AtomicU64,
-    pub(super) lists: std::sync::atomic::AtomicU64,
-    pub(super) errors: std::sync::atomic::AtomicU64,
-    pub(super) latencies_ns: std::sync::Mutex<Vec<u64>>,
-}
-
-impl DbBenchMetrics {
-    pub(super) fn record_latency(&self, ns: u64) {
-        if let Ok(mut latencies) = self.latencies_ns.lock() {
-            latencies.push(ns);
+    pub(super) fn as_str(self) -> &'static str {
+        match self {
+            Self::Insert => "insert",
+            Self::Get => "get",
+            Self::Update => "update",
+            Self::Delete => "delete",
+            Self::List => "list",
+            Self::Mixed => "mixed",
         }
     }
 
-    #[allow(
-        clippy::cast_possible_truncation,
-        clippy::cast_precision_loss,
-        clippy::cast_sign_loss
-    )]
-    pub(super) fn calculate_percentile(&self, p: f64) -> u64 {
-        if let Ok(mut latencies) = self.latencies_ns.lock() {
-            if latencies.is_empty() {
-                return 0;
-            }
-            latencies.sort_unstable();
-            let idx = ((latencies.len() as f64) * p / 100.0) as usize;
-            latencies[idx.min(latencies.len() - 1)]
-        } else {
-            0
-        }
-    }
-
-    pub(super) fn total_ops(&self) -> u64 {
-        use std::sync::atomic::Ordering;
-        self.inserts.load(Ordering::Relaxed)
-            + self.gets.load(Ordering::Relaxed)
-            + self.updates.load(Ordering::Relaxed)
-            + self.deletes.load(Ordering::Relaxed)
-            + self.lists.load(Ordering::Relaxed)
+    pub(super) fn needs_existing_records(self) -> bool {
+        matches!(self, Self::Get | Self::Update | Self::Delete)
     }
 }
 
@@ -108,6 +77,46 @@ pub(crate) fn generate_record(fields: usize, field_size: usize, id: u64) -> Valu
         );
     }
     Value::Object(record)
+}
+
+async fn broker_reports_ready(client: &MqttClient) -> bool {
+    let response_topic = format!("bench-ready/{}", uuid::Uuid::new_v4());
+    let (payload_tx, payload_rx) = flume::bounded::<Vec<u8>>(1);
+
+    if let Err(e) = client
+        .subscribe(&response_topic, move |msg| {
+            if let Err(e) = payload_tx.try_send(msg.payload.clone()) {
+                tracing::debug!(error = %e, "drop an extra health reply");
+            }
+        })
+        .await
+    {
+        tracing::debug!(error = %e, "subscribe for the health reply");
+        return false;
+    }
+
+    let opts = PublishOptions {
+        properties: PublishProperties {
+            response_topic: Some(response_topic),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    if let Err(e) = client
+        .publish_with_options("$DB/_health", b"{}".to_vec(), opts)
+        .await
+    {
+        tracing::debug!(error = %e, "publish the health request");
+        return false;
+    }
+
+    tokio::time::timeout(Duration::from_secs(2), payload_rx.recv_async())
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .and_then(|payload| serde_json::from_slice::<Value>(&payload).ok())
+        .and_then(|json| json.get("data")?.get("ready")?.as_bool())
+        .unwrap_or(false)
 }
 
 pub(crate) async fn wait_for_broker_ready(
@@ -130,49 +139,18 @@ pub(crate) async fn wait_for_broker_ready(
 
         let client_id = format!("bench-ready-{}", uuid::Uuid::new_v4());
         let client = MqttClient::new(&client_id);
-        let connected = connect_with_timeout(&client, &client_id, conn)
+        if connect_with_timeout(&client, &client_id, conn)
             .await
-            .is_ok();
-
-        if connected {
-            let response_topic = format!("bench-ready/{}", uuid::Uuid::new_v4());
-            let (payload_tx, payload_rx) = flume::bounded::<Vec<u8>>(1);
-
-            let sub_ok = client
-                .subscribe(&response_topic, move |msg| {
-                    let _ = payload_tx.try_send(msg.payload.clone());
-                })
-                .await
-                .is_ok();
-
-            if sub_ok {
-                let opts = PublishOptions {
-                    properties: PublishProperties {
-                        response_topic: Some(response_topic.clone()),
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                };
-
-                let _ = client
-                    .publish_with_options("$DB/_health", b"{}".to_vec(), opts)
-                    .await;
-
-                if let Ok(Ok(payload)) =
-                    tokio::time::timeout(Duration::from_secs(2), payload_rx.recv_async()).await
-                    && let Ok(json) = serde_json::from_slice::<serde_json::Value>(&payload)
-                    && json
-                        .get("data")
-                        .and_then(|d| d.get("ready"))
-                        .and_then(serde_json::Value::as_bool)
-                        .unwrap_or(false)
-                {
-                    let _ = client.disconnect().await;
-                    println!(" ready!");
-                    return Ok(());
-                }
+            .is_ok()
+        {
+            let ready = broker_reports_ready(&client).await;
+            if let Err(e) = client.disconnect().await {
+                tracing::debug!(error = %e, "disconnect the readiness probe");
             }
-            let _ = client.disconnect().await;
+            if ready {
+                println!(" ready!");
+                return Ok(());
+            }
         }
 
         print!(".");
