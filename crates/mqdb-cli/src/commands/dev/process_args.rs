@@ -80,11 +80,19 @@ fn from_proc(cmdline: &[u8], environ: &[u8]) -> ProcessArgs {
 }
 
 #[cfg(any(target_os = "macos", test))]
+const EXEC_PATH_ALIGNMENT: usize = 8;
+
+#[cfg(any(target_os = "macos", test))]
 fn from_procargs2(buffer: &[u8]) -> Option<ProcessArgs> {
     let (argc, rest) = buffer.split_first_chunk::<4>()?;
     let argc = usize::try_from(i32::from_ne_bytes(*argc)).ok()?;
-    let after_exec_path = &rest[rest.iter().position(|byte| *byte == 0)?..];
-    let strings = &after_exec_path[after_exec_path.iter().position(|byte| *byte != 0)?..];
+    let exec_path_end = rest.iter().position(|byte| *byte == 0)?;
+    let strings_start = (exec_path_end + 1).next_multiple_of(EXEC_PATH_ALIGNMENT);
+    let padding = rest.get(exec_path_end..strings_start)?;
+    if padding.iter().any(|byte| *byte != 0) {
+        return None;
+    }
+    let strings = &rest[strings_start..];
     let mut fields = strings.split(|byte| *byte == 0);
     let args: Vec<Vec<u8>> = fields.by_ref().take(argc).map(<[u8]>::to_vec).collect();
     let environment = fields
@@ -214,7 +222,7 @@ mod tests {
     fn procargs2_skips_the_exec_path_and_its_padding() {
         let buffer = procargs2(
             4,
-            b"/usr/local/bin/mqdb\0\0\0\0mqdb\0cluster\0start\0--db=/x\\M-y\0MQDB_DB=/env\0EMPTY=\0\0executable_path=/usr/local/bin/mqdb\0",
+            b"/usr/local/bin/mqdb\0\0\0\0\0mqdb\0cluster\0start\0--db=/x\\M-y\0MQDB_DB=/env\0EMPTY=\0\0executable_path=/usr/local/bin/mqdb\0",
         );
         let parsed = from_procargs2(&buffer).expect("parsed");
         assert_eq!(
@@ -230,6 +238,24 @@ mod tests {
     }
 
     #[test]
+    fn procargs2_keeps_an_empty_first_arg_out_of_the_padding() {
+        let parsed = from_procargs2(&procargs2(
+            3,
+            b"/x/sleeper\0\0\0\0\0\0\0agent\0start\0MQDB_DB=/live\0HOME=/h\0",
+        ))
+        .expect("parsed");
+        assert_eq!(
+            parsed,
+            ProcessArgs {
+                args: fields(&[b"", b"agent", b"start"]),
+                environment: fields(&[b"MQDB_DB=/live", b"HOME=/h"]),
+            }
+        );
+        assert_eq!(parsed.environment_value("MQDB_DB"), Some(&b"/live"[..]));
+        assert!(parsed.is_node());
+    }
+
+    #[test]
     fn procargs2_without_environment_has_none() {
         let parsed = from_procargs2(&procargs2(2, b"/bin/sh\0sh\0-c\0")).expect("parsed");
         assert_eq!(parsed.args, fields(&[b"sh", b"-c"]));
@@ -239,7 +265,8 @@ mod tests {
     #[test]
     fn a_truncated_or_malformed_procargs2_is_rejected() {
         assert_eq!(from_procargs2(b"\x01\0"), None);
-        assert_eq!(from_procargs2(&procargs2(3, b"/bin/sh\0\0sh\0-c")), None);
+        assert_eq!(from_procargs2(&procargs2(3, b"/bin/sh\0sh\0-c")), None);
+        assert_eq!(from_procargs2(&procargs2(1, b"/bin/s\0x\0")), None);
         assert_eq!(from_procargs2(&procargs2(1, b"/bin/sh")), None);
         assert_eq!(from_procargs2(&procargs2(-1, b"/bin/sh\0sh\0")), None);
     }

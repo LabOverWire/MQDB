@@ -165,8 +165,10 @@ impl NodeProcess {
     }
 }
 
-fn is_zombie(state: &str) -> bool {
-    state.starts_with('Z')
+const UNREADABLE_RETRY: Duration = Duration::from_millis(100);
+
+fn is_ending(state: &str) -> bool {
+    state.starts_with('Z') || state.contains('E')
 }
 
 fn process_exists(pid: u32) -> bool {
@@ -176,7 +178,7 @@ fn process_exists(pid: u32) -> bool {
         .is_ok_and(|output| {
             let state = String::from_utf8_lossy(&output.stdout);
             let state = state.trim();
-            !state.is_empty() && !is_zombie(state)
+            !state.is_empty() && !is_ending(state)
         })
 }
 
@@ -185,11 +187,15 @@ fn listed_node(line: &str) -> Option<u32> {
     let (state, command) = rest.trim_start().split_once(char::is_whitespace)?;
     pid.parse()
         .ok()
-        .filter(|_| !is_zombie(state) && is_node_command(command))
+        .filter(|_| !is_ending(state) && is_node_command(command))
 }
 
 fn node_process(pid: u32) -> Option<NodeProcess> {
-    match read_process_args(pid) {
+    let args = read_process_args(pid).or_else(|| {
+        std::thread::sleep(UNREADABLE_RETRY);
+        read_process_args(pid)
+    });
+    match args {
         Some(args) => args.is_node().then(|| NodeProcess::read(pid, &args)),
         None => process_exists(pid).then(|| NodeProcess::unreadable(pid)),
     }
@@ -820,7 +826,8 @@ pub(crate) fn cmd_dev_logs(
 mod tests {
     use super::{
         NodeProcess, NodeState, PATH_OPTIONS, PathLocation, ProcessArgs, is_dev_entry,
-        is_dev_test_prefix, is_node_command, legacy_node_pattern, node_state, used_paths,
+        is_dev_test_prefix, is_ending, is_node_command, legacy_node_pattern, node_state,
+        used_paths,
     };
     use std::path::{Path, PathBuf};
     use std::process::{Child, Command};
@@ -983,6 +990,17 @@ mod tests {
             node_state(&processes, 4, &node_1),
             Ok(NodeState::Stopped)
         ));
+    }
+
+    #[test]
+    fn zombies_and_exiting_processes_count_as_ending() {
+        assert!(is_ending("Z"));
+        assert!(is_ending("Z+"));
+        assert!(is_ending("RE"));
+        assert!(is_ending("UE"));
+        assert!(!is_ending("S"));
+        assert!(!is_ending("Ss+"));
+        assert!(!is_ending("R"));
     }
 
     #[test]
