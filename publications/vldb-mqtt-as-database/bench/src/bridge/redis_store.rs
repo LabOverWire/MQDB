@@ -80,7 +80,6 @@ pub async fn delete_record(
     }
 }
 
-#[allow(clippy::cast_possible_truncation)]
 pub async fn list_records(
     conn: &MultiplexedConnection,
     entity: &str,
@@ -89,7 +88,7 @@ pub async fn list_records(
     let set_key = entity_set_key(entity);
     let ids: Vec<String> = conn.clone().smembers(&set_key).await?;
 
-    let take_n = (limit as usize).min(ids.len());
+    let take_n = usize::try_from(limit).unwrap_or(usize::MAX).min(ids.len());
     if take_n == 0 {
         return Ok(Vec::new());
     }
@@ -112,49 +111,62 @@ pub async fn list_records(
 fn value_to_string(value: &Value) -> String {
     value
         .as_str()
-        .map(ToString::to_string)
-        .unwrap_or_else(|| value.to_string())
+        .map_or_else(|| value.to_string(), ToString::to_string)
 }
 
-fn unique_key(entity: &str, fields: &[String], values: &[Value]) -> String {
+pub enum Reservation {
+    Taken,
+    AlreadyHeld,
+}
+
+pub fn unique_key(entity: &str, fields: &[String], data: &Value) -> String {
     let parts: Vec<String> = fields
         .iter()
-        .zip(values.iter())
-        .map(|(f, v)| format!("{f}={}", value_to_string(v)))
+        .map(|f| {
+            format!(
+                "{f}={}",
+                data.get(f)
+                    .map_or_else(|| "null".to_string(), value_to_string)
+            )
+        })
         .collect();
     format!("unique:{entity}:{}", parts.join(":"))
 }
 
-pub async fn check_unique(
+pub async fn reserve_unique(
     conn: &MultiplexedConnection,
-    entity: &str,
-    fields: &[String],
-    values: &[Value],
-    excluding_id: Option<&str>,
-) -> Result<(), BoxError> {
-    if fields.is_empty() {
-        return Ok(());
+    key: &str,
+    owner: &str,
+) -> Result<Reservation, BoxError> {
+    let taken: bool = redis::cmd("SET")
+        .arg(key)
+        .arg(owner)
+        .arg("NX")
+        .query_async(&mut conn.clone())
+        .await?;
+    if taken {
+        return Ok(Reservation::Taken);
     }
-    let key = unique_key(entity, fields, values);
-    let existing: Option<String> = conn.clone().get(&key).await?;
+    let existing: Option<String> = conn.clone().get(key).await?;
     match existing {
-        Some(id) if Some(id.as_str()) == excluding_id => Ok(()),
-        Some(_) => Err("unique constraint violation".into()),
-        None => {
-            let owner = excluding_id.unwrap_or("new").to_string();
-            let ok: bool = redis::cmd("SET")
-                .arg(&key)
-                .arg(&owner)
-                .arg("NX")
-                .query_async(&mut conn.clone())
-                .await?;
-            if ok {
-                Ok(())
-            } else {
-                Err("unique constraint violation".into())
-            }
-        }
+        Some(id) if id == owner => Ok(Reservation::AlreadyHeld),
+        _ => Err("unique constraint violation".into()),
     }
+}
+
+pub async fn release_unique(
+    conn: &MultiplexedConnection,
+    key: &str,
+    owner: &str,
+) -> Result<(), BoxError> {
+    redis::Script::new(
+        "if redis.call('GET', KEYS[1]) == ARGV[1] then return redis.call('DEL', KEYS[1]) end return 0",
+    )
+    .key(key)
+    .arg(owner)
+    .invoke_async::<i64>(&mut conn.clone())
+    .await?;
+    Ok(())
 }
 
 fn fk_index_key(entity: &str, field: &str, value: &Value) -> String {
@@ -181,8 +193,7 @@ pub async fn check_fk(
             && let Ok(parsed) = serde_json::from_str::<Value>(&json)
             && parsed
                 .get(target_field)
-                .map(|v| value_to_string(v) == value_to_string(value))
-                .unwrap_or(false)
+                .is_some_and(|v| value_to_string(v) == value_to_string(value))
         {
             return Ok(());
         }
@@ -207,8 +218,7 @@ pub async fn find_children(
             && let Ok(parsed) = serde_json::from_str::<Value>(&json)
             && parsed
                 .get(child_field)
-                .map(|v| value_to_string(v) == target)
-                .unwrap_or(false)
+                .is_some_and(|v| value_to_string(v) == target)
         {
             matches.push((child_entity.to_string(), id));
         }
