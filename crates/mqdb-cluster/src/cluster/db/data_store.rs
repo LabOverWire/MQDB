@@ -91,7 +91,7 @@ pub fn refused_create_message(entity: &str, data: &serde_json::Value) -> Option<
             entity.len()
         ));
     }
-    mqdb_core::protocol::refused_record_id_message(data)
+    mqdb_core::protocol::reserved_record_id_message(data)
 }
 
 #[must_use]
