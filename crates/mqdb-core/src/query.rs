@@ -167,6 +167,23 @@ pub fn index_field_prefix(prefix: &str, entity: &str, fields: &[String]) -> Vec<
 #[must_use]
 pub fn index_key_ids(key: &[u8], field_prefix: &[u8], value: Option<&[u8]>) -> Option<IndexKeyIds> {
     let rest = key.strip_prefix(field_prefix)?;
+    match value {
+        Some(value) => id_after_value(rest, value),
+        None => ids_after_any_value(rest),
+    }
+}
+
+fn id_after_value(rest: &[u8], value: &[u8]) -> Option<IndexKeyIds> {
+    let id_bytes = rest.strip_prefix(value)?.strip_prefix(&[keys::SEPARATOR])?;
+    let id = String::from_utf8(id_bytes.to_vec()).ok()?;
+    if id_bytes.contains(&keys::SEPARATOR) {
+        Some(IndexKeyIds::Ambiguous(vec![id]))
+    } else {
+        Some(IndexKeyIds::Exact(id))
+    }
+}
+
+fn ids_after_any_value(rest: &[u8]) -> Option<IndexKeyIds> {
     let separators: Vec<usize> = rest
         .iter()
         .enumerate()
@@ -176,7 +193,6 @@ pub fn index_key_ids(key: &[u8], field_prefix: &[u8], value: Option<&[u8]>) -> O
     let ids: Vec<String> = separators
         .iter()
         .rev()
-        .filter(|at| value.is_none_or(|v| &rest[..**at] == v))
         .filter_map(|at| String::from_utf8(rest[at + 1..].to_vec()).ok())
         .collect();
     match (separators.len(), ids.len()) {
@@ -426,7 +442,7 @@ mod tests {
     fn index_key_ids_keeps_a_slash_in_the_value() {
         assert_eq!(
             index_key_ids(b"idx/users/tag/x/y/z", b"idx/users/tag/", Some(b"x/y")),
-            Some(IndexKeyIds::Ambiguous(vec!["z".into()]))
+            Some(IndexKeyIds::Exact("z".into()))
         );
     }
 

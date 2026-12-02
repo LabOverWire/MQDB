@@ -320,18 +320,8 @@ impl WasmDatabase {
     ///
     /// # Errors
     /// Returns an error if the backend is not memory-based or backfill fails.
-    #[allow(clippy::needless_pass_by_value)]
     #[wasm_bindgen(js_name = "addIndex")]
     pub fn add_index(&self, entity: String, fields: Vec<String>) -> Result<(), JsValue> {
-        {
-            let mut inner = self.borrow_inner_mut()?;
-            inner
-                .indexes
-                .entry(entity.clone())
-                .or_default()
-                .push(fields.clone());
-        }
-
         let prefix = format!("data/{entity}/");
         let items = self.storage.prefix_scan_sync(prefix.as_bytes())?;
         for (key, value) in items {
@@ -343,6 +333,11 @@ impl WasmDatabase {
                 self.storage.insert_sync(&index_key, &[])?;
             }
         }
+        self.borrow_inner_mut()?
+            .indexes
+            .entry(entity)
+            .or_default()
+            .push(fields);
         Ok(())
     }
 
@@ -566,7 +561,7 @@ impl WasmDatabase {
             let prefix = format!("data/{}/", fk.source_entity);
             let items = self.storage.prefix_scan(prefix.as_bytes()).await?;
 
-            for (_key, data) in items {
+            for (_, data) in items {
                 let value: serde_json::Value =
                     serde_json::from_slice(&data).map_err(|e| JsValue::from_str(&e.to_string()))?;
 
@@ -756,7 +751,7 @@ impl WasmDatabase {
             let prefix = format!("data/{}/", fk.source_entity);
             let items = self.storage.prefix_scan_sync(prefix.as_bytes())?;
 
-            for (_key, data) in items {
+            for (_, data) in items {
                 let value: serde_json::Value =
                     serde_json::from_slice(&data).map_err(|e| JsValue::from_str(&e.to_string()))?;
 

@@ -148,9 +148,8 @@ impl WasmDatabase {
 
     /// # Errors
     /// Returns an error if options are invalid or the backend is not memory-based.
-    #[allow(clippy::needless_pass_by_value)]
     #[wasm_bindgen(js_name = "listSync")]
-    pub fn list_sync(&self, entity: String, options: JsValue) -> Result<JsValue, JsValue> {
+    pub fn list_sync(&self, entity: &str, options: JsValue) -> Result<JsValue, JsValue> {
         let opts: ListOptions = if options.is_null() || options.is_undefined() {
             ListOptions::default()
         } else {
@@ -159,19 +158,18 @@ impl WasmDatabase {
         };
         Self::validate_query_limits(&opts.filters, &opts.sort)?;
         self.validate_query_fields(
-            &entity,
+            entity,
             &opts.filters,
             &opts.sort,
             opts.projection.as_deref(),
         )?;
 
-        let mut results = if let Some((records, remaining)) =
-            self.try_index_scans_sync(&entity, &opts.filters)?
-        {
-            Self::apply_remaining_filters(records, &remaining)
-        } else {
-            self.full_scan_sync(&entity, &opts.filters)?
-        };
+        let mut results =
+            if let Some((records, remaining)) = self.try_index_scans_sync(entity, &opts.filters)? {
+                Self::apply_remaining_filters(records, &remaining)
+            } else {
+                self.full_scan_sync(entity, &opts.filters)?
+            };
 
         if !opts.sort.is_empty() {
             Self::sort_results(&mut results, &opts.sort);
@@ -230,7 +228,7 @@ impl WasmDatabase {
         let prefix = format!("data/{entity}/");
         let items = self.storage.prefix_scan(prefix.as_bytes()).await?;
         let mut count = 0usize;
-        for (_key, value) in items {
+        for (_, value) in items {
             let parsed: serde_json::Value = serde_json::from_slice(&value)
                 .map_err(|e| JsValue::from_str(&format!("deserialization error: {e}")))?;
             if mqdb_core::query::matches_all_filters(&parsed, &core_filters) {
@@ -242,9 +240,8 @@ impl WasmDatabase {
 
     /// # Errors
     /// Returns an error if options are invalid or the backend is not memory-based.
-    #[allow(clippy::needless_pass_by_value)]
     #[wasm_bindgen(js_name = "countSync")]
-    pub fn count_sync(&self, entity: String, options: JsValue) -> Result<usize, JsValue> {
+    pub fn count_sync(&self, entity: &str, options: JsValue) -> Result<usize, JsValue> {
         let opts: CountOptions = if options.is_null() || options.is_undefined() {
             CountOptions::default()
         } else {
@@ -252,7 +249,7 @@ impl WasmDatabase {
                 .map_err(|e| JsValue::from_str(&format!("invalid options: {e}")))?
         };
         Self::validate_query_limits(&opts.filters, &[])?;
-        self.validate_query_fields(&entity, &opts.filters, &[], None)?;
+        self.validate_query_fields(entity, &opts.filters, &[], None)?;
 
         if opts.filters.is_empty() {
             let prefix = format!("data/{entity}/");
@@ -260,7 +257,7 @@ impl WasmDatabase {
             return Ok(items.len());
         }
 
-        if let Some((records, remaining)) = self.try_index_scans_sync(&entity, &opts.filters)? {
+        if let Some((records, remaining)) = self.try_index_scans_sync(entity, &opts.filters)? {
             if remaining.is_empty() {
                 return Ok(records.len());
             }
@@ -271,7 +268,7 @@ impl WasmDatabase {
         let prefix = format!("data/{entity}/");
         let items = self.storage.prefix_scan_sync(prefix.as_bytes())?;
         let mut count = 0usize;
-        for (_key, value) in items {
+        for (_, value) in items {
             let parsed: serde_json::Value = serde_json::from_slice(&value)
                 .map_err(|e| JsValue::from_str(&format!("deserialization error: {e}")))?;
             if mqdb_core::query::matches_all_filters(&parsed, &core_filters) {
@@ -311,7 +308,7 @@ impl WasmDatabase {
         let prefix = format!("data/{entity}/");
         let items = self.storage.prefix_scan(prefix.as_bytes()).await?;
         let mut filtered = Vec::new();
-        for (_key, value) in items {
+        for (_, value) in items {
             let parsed: serde_json::Value = serde_json::from_slice(&value)
                 .map_err(|e| JsValue::from_str(&format!("deserialization error: {e}")))?;
             if mqdb_core::query::matches_all_filters(&parsed, &core_filters) {
@@ -330,7 +327,7 @@ impl WasmDatabase {
         let prefix = format!("data/{entity}/");
         let items = self.storage.prefix_scan_sync(prefix.as_bytes())?;
         let mut filtered = Vec::new();
-        for (_key, value) in items {
+        for (_, value) in items {
             let parsed: serde_json::Value = serde_json::from_slice(&value)
                 .map_err(|e| JsValue::from_str(&format!("deserialization error: {e}")))?;
             if mqdb_core::query::matches_all_filters(&parsed, &core_filters) {
@@ -340,7 +337,6 @@ impl WasmDatabase {
         Ok(filtered)
     }
 
-    #[allow(clippy::type_complexity)]
     pub(crate) async fn try_index_scans_async(
         &self,
         entity: &str,
@@ -355,7 +351,6 @@ impl WasmDatabase {
         Ok(None)
     }
 
-    #[allow(clippy::type_complexity)]
     pub(crate) fn try_index_scans_sync(
         &self,
         entity: &str,

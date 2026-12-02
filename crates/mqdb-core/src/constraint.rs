@@ -289,7 +289,7 @@ impl ConstraintManager {
             match constraint {
                 Constraint::NotNull(c) => Self::validate_not_null(entity, c)?,
                 Constraint::Unique(c) => {
-                    Self::validate_unique_update(entity, old_entity, c, storage)?;
+                    Self::validate_unique(entity, c, storage)?;
                     Self::stage_unique_guards_update(entity, old_entity, c, batch)?;
                 }
                 Constraint::ForeignKey(c) => Self::validate_foreign_key(entity, c, storage)?,
@@ -638,15 +638,6 @@ impl ConstraintManager {
         Ok(())
     }
 
-    fn validate_unique_update(
-        entity: &Entity,
-        _old_entity: &Entity,
-        constraint: &UniqueConstraint,
-        storage: &Storage,
-    ) -> Result<()> {
-        Self::validate_unique(entity, constraint, storage)
-    }
-
     fn validate_foreign_key(
         entity: &Entity,
         constraint: &ForeignKeyConstraint,
@@ -686,7 +677,7 @@ impl ConstraintManager {
         let mut referencing_ids = Vec::new();
 
         for (key, value) in items {
-            if let Ok((_entity, id)) = keys::decode_data_key(&key)
+            if let Ok((_, id)) = keys::decode_data_key(&key)
                 && let Ok(entity) =
                     Entity::deserialize(source_entity.to_string(), id.clone(), &value)
                 && let Some(fk_value) = entity.get_field(source_field)
