@@ -224,7 +224,7 @@ impl TtlSweepCtx {
             let Ok(key_str) = std::str::from_utf8(&key) else {
                 continue;
             };
-            let parts: Vec<&str> = key_str.split('/').collect();
+            let parts: Vec<&str> = key_str.splitn(3, '/').collect();
             if parts.len() != 3 {
                 continue;
             }

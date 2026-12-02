@@ -3,6 +3,7 @@
 
 use crate::entity::Entity;
 use crate::error::{Error, Result};
+use crate::index::IndexManager;
 use crate::keys;
 use crate::storage::{BatchWriter, Storage};
 use crate::types::OwnershipConfig;
@@ -254,6 +255,7 @@ impl ConstraintManager {
     pub fn validate_create(
         &self,
         entity: &Entity,
+        indexed_fields: &[String],
         batch: &mut BatchWriter,
         storage: &Storage,
     ) -> Result<()> {
@@ -263,7 +265,7 @@ impl ConstraintManager {
             match constraint {
                 Constraint::NotNull(c) => Self::validate_not_null(entity, c)?,
                 Constraint::Unique(c) => {
-                    Self::validate_unique(entity, c, storage)?;
+                    Self::validate_unique(entity, c, indexed_fields, storage)?;
                     Self::stage_unique_guards(entity, c, batch)?;
                 }
                 Constraint::ForeignKey(c) => Self::validate_foreign_key(entity, c, storage)?,
@@ -279,6 +281,7 @@ impl ConstraintManager {
         &self,
         entity: &Entity,
         old_entity: &Entity,
+        indexed_fields: &[String],
         batch: &mut BatchWriter,
         storage: &Storage,
     ) -> Result<()> {
@@ -288,7 +291,7 @@ impl ConstraintManager {
             match constraint {
                 Constraint::NotNull(c) => Self::validate_not_null(entity, c)?,
                 Constraint::Unique(c) => {
-                    Self::validate_unique_update(entity, old_entity, c, storage)?;
+                    Self::validate_unique(entity, c, indexed_fields, storage)?;
                     Self::stage_unique_guards_update(entity, old_entity, c, batch)?;
                 }
                 Constraint::ForeignKey(c) => Self::validate_foreign_key(entity, c, storage)?,
@@ -617,38 +620,30 @@ impl ConstraintManager {
     fn validate_unique(
         entity: &Entity,
         constraint: &UniqueConstraint,
+        indexed_fields: &[String],
         storage: &Storage,
     ) -> Result<()> {
         for field in &constraint.fields {
             if let Some(value) = entity.get_field(field) {
                 let value_bytes = keys::encode_value_for_index(value)?;
-                let prefix = keys::encode_index_prefix(&entity.name, field, Some(&value_bytes));
-                let existing = storage.prefix_scan(&prefix)?;
-
-                for (key, _) in existing {
-                    if let Some(existing_id) = Self::extract_id_from_index_key(&key)
-                        && existing_id != entity.id
-                    {
-                        return Err(Error::UniqueViolation {
-                            entity: entity.name.clone(),
-                            field: field.clone(),
-                            value: String::from_utf8_lossy(&value_bytes).to_string(),
-                        });
-                    }
+                let holders = IndexManager::ids_for_value(
+                    storage,
+                    &entity.name,
+                    field,
+                    &value_bytes,
+                    indexed_fields,
+                )?;
+                if holders.iter().any(|holder| holder != &entity.id) {
+                    return Err(Error::UniqueViolation {
+                        entity: entity.name.clone(),
+                        field: field.clone(),
+                        value: String::from_utf8_lossy(&value_bytes).to_string(),
+                    });
                 }
             }
         }
 
         Ok(())
-    }
-
-    fn validate_unique_update(
-        entity: &Entity,
-        _old_entity: &Entity,
-        constraint: &UniqueConstraint,
-        storage: &Storage,
-    ) -> Result<()> {
-        Self::validate_unique(entity, constraint, storage)
     }
 
     fn validate_foreign_key(
@@ -690,7 +685,7 @@ impl ConstraintManager {
         let mut referencing_ids = Vec::new();
 
         for (key, value) in items {
-            if let Ok((_entity, id)) = keys::decode_data_key(&key)
+            if let Ok((_, id)) = keys::decode_data_key(&key)
                 && let Ok(entity) =
                     Entity::deserialize(source_entity.to_string(), id.clone(), &value)
                 && let Some(fk_value) = entity.get_field(source_field)
@@ -702,14 +697,6 @@ impl ConstraintManager {
         }
 
         Ok(referencing_ids)
-    }
-
-    fn extract_id_from_index_key(key: &[u8]) -> Option<String> {
-        if let Some(last_slash) = key.iter().rposition(|&b| b == b'/') {
-            String::from_utf8(key[last_slash + 1..].to_vec()).ok()
-        } else {
-            None
-        }
     }
 
     /// # Errors
@@ -796,6 +783,93 @@ impl Default for ConstraintManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn unique_items(records: &[(&str, &str)]) -> Storage {
+        let storage = Storage::memory();
+        let mut indexes = IndexManager::new();
+        indexes.add_index(crate::index::IndexDefinition::new(
+            "items".into(),
+            vec!["code".into()],
+        ));
+        for (id, code) in records {
+            let entity = Entity::new("items".into(), (*id).into(), json!({ "code": code }));
+            let mut batch = storage.batch();
+            batch.insert(entity.key(), entity.serialize().unwrap());
+            indexes.update_indexes(&mut batch, &entity, None);
+            batch.commit().unwrap();
+        }
+        storage
+    }
+
+    fn check_unique(storage: &Storage, id: &str, code: &str) -> Result<()> {
+        let constraint = UniqueConstraint::new("items", vec!["code".to_string()]);
+        let entity = Entity::new("items".into(), id.into(), json!({ "code": code }));
+        ConstraintManager::validate_unique(&entity, &constraint, &["code".to_string()], storage)
+    }
+
+    #[test]
+    fn unique_check_ignores_a_key_of_a_field_nested_under_the_unique_field() {
+        let storage = Storage::memory();
+        let fields = vec!["f".to_string(), "f/x".to_string()];
+        let mut indexes = IndexManager::new();
+        indexes.add_index(crate::index::IndexDefinition::new(
+            "items".into(),
+            fields.clone(),
+        ));
+        let holder = Entity::new(
+            "items".into(),
+            "b".into(),
+            json!({ "f/x": "v", "f": "other" }),
+        );
+        let mut batch = storage.batch();
+        batch.insert(holder.key(), holder.serialize().unwrap());
+        indexes.update_indexes(&mut batch, &holder, None);
+        batch.commit().unwrap();
+        let mut manager = ConstraintManager::new();
+        manager.add_constraint(Constraint::Unique(UniqueConstraint::new(
+            "items",
+            vec!["f".to_string()],
+        )));
+
+        let taken = Entity::new("items".into(), "c".into(), json!({ "f": "other" }));
+        let free = Entity::new("items".into(), "c".into(), json!({ "f": "x/v" }));
+
+        assert!(matches!(
+            manager.validate_create(&taken, &fields, &mut storage.batch(), &storage),
+            Err(Error::UniqueViolation { .. })
+        ));
+        assert!(
+            manager
+                .validate_create(&free, &fields, &mut storage.batch(), &storage)
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn unique_check_sees_a_holder_whose_id_has_a_slash() {
+        let storage = unique_items(&[("a/b", "v"), ("b", "w")]);
+        assert!(matches!(
+            check_unique(&storage, "b", "v"),
+            Err(Error::UniqueViolation { .. })
+        ));
+        assert!(check_unique(&storage, "a/b", "v").is_ok());
+    }
+
+    #[test]
+    fn unique_check_ignores_values_that_only_share_a_prefix() {
+        let storage = unique_items(&[("a", "ab")]);
+        assert!(check_unique(&storage, "b", "a").is_ok());
+    }
+
+    #[test]
+    fn unique_check_ignores_a_holder_of_a_longer_value_with_a_slash() {
+        let storage = unique_items(&[("z", "x/y")]);
+        assert!(check_unique(&storage, "q", "x").is_ok());
+        assert!(matches!(
+            check_unique(&storage, "q", "x/y"),
+            Err(Error::UniqueViolation { .. })
+        ));
+    }
 
     #[test]
     fn test_constraint_creation() {
