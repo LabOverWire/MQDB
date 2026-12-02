@@ -144,3 +144,38 @@ async fn list_returns_every_record_when_one_id_holds_a_slash() {
     drop(db);
     agent.stop().await;
 }
+
+#[tokio::test]
+async fn library_create_refuses_an_entity_name_with_a_slash() {
+    let tmp = tempfile::TempDir::new().expect("temp dir");
+    let db = mqdb_agent::Database::open_without_background_tasks(tmp.path())
+        .await
+        .expect("open database");
+    let scope = mqdb_core::types::ScopeConfig::default();
+
+    let refused = db
+        .create(
+            "a/b".to_string(),
+            serde_json::json!({"id": "c", "v": 1}),
+            None,
+            None,
+            None,
+            &scope,
+        )
+        .await;
+    assert!(
+        matches!(&refused, Err(mqdb_core::error::Error::Validation(message)) if message.contains("'/'")),
+        "{refused:?}"
+    );
+
+    db.create(
+        "a".to_string(),
+        serde_json::json!({"id": "x", "v": 1}),
+        None,
+        None,
+        None,
+        &scope,
+    )
+    .await
+    .expect("plain create");
+}

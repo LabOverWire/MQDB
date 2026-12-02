@@ -139,7 +139,7 @@ mqdb list notes --user admin --pass admin123
 
 **Expected:** every create answers `"status": "error"`, `"code": 400`, and a message naming the reason (empty, the character, or reserved). The list answers `"status": "ok"` without any of them. Ids such as `update`, `shares` or `Create` are accepted.
 
-A record already stored with a `/` in its id, by an older version or a logical restore, no longer breaks `list` in agent mode: an unfiltered list answers `"status": "ok"` and includes it alongside the other records. It still cannot be read or deleted by id, and a list that uses an index returns its id truncated to the last segment.
+A record already stored with a `/` in its id, by an older version or a logical restore, no longer breaks `list` in agent mode: a list answers `"status": "ok"` and includes it whenever it matches the filter. It still cannot be read or deleted by id, and a list served from an index may leave it out or return the record named by its last segment in its place (#455).
 
 ### Output Formats
 

@@ -112,6 +112,11 @@ impl Database {
         client_id: Option<&str>,
         scope_config: &ScopeConfig,
     ) -> Result<Value> {
+        if entity_name.contains('/') {
+            return Err(Error::Validation(format!(
+                "entity name '{entity_name}' contains '/', which cannot appear in a stored key"
+            )));
+        }
         let schema_registry = self.schema_registry.read().await;
         schema_registry.apply_defaults(&entity_name, &mut data)?;
         if let Some(message) = mqdb_core::protocol::reserved_record_id_message(&data) {
