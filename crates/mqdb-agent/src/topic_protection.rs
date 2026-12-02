@@ -4,7 +4,7 @@
 use crate::database::Database;
 use crate::topic_rules::{BlockReason, check_topic_access, is_change_event_topic, matches_pattern};
 use mqdb_core::events::scope_value_from_level;
-use mqdb_core::protocol::RESERVED_RECORD_ID;
+use mqdb_core::protocol::{COLLECTION_OPERATIONS, RESERVED_RECORD_ID};
 use mqdb_core::types::OwnershipConfig;
 use mqtt5::broker::auth::{AuthProvider, AuthResult, EnhancedAuthResult};
 use mqtt5::error::Result;
@@ -104,7 +104,6 @@ fn scoped_filter<'a>(filter: &'a str, scope_entity: &str) -> ScopedFilter<'a> {
     }
 }
 
-const COLLECTION_REQUEST_OPERATIONS: [&str; 3] = ["create", "list", "shared"];
 const RECORD_REQUEST_OPERATIONS: [&str; 5] = ["update", "delete", "share", "unshare", "shares"];
 
 fn filter_reaches_request(filter: &str, ownership: &OwnershipConfig) -> bool {
@@ -167,7 +166,7 @@ fn filter_crosses_entities_outside_events(filter: &str) -> bool {
 fn is_scope_record_filter(filter: &str, scope_entity: &str) -> bool {
     matches!(
         scoped_filter(filter, scope_entity),
-        ScopedFilter::OneScope(level) if !COLLECTION_REQUEST_OPERATIONS.contains(&level)
+        ScopedFilter::OneScope(level) if !COLLECTION_OPERATIONS.contains(&level)
     )
 }
 
@@ -1314,9 +1313,20 @@ mod tests {
         }
     }
 
+    async fn restore_lists(db: &Database, dir: &std::path::Path, records: &[(&str, &str)]) {
+        let backup = dir.join("lists.jsonl");
+        let lines: Vec<String> = records
+            .iter()
+            .map(|(id, owner)| {
+                serde_json::json!({"_entity": "lists", "_data": {"id": id, "ownerId": owner}})
+                    .to_string()
+            })
+            .collect();
+        std::fs::write(&backup, lines.join("\n")).unwrap();
+        assert_eq!(db.restore_logical(&backup).await.unwrap(), records.len());
+    }
+
     async fn scope_access_provider() -> (tempfile::TempDir, TopicProtectionAuthProvider, Database) {
-        use mqdb_core::types::ScopeConfig;
-        use serde_json::json;
         let tmp = tempfile::TempDir::new().unwrap();
         let db = Database::open_without_background_tasks(tmp.path())
             .await
@@ -1326,18 +1336,12 @@ mod tests {
             .with_admin_users(HashSet::from(["root".to_string()]))
             .with_derivations("items=listId>lists")
             .unwrap();
-        for (id, owner) in [("L1", "alice"), ("a/b", "alice"), ("a", "mallory")] {
-            db.create(
-                "lists".to_string(),
-                json!({"id": id, "ownerId": owner}),
-                None,
-                None,
-                None,
-                &ScopeConfig::default(),
-            )
-            .await
-            .unwrap();
-        }
+        restore_lists(
+            &db,
+            tmp.path(),
+            &[("L1", "alice"), ("a/b", "alice"), ("a", "mallory")],
+        )
+        .await;
         let provider = TopicProtectionAuthProvider::new(
             Arc::new(AllowAllAuthProvider),
             HashSet::from(["root".to_string()]),
@@ -2015,7 +2019,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_scope_viewer_keeps_the_record_filter_and_nothing_wider() {
-        let (_tmp, provider, db) = scope_access_provider().await;
+        let (tmp, provider, db) = scope_access_provider().await;
         for filter in [
             "$DB/lists/L1/#",
             "$DB/lists/L1/+/#",
@@ -2051,17 +2055,8 @@ mod tests {
             );
         }
 
-        for id in ["create", "list", "shared"] {
-            db.create(
-                "lists".to_string(),
-                serde_json::json!({"id": id, "ownerId": "mallory"}),
-                None,
-                None,
-                None,
-                &mqdb_core::types::ScopeConfig::default(),
-            )
-            .await
-            .unwrap();
+        for id in COLLECTION_OPERATIONS {
+            restore_lists(&db, tmp.path(), &[(id, "mallory")]).await;
             assert!(
                 !provider
                     .authorize_subscribe("c", Some("mallory"), &format!("$DB/lists/{id}/#"))

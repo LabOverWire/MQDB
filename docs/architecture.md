@@ -553,7 +553,7 @@ db.create("users", json!({...}))
     ↓
 Apply schema defaults (if schema exists)
     ↓
-Refuse the reserved id `events`
+Refuse a client id no topic level can address (empty, over 512 bytes, `/` `+` `#`, or `create` `list` `shared` `events`)
     ↓
 Extract client-provided ID from payload, or generate one (atomic sequence counter)
     ↓

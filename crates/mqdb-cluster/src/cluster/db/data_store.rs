@@ -91,12 +91,7 @@ pub fn refused_create_message(entity: &str, data: &serde_json::Value) -> Option<
             entity.len()
         ));
     }
-    let id = data.get("id")?.as_str()?;
-    let id_limit = mqdb_core::protocol::MAX_RECORD_ID_LEN;
-    if id.len() > id_limit {
-        return Some(format!("id is {} bytes, the limit is {id_limit}", id.len()));
-    }
-    mqdb_core::protocol::reserved_record_id_message(data)
+    mqdb_core::protocol::refused_record_id_message(data)
 }
 
 #[must_use]

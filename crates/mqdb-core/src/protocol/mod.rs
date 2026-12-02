@@ -108,12 +108,25 @@ fn is_valid_entity_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
+pub const COLLECTION_OPERATIONS: [&str; 3] = ["create", "list", "shared"];
+
+fn record_id_topic_level_refusal(id: &str) -> Option<String> {
+    if id.is_empty() {
+        return Some("id is empty, so no topic can address it".to_string());
+    }
+    if id.len() > MAX_RECORD_ID_LEN {
+        return Some(format!(
+            "id is {} bytes, the limit is {MAX_RECORD_ID_LEN}",
+            id.len()
+        ));
+    }
+    id.chars()
+        .find(|c| matches!(c, '/' | '+' | '#'))
+        .map(|c| format!("id contains '{c}', which cannot appear in a topic level"))
+}
+
 fn is_valid_record_id(id: &str) -> bool {
-    !id.is_empty()
-        && id.len() <= MAX_RECORD_ID_LEN
-        && !id.contains('+')
-        && !id.contains('#')
-        && !id.contains('/')
+    record_id_topic_level_refusal(id).is_none()
 }
 
 type ListOptions = (
@@ -284,12 +297,19 @@ pub fn parse_db_topic(topic: &str) -> Option<DbOperation> {
 }
 
 #[must_use]
-pub fn reserved_record_id_message(data: &Value) -> Option<String> {
-    (data.get("id")?.as_str()? == RESERVED_RECORD_ID).then(|| {
-        format!(
+pub fn refused_record_id_message(data: &Value) -> Option<String> {
+    let id = data.get("id")?.as_str()?;
+    if let Some(message) = record_id_topic_level_refusal(id) {
+        return Some(message);
+    }
+    if id == RESERVED_RECORD_ID {
+        return Some(format!(
             "id '{RESERVED_RECORD_ID}' is reserved: $DB/{{entity}}/{RESERVED_RECORD_ID} is the change event namespace"
-        )
-    })
+        ));
+    }
+    COLLECTION_OPERATIONS
+        .contains(&id)
+        .then(|| format!("id '{id}' is reserved: $DB/{{entity}}/{id} is the {id} operation topic"))
 }
 
 /// Remove and return the reserved `_expected_version` compare-and-set precondition from a
@@ -842,6 +862,40 @@ mod tests {
         assert!(parse_db_topic(&format!("$DB/users/{long_id}")).is_none());
         let ok_id = "x".repeat(512);
         assert!(parse_db_topic(&format!("$DB/users/{ok_id}")).is_some());
+    }
+
+    #[test]
+    fn refused_record_id_message_names_each_unaddressable_id() {
+        for (id, reason) in [
+            ("", "empty"),
+            ("a/b", "'/'"),
+            ("a+b", "'+'"),
+            ("a#b", "'#'"),
+            ("create", "create operation"),
+            ("list", "list operation"),
+            ("shared", "shared operation"),
+            ("events", "change event namespace"),
+        ] {
+            let message = refused_record_id_message(&serde_json::json!({ "id": id }))
+                .unwrap_or_else(|| panic!("id {id:?} must be refused"));
+            assert!(message.contains(reason), "{id:?}: {message}");
+        }
+        let too_long = "x".repeat(MAX_RECORD_ID_LEN + 1);
+        assert!(refused_record_id_message(&serde_json::json!({ "id": too_long })).is_some());
+
+        for id in [
+            "ok", "update", "delete", "share", "unshare", "shares", "Create", "events-1",
+        ] {
+            assert_eq!(
+                refused_record_id_message(&serde_json::json!({ "id": id })),
+                None,
+                "{id:?}"
+            );
+        }
+        assert_eq!(
+            refused_record_id_message(&serde_json::json!({ "v": 1 })),
+            None
+        );
     }
 
     #[test]

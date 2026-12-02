@@ -114,7 +114,7 @@ impl Database {
     ) -> Result<Value> {
         let schema_registry = self.schema_registry.read().await;
         schema_registry.apply_defaults(&entity_name, &mut data)?;
-        if let Some(message) = mqdb_core::protocol::reserved_record_id_message(&data) {
+        if let Some(message) = mqdb_core::protocol::refused_record_id_message(&data) {
             return Err(Error::Validation(message));
         }
         drop(schema_registry);
