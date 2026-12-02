@@ -19,21 +19,120 @@ fn entity_set_key(entity: &str) -> String {
     format!("entity:{entity}")
 }
 
+fn owned_uniques_key(entity: &str, id: &str) -> String {
+    format!("uniqowned:{entity}:{id}")
+}
+
+const INSERT_SCRIPT: &str = r"
+if redis.call('EXISTS', KEYS[1]) == 1 then return 'exists' end
+for i = 4, #KEYS do
+    local holder = redis.call('GET', KEYS[i])
+    if holder and holder ~= ARGV[1] then return 'conflict' end
+end
+for i = 4, #KEYS do
+    redis.call('SET', KEYS[i], ARGV[1])
+    redis.call('SADD', KEYS[3], KEYS[i])
+end
+redis.call('SET', KEYS[1], ARGV[2])
+redis.call('SADD', KEYS[2], ARGV[1])
+return 'ok'
+";
+
+const UPDATE_SCRIPT: &str = r"
+local kept = {}
+for i = 4, #KEYS do
+    local holder = redis.call('GET', KEYS[i])
+    if holder and holder ~= ARGV[1] then return 'conflict' end
+    kept[KEYS[i]] = true
+end
+if redis.call('EXISTS', KEYS[1]) == 0 then return 'missing' end
+for _, key in ipairs(redis.call('SMEMBERS', KEYS[3])) do
+    if not kept[key] then
+        if redis.call('GET', key) == ARGV[1] then redis.call('DEL', key) end
+        redis.call('SREM', KEYS[3], key)
+    end
+end
+for i = 4, #KEYS do
+    redis.call('SET', KEYS[i], ARGV[1])
+    redis.call('SADD', KEYS[3], KEYS[i])
+end
+redis.call('SET', KEYS[1], ARGV[2])
+return 'ok'
+";
+
+const DELETE_SCRIPT: &str = r"
+if redis.call('DEL', KEYS[1]) == 0 then return 'missing' end
+redis.call('SREM', KEYS[2], ARGV[1])
+for _, key in ipairs(redis.call('SMEMBERS', KEYS[3])) do
+    if redis.call('GET', key) == ARGV[1] then redis.call('DEL', key) end
+end
+redis.call('DEL', KEYS[3])
+return 'ok'
+";
+
+fn script_keys(entity: &str, id: &str, unique_keys: &[String]) -> Vec<String> {
+    [
+        record_key(entity, id),
+        entity_set_key(entity),
+        owned_uniques_key(entity, id),
+    ]
+    .into_iter()
+    .chain(unique_keys.iter().cloned())
+    .collect()
+}
+
+fn write_outcome(status: &str) -> Result<bool, BoxError> {
+    match status {
+        "ok" => Ok(true),
+        "missing" => Ok(false),
+        "exists" => Err("record already exists".into()),
+        "conflict" => Err("unique constraint violation".into()),
+        other => Err(format!("unexpected redis script reply: {other}").into()),
+    }
+}
+
+async fn run_write_script(
+    conn: &MultiplexedConnection,
+    script: &str,
+    keys: &[String],
+    args: &[&str],
+) -> Result<bool, BoxError> {
+    let script = redis::Script::new(script);
+    let mut invocation = script.prepare_invoke();
+    invocation.key(keys).arg(args);
+    let status: String = invocation.invoke_async(&mut conn.clone()).await?;
+    write_outcome(&status)
+}
+
+pub async fn ensure_unique_free(
+    conn: &MultiplexedConnection,
+    unique_keys: &[String],
+) -> Result<(), BoxError> {
+    if unique_keys.is_empty() {
+        return Ok(());
+    }
+    let holders: Vec<Option<String>> = conn.clone().mget(unique_keys).await?;
+    if holders.iter().any(Option::is_some) {
+        return Err("unique constraint violation".into());
+    }
+    Ok(())
+}
+
 pub async fn insert_record(
     conn: &MultiplexedConnection,
     id: &str,
     entity: &str,
     data: &Value,
+    unique_keys: &[String],
 ) -> Result<(), BoxError> {
-    let key = record_key(entity, id);
-    let set_key = entity_set_key(entity);
     let json = serde_json::to_string(data)?;
-
-    let mut pipe = redis::pipe();
-    pipe.atomic()
-        .set(&key, &json)
-        .sadd(&set_key, id);
-    pipe.exec_async(&mut conn.clone()).await?;
+    run_write_script(
+        conn,
+        INSERT_SCRIPT,
+        &script_keys(entity, id, unique_keys),
+        &[id, &json],
+    )
+    .await?;
     Ok(())
 }
 
@@ -55,15 +154,16 @@ pub async fn update_record(
     entity: &str,
     id: &str,
     data: &Value,
+    unique_keys: &[String],
 ) -> Result<bool, BoxError> {
-    let key = record_key(entity, id);
-    let exists: bool = conn.clone().exists(&key).await?;
-    if !exists {
-        return Ok(false);
-    }
     let json = serde_json::to_string(data)?;
-    conn.clone().set::<_, _, ()>(&key, &json).await?;
-    Ok(true)
+    run_write_script(
+        conn,
+        UPDATE_SCRIPT,
+        &script_keys(entity, id, unique_keys),
+        &[id, &json],
+    )
+    .await
 }
 
 pub async fn delete_record(
@@ -71,18 +171,9 @@ pub async fn delete_record(
     entity: &str,
     id: &str,
 ) -> Result<bool, BoxError> {
-    let key = record_key(entity, id);
-    let set_key = entity_set_key(entity);
-    let deleted: i64 = conn.clone().del(&key).await?;
-    if deleted > 0 {
-        conn.clone().srem::<_, _, ()>(&set_key, id).await?;
-        Ok(true)
-    } else {
-        Ok(false)
-    }
+    run_write_script(conn, DELETE_SCRIPT, &script_keys(entity, id, &[]), &[id]).await
 }
 
-#[allow(clippy::cast_possible_truncation)]
 pub async fn list_records(
     conn: &MultiplexedConnection,
     entity: &str,
@@ -91,7 +182,7 @@ pub async fn list_records(
     let set_key = entity_set_key(entity);
     let ids: Vec<String> = conn.clone().smembers(&set_key).await?;
 
-    let take_n = (limit as usize).min(ids.len());
+    let take_n = usize::try_from(limit).unwrap_or(usize::MAX).min(ids.len());
     if take_n == 0 {
         return Ok(Vec::new());
     }
@@ -114,49 +205,21 @@ pub async fn list_records(
 fn value_to_string(value: &Value) -> String {
     value
         .as_str()
-        .map(ToString::to_string)
-        .unwrap_or_else(|| value.to_string())
+        .map_or_else(|| value.to_string(), ToString::to_string)
 }
 
-fn unique_key(entity: &str, fields: &[String], values: &[Value]) -> String {
+pub fn unique_key(entity: &str, fields: &[String], data: &Value) -> String {
     let parts: Vec<String> = fields
         .iter()
-        .zip(values.iter())
-        .map(|(f, v)| format!("{f}={}", value_to_string(v)))
+        .map(|f| {
+            format!(
+                "{f}={}",
+                data.get(f)
+                    .map_or_else(|| "null".to_string(), value_to_string)
+            )
+        })
         .collect();
     format!("unique:{entity}:{}", parts.join(":"))
-}
-
-pub async fn check_unique(
-    conn: &MultiplexedConnection,
-    entity: &str,
-    fields: &[String],
-    values: &[Value],
-    excluding_id: Option<&str>,
-) -> Result<(), BoxError> {
-    if fields.is_empty() {
-        return Ok(());
-    }
-    let key = unique_key(entity, fields, values);
-    let existing: Option<String> = conn.clone().get(&key).await?;
-    match existing {
-        Some(id) if Some(id.as_str()) == excluding_id => Ok(()),
-        Some(_) => Err("unique constraint violation".into()),
-        None => {
-            let owner = excluding_id.unwrap_or("new").to_string();
-            let ok: bool = redis::cmd("SET")
-                .arg(&key)
-                .arg(&owner)
-                .arg("NX")
-                .query_async(&mut conn.clone())
-                .await?;
-            if ok {
-                Ok(())
-            } else {
-                Err("unique constraint violation".into())
-            }
-        }
-    }
 }
 
 fn fk_index_key(entity: &str, field: &str, value: &Value) -> String {
@@ -183,8 +246,7 @@ pub async fn check_fk(
             && let Ok(parsed) = serde_json::from_str::<Value>(&json)
             && parsed
                 .get(target_field)
-                .map(|v| value_to_string(v) == value_to_string(value))
-                .unwrap_or(false)
+                .is_some_and(|v| value_to_string(v) == value_to_string(value))
         {
             return Ok(());
         }
@@ -209,11 +271,44 @@ pub async fn find_children(
             && let Ok(parsed) = serde_json::from_str::<Value>(&json)
             && parsed
                 .get(child_field)
-                .map(|v| value_to_string(v) == target)
-                .unwrap_or(false)
+                .is_some_and(|v| value_to_string(v) == target)
         {
             matches.push((child_entity.to_string(), id));
         }
     }
     Ok(matches)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{script_keys, write_outcome};
+
+    #[test]
+    fn script_keys_put_record_set_and_owned_keys_before_unique_keys() {
+        let uniques = vec!["unique:pu:email=a@x".to_string()];
+        assert_eq!(
+            script_keys("pu", "k1", &uniques),
+            vec![
+                "record:pu:k1",
+                "entity:pu",
+                "uniqowned:pu:k1",
+                "unique:pu:email=a@x"
+            ]
+        );
+    }
+
+    #[test]
+    fn write_outcome_maps_script_replies() {
+        assert!(matches!(write_outcome("ok"), Ok(true)));
+        assert!(matches!(write_outcome("missing"), Ok(false)));
+        assert_eq!(
+            write_outcome("exists").map_err(|e| e.to_string()),
+            Err("record already exists".to_string())
+        );
+        assert_eq!(
+            write_outcome("conflict").map_err(|e| e.to_string()),
+            Err("unique constraint violation".to_string())
+        );
+        assert!(write_outcome("other").is_err());
+    }
 }
