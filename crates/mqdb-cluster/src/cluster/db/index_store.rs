@@ -26,23 +26,34 @@ pub struct IndexEntry {
     pub record_id: Vec<u8>,
 }
 
+const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
+
 fn encode_hex(bytes: &[u8]) -> String {
-    use std::fmt::Write;
     bytes
         .iter()
-        .fold(String::with_capacity(bytes.len() * 2), |mut acc, b| {
-            let _ = write!(acc, "{b:02x}");
-            acc
+        .flat_map(|b| {
+            [
+                char::from(HEX_DIGITS[usize::from(b >> 4)]),
+                char::from(HEX_DIGITS[usize::from(b & 0x0f)]),
+            ]
         })
+        .collect()
+}
+
+fn hex_digit(digit: u8) -> Option<u8> {
+    char::from(digit)
+        .to_digit(16)
+        .and_then(|value| u8::try_from(value).ok())
 }
 
 fn decode_hex(s: &str) -> Option<Vec<u8>> {
-    if !s.len().is_multiple_of(2) {
+    let bytes = s.as_bytes();
+    if !bytes.len().is_multiple_of(2) {
         return None;
     }
-    (0..s.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
+    bytes
+        .chunks(2)
+        .map(|pair| Some((hex_digit(pair[0])? << 4) | hex_digit(pair[1])?))
         .collect()
 }
 
@@ -667,6 +678,19 @@ mod tests {
             .unwrap();
 
         assert_eq!(store.lookup("users", "email", b"").len(), 1);
+    }
+
+    #[test]
+    fn a_replicated_delete_of_a_key_with_non_ascii_after_a_slashed_field_does_not_panic() {
+        let store = IndexStore::new(node(1));
+        let entry = IndexEntry::create("e", "f/a\u{e9}b", b"v", partition(3), "x").unwrap();
+        store.add_entry(entry.clone()).unwrap();
+
+        assert!(
+            store
+                .apply_replicated(Operation::Delete, &index_key(&entry), &[])
+                .is_ok()
+        );
     }
 
     #[test]

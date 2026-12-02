@@ -165,6 +165,13 @@ pub fn index_field_prefix(prefix: &str, entity: &str, fields: &[String]) -> Vec<
 }
 
 #[must_use]
+pub fn nests_under(field: &str, other: &str) -> bool {
+    other
+        .strip_prefix(field)
+        .is_some_and(|rest| rest.starts_with('/'))
+}
+
+#[must_use]
 pub fn index_key_ids(key: &[u8], field_prefix: &[u8], value: Option<&[u8]>) -> Option<IndexKeyIds> {
     let rest = key.strip_prefix(field_prefix)?;
     match value {

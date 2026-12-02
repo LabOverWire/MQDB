@@ -141,3 +141,68 @@ async fn create_accepts_a_unique_value_that_prefixes_a_held_value() {
         "code a was refused because a holds ab: {result:?}"
     );
 }
+
+async fn with_nested_index(tmp: &TempDir) -> Database {
+    let db = Database::open_without_background_tasks(tmp.path().join("db"))
+        .await
+        .unwrap();
+    db.add_index("items".into(), vec!["f/x".into()])
+        .await
+        .unwrap();
+    db.add_unique_constraint("items".into(), vec!["f".into()])
+        .await
+        .unwrap();
+    db.create(
+        "items".into(),
+        json!({ "id": "b", "f/x": "v", "f": "other" }),
+        None,
+        None,
+        None,
+        &ScopeConfig::default(),
+    )
+    .await
+    .unwrap();
+    db
+}
+
+#[tokio::test]
+async fn unique_check_ignores_a_key_of_a_field_nested_under_the_unique_field() {
+    let tmp = TempDir::new().unwrap();
+    let db = with_nested_index(&tmp).await;
+
+    let result = db
+        .create(
+            "items".into(),
+            json!({ "id": "c", "f": "x/v" }),
+            None,
+            None,
+            None,
+            &ScopeConfig::default(),
+        )
+        .await;
+
+    assert!(
+        result.is_ok(),
+        "f = x/v was refused because b indexes f/x = v: {result:?}"
+    );
+}
+
+#[tokio::test]
+async fn indexed_list_skips_a_key_of_a_field_nested_under_the_filtered_field() {
+    let tmp = TempDir::new().unwrap();
+    let db = with_nested_index(&tmp).await;
+
+    let rows = db
+        .list(
+            "items".into(),
+            vec![Filter::new("f".into(), FilterOp::Eq, json!("x/v"))],
+            vec![],
+            None,
+            vec![],
+            None,
+        )
+        .await
+        .unwrap();
+
+    assert!(rows.is_empty(), "b was listed for f = x/v: {rows:?}");
+}

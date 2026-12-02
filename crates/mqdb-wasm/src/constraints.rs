@@ -481,9 +481,12 @@ impl WasmDatabase {
                 let field_prefix =
                     index_field_prefix(WASM_INDEX_PREFIX, entity, &constraint_fields);
                 let encoded = Self::unique_value(&index_prefix, &field_prefix)?;
+                let verify_each = self.has_nested_index(entity, &constraint_fields)?;
                 let matches = self.storage.prefix_scan(&index_prefix).await?;
 
-                for candidate in index_candidates(&matches, &field_prefix, Some(encoded)) {
+                for candidate in
+                    index_candidates(&matches, &field_prefix, Some(encoded), verify_each)
+                {
                     if Some(candidate.id()) == current_id {
                         continue;
                     }
@@ -671,9 +674,12 @@ impl WasmDatabase {
                 let field_prefix =
                     index_field_prefix(WASM_INDEX_PREFIX, entity, &constraint_fields);
                 let encoded = Self::unique_value(&index_prefix, &field_prefix)?;
+                let verify_each = self.has_nested_index(entity, &constraint_fields)?;
                 let matches = self.storage.prefix_scan_sync(&index_prefix)?;
 
-                for candidate in index_candidates(&matches, &field_prefix, Some(encoded)) {
+                for candidate in
+                    index_candidates(&matches, &field_prefix, Some(encoded), verify_each)
+                {
                     if Some(candidate.id()) == current_id {
                         continue;
                     }

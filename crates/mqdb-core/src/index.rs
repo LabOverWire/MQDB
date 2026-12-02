@@ -4,7 +4,7 @@
 use crate::entity::Entity;
 use crate::error::Result;
 use crate::keys;
-use crate::query::{IndexKeyIds, index_key_ids};
+use crate::query::{IndexKeyIds, index_key_ids, nests_under};
 use crate::storage::{BatchWriter, Storage};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -122,7 +122,10 @@ impl IndexManager {
         field: &str,
         value: &[u8],
     ) -> Result<Vec<String>> {
-        Self::ids_for_value(storage, entity, field, value)
+        let indexed_fields = self
+            .get_indexed_fields(entity)
+            .map_or(&[][..], Vec::as_slice);
+        Self::ids_for_value(storage, entity, field, value, indexed_fields)
     }
 
     /// # Errors
@@ -132,13 +135,26 @@ impl IndexManager {
         entity: &str,
         field: &str,
         value: &[u8],
+        indexed_fields: &[String],
     ) -> Result<Vec<String>> {
         let field_prefix = Self::field_prefix(entity, field);
         let mut prefix = field_prefix.clone();
         prefix.extend_from_slice(value);
         prefix.push(keys::SEPARATOR);
         let items = storage.prefix_scan(&prefix)?;
-        Self::resolve_ids(storage, entity, field, &field_prefix, Some(value), &items)
+        Self::resolve_ids(
+            storage,
+            entity,
+            field,
+            &field_prefix,
+            Some(value),
+            Self::has_nested_field(field, indexed_fields),
+            &items,
+        )
+    }
+
+    fn has_nested_field(field: &str, indexed_fields: &[String]) -> bool {
+        indexed_fields.iter().any(|other| nests_under(field, other))
     }
 
     #[must_use]
@@ -232,12 +248,16 @@ impl IndexManager {
         };
 
         let items = storage.range_scan(&start, &end)?;
+        let indexed_fields = self
+            .get_indexed_fields(entity)
+            .map_or(&[][..], Vec::as_slice);
         Self::resolve_ids(
             storage,
             entity,
             field,
             &Self::field_prefix(entity, field),
             None,
+            Self::has_nested_field(field, indexed_fields),
             &items,
         )
     }
@@ -254,20 +274,24 @@ impl IndexManager {
         field: &str,
         field_prefix: &[u8],
         value: Option<&[u8]>,
+        verify_each: bool,
         items: &[(Vec<u8>, Vec<u8>)],
     ) -> Result<Vec<String>> {
         let mut ids = Vec::new();
         for (key, _) in items {
-            match index_key_ids(key, field_prefix, value) {
-                Some(IndexKeyIds::Exact(id)) => ids.push(id),
-                Some(IndexKeyIds::Ambiguous(candidates)) => {
-                    for id in candidates {
-                        if Self::record_holds_key(storage, entity, field, &id, key)? {
-                            ids.push(id);
-                        }
-                    }
+            let candidates = match index_key_ids(key, field_prefix, value) {
+                Some(IndexKeyIds::Exact(id)) if !verify_each => {
+                    ids.push(id);
+                    continue;
                 }
-                None => {}
+                Some(IndexKeyIds::Exact(id)) => vec![id],
+                Some(IndexKeyIds::Ambiguous(candidates)) => candidates,
+                None => continue,
+            };
+            for id in candidates {
+                if Self::record_holds_key(storage, entity, field, &id, key)? {
+                    ids.push(id);
+                }
             }
         }
         Ok(ids)
@@ -539,6 +563,31 @@ mod tests {
             1,
             "only the id with a slash needs its record read"
         );
+    }
+
+    #[test]
+    fn field_lookup_skips_a_key_of_a_field_nested_under_it() {
+        let storage = Storage::memory();
+        let mut mgr = IndexManager::new();
+        mgr.add_index(IndexDefinition::new(
+            "items".into(),
+            vec!["f".into(), "f/x".into()],
+        ));
+        for (id, data) in [
+            ("b", json!({ "f/x": "v", "f": "other" })),
+            ("c", json!({ "f": "x/v" })),
+        ] {
+            let entity = Entity::new("items".into(), id.into(), data);
+            let mut batch = storage.batch();
+            batch.insert(entity.key(), entity.serialize().unwrap());
+            mgr.update_indexes(&mut batch, &entity, None);
+            batch.commit().unwrap();
+        }
+        let value = keys::encode_value_for_index(&json!("x/v")).unwrap();
+
+        let ids = mgr.lookup_by_field(&storage, "items", "f", &value).unwrap();
+
+        assert_eq!(ids, vec!["c"]);
     }
 
     #[test]

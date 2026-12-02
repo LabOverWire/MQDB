@@ -255,6 +255,7 @@ impl ConstraintManager {
     pub fn validate_create(
         &self,
         entity: &Entity,
+        indexed_fields: &[String],
         batch: &mut BatchWriter,
         storage: &Storage,
     ) -> Result<()> {
@@ -264,7 +265,7 @@ impl ConstraintManager {
             match constraint {
                 Constraint::NotNull(c) => Self::validate_not_null(entity, c)?,
                 Constraint::Unique(c) => {
-                    Self::validate_unique(entity, c, storage)?;
+                    Self::validate_unique(entity, c, indexed_fields, storage)?;
                     Self::stage_unique_guards(entity, c, batch)?;
                 }
                 Constraint::ForeignKey(c) => Self::validate_foreign_key(entity, c, storage)?,
@@ -280,6 +281,7 @@ impl ConstraintManager {
         &self,
         entity: &Entity,
         old_entity: &Entity,
+        indexed_fields: &[String],
         batch: &mut BatchWriter,
         storage: &Storage,
     ) -> Result<()> {
@@ -289,7 +291,7 @@ impl ConstraintManager {
             match constraint {
                 Constraint::NotNull(c) => Self::validate_not_null(entity, c)?,
                 Constraint::Unique(c) => {
-                    Self::validate_unique(entity, c, storage)?;
+                    Self::validate_unique(entity, c, indexed_fields, storage)?;
                     Self::stage_unique_guards_update(entity, old_entity, c, batch)?;
                 }
                 Constraint::ForeignKey(c) => Self::validate_foreign_key(entity, c, storage)?,
@@ -618,13 +620,19 @@ impl ConstraintManager {
     fn validate_unique(
         entity: &Entity,
         constraint: &UniqueConstraint,
+        indexed_fields: &[String],
         storage: &Storage,
     ) -> Result<()> {
         for field in &constraint.fields {
             if let Some(value) = entity.get_field(field) {
                 let value_bytes = keys::encode_value_for_index(value)?;
-                let holders =
-                    IndexManager::ids_for_value(storage, &entity.name, field, &value_bytes)?;
+                let holders = IndexManager::ids_for_value(
+                    storage,
+                    &entity.name,
+                    field,
+                    &value_bytes,
+                    indexed_fields,
+                )?;
                 if holders.iter().any(|holder| holder != &entity.id) {
                     return Err(Error::UniqueViolation {
                         entity: entity.name.clone(),
@@ -796,7 +804,45 @@ mod tests {
     fn check_unique(storage: &Storage, id: &str, code: &str) -> Result<()> {
         let constraint = UniqueConstraint::new("items", vec!["code".to_string()]);
         let entity = Entity::new("items".into(), id.into(), json!({ "code": code }));
-        ConstraintManager::validate_unique(&entity, &constraint, storage)
+        ConstraintManager::validate_unique(&entity, &constraint, &["code".to_string()], storage)
+    }
+
+    #[test]
+    fn unique_check_ignores_a_key_of_a_field_nested_under_the_unique_field() {
+        let storage = Storage::memory();
+        let fields = vec!["f".to_string(), "f/x".to_string()];
+        let mut indexes = IndexManager::new();
+        indexes.add_index(crate::index::IndexDefinition::new(
+            "items".into(),
+            fields.clone(),
+        ));
+        let holder = Entity::new(
+            "items".into(),
+            "b".into(),
+            json!({ "f/x": "v", "f": "other" }),
+        );
+        let mut batch = storage.batch();
+        batch.insert(holder.key(), holder.serialize().unwrap());
+        indexes.update_indexes(&mut batch, &holder, None);
+        batch.commit().unwrap();
+        let mut manager = ConstraintManager::new();
+        manager.add_constraint(Constraint::Unique(UniqueConstraint::new(
+            "items",
+            vec!["f".to_string()],
+        )));
+
+        let taken = Entity::new("items".into(), "c".into(), json!({ "f": "other" }));
+        let free = Entity::new("items".into(), "c".into(), json!({ "f": "x/v" }));
+
+        assert!(matches!(
+            manager.validate_create(&taken, &fields, &mut storage.batch(), &storage),
+            Err(Error::UniqueViolation { .. })
+        ));
+        assert!(
+            manager
+                .validate_create(&free, &fields, &mut storage.batch(), &storage)
+                .is_ok()
+        );
     }
 
     #[test]

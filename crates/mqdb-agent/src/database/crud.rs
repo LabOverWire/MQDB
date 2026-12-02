@@ -155,6 +155,15 @@ impl Database {
             .await
     }
 
+    async fn indexed_fields(&self, entity_name: &str) -> Vec<String> {
+        self.index_manager
+            .read()
+            .await
+            .get_indexed_fields(entity_name)
+            .cloned()
+            .unwrap_or_default()
+    }
+
     async fn insert_new_record(
         &self,
         entity_name: String,
@@ -207,8 +216,14 @@ impl Database {
             batch.expect_absent(entity.key());
         }
 
+        let indexed_fields = self.indexed_fields(&entity_name).await;
         let constraint_manager = self.constraint_manager.read().await;
-        constraint_manager.validate_create(&constraint_entity, &mut batch, &self.storage)?;
+        constraint_manager.validate_create(
+            &constraint_entity,
+            &indexed_fields,
+            &mut batch,
+            &self.storage,
+        )?;
         drop(constraint_manager);
 
         batch.insert(entity.key(), entity.serialize()?);
@@ -422,10 +437,12 @@ impl Database {
 
         let mut batch = self.storage.batch();
 
+        let indexed_fields = self.indexed_fields(entity_name).await;
         let constraint_manager = self.constraint_manager.read().await;
         constraint_manager.validate_update(
             &constraint_new,
             &constraint_old,
+            &indexed_fields,
             &mut batch,
             &self.storage,
         )?;

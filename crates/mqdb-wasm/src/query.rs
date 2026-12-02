@@ -5,7 +5,9 @@ use super::{
     CountOptions, FilterJs, JsValue, ListOptions, SortOrderJs, WasmDatabase, wasm_bindgen,
 };
 use mqdb_core::keys::{WASM_INDEX_PREFIX, encode_value_for_index};
-use mqdb_core::query::{IndexKeyIds, build_index_key, index_field_prefix, index_key_ids};
+use mqdb_core::query::{
+    IndexKeyIds, build_index_key, index_field_prefix, index_key_ids, nests_under,
+};
 
 const MAX_FILTERS: usize = mqdb_core::types::MAX_FILTERS;
 const MAX_SORT_FIELDS: usize = mqdb_core::types::MAX_SORT_FIELDS;
@@ -57,6 +59,7 @@ pub(crate) fn index_candidates<'k>(
     entries: &'k [(Vec<u8>, Vec<u8>)],
     field_prefix: &[u8],
     value: Option<&[u8]>,
+    verify_each: bool,
 ) -> Vec<IndexCandidate<'k>> {
     entries
         .iter()
@@ -64,7 +67,7 @@ pub(crate) fn index_candidates<'k>(
             Some(IndexKeyIds::Exact(id)) => vec![IndexCandidate {
                 key,
                 id,
-                verify: false,
+                verify: verify_each,
             }],
             Some(IndexKeyIds::Ambiguous(ids)) => ids
                 .into_iter()
@@ -365,6 +368,20 @@ impl WasmDatabase {
         Ok(None)
     }
 
+    pub(crate) fn has_nested_index(
+        &self,
+        entity: &str,
+        fields: &[String],
+    ) -> Result<bool, JsValue> {
+        let inner = self.borrow_inner()?;
+        let name = fields.join("_");
+        Ok(inner.indexes.get(entity).is_some_and(|index_defs| {
+            index_defs
+                .iter()
+                .any(|other| nests_under(&name, &other.join("_")))
+        }))
+    }
+
     fn find_equality_index<'a>(
         &self,
         entity: &str,
@@ -436,9 +453,15 @@ impl WasmDatabase {
         index_prefix.extend_from_slice(&encoded_value);
         index_prefix.push(b'/');
 
+        let verify_each = self.has_nested_index(entity, &field)?;
         let index_entries = self.storage.prefix_scan(&index_prefix).await?;
         let mut records = Vec::with_capacity(index_entries.len());
-        for candidate in index_candidates(&index_entries, &field_prefix, Some(&encoded_value)) {
+        for candidate in index_candidates(
+            &index_entries,
+            &field_prefix,
+            Some(&encoded_value),
+            verify_each,
+        ) {
             let data = self.storage.get(&candidate.data_key(entity)).await?;
             if let Some(record) = candidate.record(entity, &field, data)? {
                 records.push(record);
@@ -473,9 +496,15 @@ impl WasmDatabase {
         index_prefix.extend_from_slice(&encoded_value);
         index_prefix.push(b'/');
 
+        let verify_each = self.has_nested_index(entity, &field)?;
         let index_entries = self.storage.prefix_scan_sync(&index_prefix)?;
         let mut records = Vec::with_capacity(index_entries.len());
-        for candidate in index_candidates(&index_entries, &field_prefix, Some(&encoded_value)) {
+        for candidate in index_candidates(
+            &index_entries,
+            &field_prefix,
+            Some(&encoded_value),
+            verify_each,
+        ) {
             let data = self.storage.get_sync(&candidate.data_key(entity))?;
             if let Some(record) = candidate.record(entity, &field, data)? {
                 records.push(record);
@@ -513,8 +542,9 @@ impl WasmDatabase {
         let index_entries = self.storage.range_scan(&start, &end).await?;
         let field = [field];
         let field_prefix = index_field_prefix(WASM_INDEX_PREFIX, entity, &field);
+        let verify_each = self.has_nested_index(entity, &field)?;
         let mut records = Vec::with_capacity(index_entries.len());
-        for candidate in index_candidates(&index_entries, &field_prefix, None) {
+        for candidate in index_candidates(&index_entries, &field_prefix, None, verify_each) {
             let data = self.storage.get(&candidate.data_key(entity)).await?;
             if let Some(record) = candidate.record(entity, &field, data)? {
                 records.push(record);
@@ -548,8 +578,9 @@ impl WasmDatabase {
         let index_entries = self.storage.range_scan_sync(&start, &end)?;
         let field = [field];
         let field_prefix = index_field_prefix(WASM_INDEX_PREFIX, entity, &field);
+        let verify_each = self.has_nested_index(entity, &field)?;
         let mut records = Vec::with_capacity(index_entries.len());
-        for candidate in index_candidates(&index_entries, &field_prefix, None) {
+        for candidate in index_candidates(&index_entries, &field_prefix, None, verify_each) {
             let data = self.storage.get_sync(&candidate.data_key(entity))?;
             if let Some(record) = candidate.record(entity, &field, data)? {
                 records.push(record);
@@ -659,5 +690,61 @@ impl WasmDatabase {
         } else {
             value
         }
+    }
+}
+
+#[cfg(test)]
+mod nested_index_tests {
+    use super::{FilterJs, WasmDatabase};
+    use serde_json::json;
+
+    fn store(db: &WasmDatabase, id: &str, value: &serde_json::Value) {
+        let mut batch = db.storage.batch();
+        batch.insert(
+            format!("data/items/{id}").into_bytes(),
+            serde_json::to_vec(value).unwrap(),
+        );
+        db.update_indexes_batch(&mut batch, "items", id, value, None)
+            .unwrap();
+        batch.commit_sync().unwrap();
+    }
+
+    fn with_nested_index() -> WasmDatabase {
+        let db = WasmDatabase::new();
+        db.add_unique_constraint("items".into(), vec!["f".into()])
+            .unwrap();
+        db.add_unique_constraint("items".into(), vec!["f/x".into()])
+            .unwrap();
+        store(&db, "b", &json!({ "id": "b", "f/x": "v", "f": "other" }));
+        db
+    }
+
+    #[test]
+    fn equality_scan_skips_a_key_of_a_field_nested_under_it() {
+        let db = with_nested_index();
+        store(&db, "c", &json!({ "id": "c", "f": "x/v" }));
+        let filter = FilterJs {
+            field: "f".into(),
+            op: "eq".into(),
+            value: json!("x/v"),
+        };
+
+        let (records, _) = db
+            .try_index_scans_sync("items", &[filter])
+            .unwrap()
+            .unwrap();
+
+        let ids: Vec<&str> = records.iter().filter_map(|r| r["id"].as_str()).collect();
+        assert_eq!(ids, vec!["c"]);
+    }
+
+    #[test]
+    fn unique_check_ignores_a_key_of_a_field_nested_under_it() {
+        let db = with_nested_index();
+
+        assert!(
+            db.validate_unique_sync("items", &json!({ "id": "c", "f": "x/v" }), None)
+                .is_ok()
+        );
     }
 }
