@@ -3,6 +3,7 @@
 
 use crate::entity::Entity;
 use crate::error::{Error, Result};
+use crate::index::IndexManager;
 use crate::keys;
 use crate::storage::{BatchWriter, Storage};
 use crate::types::OwnershipConfig;
@@ -622,19 +623,14 @@ impl ConstraintManager {
         for field in &constraint.fields {
             if let Some(value) = entity.get_field(field) {
                 let value_bytes = keys::encode_value_for_index(value)?;
-                let prefix = keys::encode_index_prefix(&entity.name, field, Some(&value_bytes));
-                let existing = storage.prefix_scan(&prefix)?;
-
-                for (key, _) in existing {
-                    if let Some(existing_id) = Self::extract_id_from_index_key(&key)
-                        && existing_id != entity.id
-                    {
-                        return Err(Error::UniqueViolation {
-                            entity: entity.name.clone(),
-                            field: field.clone(),
-                            value: String::from_utf8_lossy(&value_bytes).to_string(),
-                        });
-                    }
+                let holders =
+                    IndexManager::ids_for_value(storage, &entity.name, field, &value_bytes)?;
+                if holders.iter().any(|holder| holder != &entity.id) {
+                    return Err(Error::UniqueViolation {
+                        entity: entity.name.clone(),
+                        field: field.clone(),
+                        value: String::from_utf8_lossy(&value_bytes).to_string(),
+                    });
                 }
             }
         }
@@ -702,14 +698,6 @@ impl ConstraintManager {
         }
 
         Ok(referencing_ids)
-    }
-
-    fn extract_id_from_index_key(key: &[u8]) -> Option<String> {
-        if let Some(last_slash) = key.iter().rposition(|&b| b == b'/') {
-            String::from_utf8(key[last_slash + 1..].to_vec()).ok()
-        } else {
-            None
-        }
     }
 
     /// # Errors
@@ -796,6 +784,55 @@ impl Default for ConstraintManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn unique_items(records: &[(&str, &str)]) -> Storage {
+        let storage = Storage::memory();
+        let mut indexes = IndexManager::new();
+        indexes.add_index(crate::index::IndexDefinition::new(
+            "items".into(),
+            vec!["code".into()],
+        ));
+        for (id, code) in records {
+            let entity = Entity::new("items".into(), (*id).into(), json!({ "code": code }));
+            let mut batch = storage.batch();
+            batch.insert(entity.key(), entity.serialize().unwrap());
+            indexes.update_indexes(&mut batch, &entity, None);
+            batch.commit().unwrap();
+        }
+        storage
+    }
+
+    fn check_unique(storage: &Storage, id: &str, code: &str) -> Result<()> {
+        let constraint = UniqueConstraint::new("items", vec!["code".to_string()]);
+        let entity = Entity::new("items".into(), id.into(), json!({ "code": code }));
+        ConstraintManager::validate_unique(&entity, &constraint, storage)
+    }
+
+    #[test]
+    fn unique_check_sees_a_holder_whose_id_has_a_slash() {
+        let storage = unique_items(&[("a/b", "v"), ("b", "w")]);
+        assert!(matches!(
+            check_unique(&storage, "b", "v"),
+            Err(Error::UniqueViolation { .. })
+        ));
+        assert!(check_unique(&storage, "a/b", "v").is_ok());
+    }
+
+    #[test]
+    fn unique_check_ignores_values_that_only_share_a_prefix() {
+        let storage = unique_items(&[("a", "ab")]);
+        assert!(check_unique(&storage, "b", "a").is_ok());
+    }
+
+    #[test]
+    fn unique_check_ignores_a_holder_of_a_longer_value_with_a_slash() {
+        let storage = unique_items(&[("z", "x/y")]);
+        assert!(check_unique(&storage, "q", "x").is_ok());
+        assert!(matches!(
+            check_unique(&storage, "q", "x/y"),
+            Err(Error::UniqueViolation { .. })
+        ));
+    }
 
     #[test]
     fn test_constraint_creation() {

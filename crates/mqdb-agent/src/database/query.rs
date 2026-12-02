@@ -487,7 +487,9 @@ impl Database {
         let mut batch = self.storage.batch();
         let mut removed = 0usize;
         for key in candidate_keys {
-            if key.ends_with(&id_suffix) {
+            if key.ends_with(&id_suffix)
+                && !self.names_stored_record(entity_name, &key[entity_index_prefix.len()..])?
+            {
                 batch.remove(key);
                 removed += 1;
             }
@@ -496,6 +498,24 @@ impl Database {
             batch.commit()?;
         }
         Ok(removed)
+    }
+
+    fn names_stored_record(&self, entity_name: &str, key_rest: &[u8]) -> Result<bool> {
+        for (at, _) in key_rest
+            .iter()
+            .enumerate()
+            .filter(|(_, byte)| **byte == keys::SEPARATOR)
+        {
+            if let Ok(candidate) = std::str::from_utf8(&key_rest[at + 1..])
+                && self
+                    .storage
+                    .get(&keys::encode_data_key(entity_name, candidate))?
+                    .is_some()
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// # Errors
@@ -757,6 +777,32 @@ mod stale_index_tests {
         assert!(
             db.storage.get(&real_key).unwrap().is_some(),
             "live index entry must survive self-heal",
+        );
+    }
+
+    #[tokio::test]
+    async fn purge_keeps_the_index_entry_of_a_live_id_ending_in_the_purged_id() {
+        let (_tmp, db) = test_db().await;
+        db.add_index("items".to_string(), vec!["tag".to_string()])
+            .await
+            .unwrap();
+        db.restore_record("items".to_string(), json!({ "id": "a/b", "tag": "x" }))
+            .await
+            .unwrap();
+
+        let live_value = keys::encode_value_for_index(&json!("x")).unwrap();
+        let live_key = keys::encode_index_key("items", "tag", &live_value, "a/b");
+        let stale_value = keys::encode_value_for_index(&json!("y")).unwrap();
+        let stale_key = keys::encode_index_key("items", "tag", &stale_value, "b");
+        let mut batch = db.storage.batch();
+        batch.insert(stale_key.clone(), Vec::new());
+        batch.commit().unwrap();
+
+        assert_eq!(db.purge_stale_index_entries("items", "b").unwrap(), 1);
+        assert!(db.storage.get(&stale_key).unwrap().is_none());
+        assert!(
+            db.storage.get(&live_key).unwrap().is_some(),
+            "the entry of a/b must survive a purge of b"
         );
     }
 

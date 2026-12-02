@@ -1305,6 +1305,27 @@ mod concurrency_tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn ttl_sweep_reaps_an_expired_id_with_a_slash() {
+        let (_tmp, db) = test_db().await;
+        db.restore_record("hold".to_string(), json!({ "id": "a/b", "ttl_secs": 1 }))
+            .await
+            .unwrap();
+        let after_expiry = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 100;
+
+        assert_eq!(db.ttl_cleanup_pass_for_test(after_expiry).await, 1);
+        assert!(
+            db.storage
+                .get(&keys::encode_data_key("hold", "a/b"))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn create_with_huge_ttl_secs_never_expires() {
         let (tmp_dir, db) = test_db().await;
         let scope = ScopeConfig::default();

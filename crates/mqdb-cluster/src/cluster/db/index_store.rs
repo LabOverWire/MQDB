@@ -228,27 +228,15 @@ impl IndexStore {
                 self.add_entry(entry).or(Ok(()))
             }
             Operation::Delete => {
-                let parts: Vec<&str> = id.strip_prefix("gidx/").unwrap_or(id).split('/').collect();
-                if parts.len() >= 4 {
-                    let entity = parts[0];
-                    let field = parts[1];
-                    let value_hex = parts[2];
-                    let rest = &parts[3..];
-
-                    if rest.len() >= 2 {
-                        let data_partition_str = rest[rest.len() - 2];
-                        let record_id = rest[rest.len() - 1];
-
-                        if let Ok(dp) = data_partition_str
-                            .strip_prefix('p')
-                            .unwrap_or(data_partition_str)
-                            .parse::<u16>()
-                            && let Some(p) = PartitionId::new(dp)
-                        {
-                            let value = decode_hex(value_hex).unwrap_or_default();
-                            self.remove_entry(entity, field, &value, p, record_id).ok();
-                        }
-                    }
+                if let Some(key) = ParsedIndexKey::parse(id) {
+                    self.remove_entry(
+                        key.entity,
+                        key.field,
+                        &key.value,
+                        key.data_partition,
+                        key.record_id,
+                    )
+                    .ok();
                 }
                 Ok(())
             }
@@ -365,6 +353,39 @@ impl std::fmt::Debug for IndexStore {
             .field("node_id", &self.node_id)
             .field("entry_count", &self.count())
             .finish_non_exhaustive()
+    }
+}
+
+struct ParsedIndexKey<'k> {
+    entity: &'k str,
+    field: &'k str,
+    value: Vec<u8>,
+    data_partition: PartitionId,
+    record_id: &'k str,
+}
+
+impl<'k> ParsedIndexKey<'k> {
+    fn parse(key: &'k str) -> Option<Self> {
+        let mut parts = key.strip_prefix("gidx/").unwrap_or(key).splitn(5, '/');
+        let entity = parts.next()?;
+        let field = parts.next()?;
+        let value_hex = parts.next()?;
+        let partition = parts.next()?;
+        let record_id = parts.next()?;
+        let data_partition = PartitionId::new(
+            partition
+                .strip_prefix('p')
+                .unwrap_or(partition)
+                .parse::<u16>()
+                .ok()?,
+        )?;
+        Some(Self {
+            entity,
+            field,
+            value: decode_hex(value_hex).unwrap_or_default(),
+            data_partition,
+            record_id,
+        })
     }
 }
 
@@ -633,6 +654,19 @@ mod tests {
     fn a_replicated_delete_by_index_key_removes_the_entry() {
         let store = IndexStore::new(node(1));
         let entry = IndexEntry::create("users", "email", b"a@x.com", partition(3), "u1").unwrap();
+        store.add_entry(entry.clone()).unwrap();
+
+        store
+            .apply_replicated(Operation::Delete, &index_key(&entry), &[])
+            .unwrap();
+
+        assert!(store.lookup("users", "email", b"a@x.com").is_empty());
+    }
+
+    #[test]
+    fn a_replicated_delete_removes_the_entry_of_an_id_with_a_slash() {
+        let store = IndexStore::new(node(1));
+        let entry = IndexEntry::create("users", "email", b"a@x.com", partition(3), "a/b").unwrap();
         store.add_entry(entry.clone()).unwrap();
 
         store

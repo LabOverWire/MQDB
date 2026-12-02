@@ -5,10 +5,79 @@ use super::{
     CountOptions, FilterJs, JsValue, ListOptions, SortOrderJs, WasmDatabase, wasm_bindgen,
 };
 use mqdb_core::keys::{WASM_INDEX_PREFIX, encode_value_for_index};
+use mqdb_core::query::{IndexKeyIds, build_index_key, index_field_prefix, index_key_ids};
 
 const MAX_FILTERS: usize = mqdb_core::types::MAX_FILTERS;
 const MAX_SORT_FIELDS: usize = mqdb_core::types::MAX_SORT_FIELDS;
 const MAX_LIST_RESULTS: usize = mqdb_core::types::MAX_LIST_RESULTS;
+
+pub(crate) struct IndexCandidate<'k> {
+    key: &'k [u8],
+    id: String,
+    verify: bool,
+}
+
+impl IndexCandidate<'_> {
+    pub(crate) fn data_key(&self, entity: &str) -> Vec<u8> {
+        mqdb_core::keys::encode_data_key(entity, &self.id)
+    }
+
+    pub(crate) fn id(&self) -> &str {
+        &self.id
+    }
+
+    pub(crate) fn needs_record(&self) -> bool {
+        self.verify
+    }
+
+    fn holds(&self, entity: &str, fields: &[String], record: &serde_json::Value) -> bool {
+        !self.verify
+            || build_index_key(entity, &self.id, fields, record, WASM_INDEX_PREFIX)
+                .ok()
+                .flatten()
+                .is_some_and(|key| key == self.key)
+    }
+
+    pub(crate) fn record(
+        &self,
+        entity: &str,
+        fields: &[String],
+        data: Option<Vec<u8>>,
+    ) -> Result<Option<serde_json::Value>, JsValue> {
+        let Some(data) = data else {
+            return Ok(None);
+        };
+        let parsed: serde_json::Value = serde_json::from_slice(&data)
+            .map_err(|e| JsValue::from_str(&format!("deserialization error: {e}")))?;
+        Ok(self.holds(entity, fields, &parsed).then_some(parsed))
+    }
+}
+
+pub(crate) fn index_candidates<'k>(
+    entries: &'k [(Vec<u8>, Vec<u8>)],
+    field_prefix: &[u8],
+    value: Option<&[u8]>,
+) -> Vec<IndexCandidate<'k>> {
+    entries
+        .iter()
+        .flat_map(|(key, _)| match index_key_ids(key, field_prefix, value) {
+            Some(IndexKeyIds::Exact(id)) => vec![IndexCandidate {
+                key,
+                id,
+                verify: false,
+            }],
+            Some(IndexKeyIds::Ambiguous(ids)) => ids
+                .into_iter()
+                .map(|id| IndexCandidate {
+                    key,
+                    id,
+                    verify: true,
+                })
+                .collect(),
+            None => Vec::new(),
+        })
+        .collect()
+}
 
 type ScanResult = Option<(Vec<serde_json::Value>, Vec<FilterJs>)>;
 type RangeBoundsResult = (
@@ -366,20 +435,18 @@ impl WasmDatabase {
 
         let encoded_value = encode_value_for_index(&matched_filter.value)
             .map_err(|e| JsValue::from_str(&e.to_string()))?;
-        let mut index_prefix = format!("index/{entity}/{}/", matched_filter.field).into_bytes();
+        let field = [matched_filter.field.clone()];
+        let field_prefix = index_field_prefix(WASM_INDEX_PREFIX, entity, &field);
+        let mut index_prefix = field_prefix.clone();
         index_prefix.extend_from_slice(&encoded_value);
         index_prefix.push(b'/');
 
         let index_entries = self.storage.prefix_scan(&index_prefix).await?;
-        let ids = mqdb_core::query::extract_ids_from_index_keys(&index_entries);
-
-        let mut records = Vec::with_capacity(ids.len());
-        for id in &ids {
-            let data_key = format!("data/{entity}/{id}");
-            if let Some(data) = self.storage.get(data_key.as_bytes()).await? {
-                let parsed: serde_json::Value = serde_json::from_slice(&data)
-                    .map_err(|e| JsValue::from_str(&format!("deserialization error: {e}")))?;
-                records.push(parsed);
+        let mut records = Vec::with_capacity(index_entries.len());
+        for candidate in index_candidates(&index_entries, &field_prefix, Some(&encoded_value)) {
+            let data = self.storage.get(&candidate.data_key(entity)).await?;
+            if let Some(record) = candidate.record(entity, &field, data)? {
+                records.push(record);
             }
         }
 
@@ -405,20 +472,18 @@ impl WasmDatabase {
 
         let encoded_value = encode_value_for_index(&matched_filter.value)
             .map_err(|e| JsValue::from_str(&e.to_string()))?;
-        let mut index_prefix = format!("index/{entity}/{}/", matched_filter.field).into_bytes();
+        let field = [matched_filter.field.clone()];
+        let field_prefix = index_field_prefix(WASM_INDEX_PREFIX, entity, &field);
+        let mut index_prefix = field_prefix.clone();
         index_prefix.extend_from_slice(&encoded_value);
         index_prefix.push(b'/');
 
         let index_entries = self.storage.prefix_scan_sync(&index_prefix)?;
-        let ids = mqdb_core::query::extract_ids_from_index_keys(&index_entries);
-
-        let mut records = Vec::with_capacity(ids.len());
-        for id in &ids {
-            let data_key = format!("data/{entity}/{id}");
-            if let Some(data) = self.storage.get_sync(data_key.as_bytes())? {
-                let parsed: serde_json::Value = serde_json::from_slice(&data)
-                    .map_err(|e| JsValue::from_str(&format!("deserialization error: {e}")))?;
-                records.push(parsed);
+        let mut records = Vec::with_capacity(index_entries.len());
+        for candidate in index_candidates(&index_entries, &field_prefix, Some(&encoded_value)) {
+            let data = self.storage.get_sync(&candidate.data_key(entity))?;
+            if let Some(record) = candidate.record(entity, &field, data)? {
+                records.push(record);
             }
         }
 
@@ -451,15 +516,13 @@ impl WasmDatabase {
         );
 
         let index_entries = self.storage.range_scan(&start, &end).await?;
-        let ids = mqdb_core::query::extract_ids_from_index_keys(&index_entries);
-
-        let mut records = Vec::with_capacity(ids.len());
-        for id in &ids {
-            let data_key = format!("data/{entity}/{id}");
-            if let Some(data) = self.storage.get(data_key.as_bytes()).await? {
-                let parsed: serde_json::Value = serde_json::from_slice(&data)
-                    .map_err(|e| JsValue::from_str(&format!("deserialization error: {e}")))?;
-                records.push(parsed);
+        let field = [field];
+        let field_prefix = index_field_prefix(WASM_INDEX_PREFIX, entity, &field);
+        let mut records = Vec::with_capacity(index_entries.len());
+        for candidate in index_candidates(&index_entries, &field_prefix, None) {
+            let data = self.storage.get(&candidate.data_key(entity)).await?;
+            if let Some(record) = candidate.record(entity, &field, data)? {
+                records.push(record);
             }
         }
 
@@ -488,15 +551,13 @@ impl WasmDatabase {
         );
 
         let index_entries = self.storage.range_scan_sync(&start, &end)?;
-        let ids = mqdb_core::query::extract_ids_from_index_keys(&index_entries);
-
-        let mut records = Vec::with_capacity(ids.len());
-        for id in &ids {
-            let data_key = format!("data/{entity}/{id}");
-            if let Some(data) = self.storage.get_sync(data_key.as_bytes())? {
-                let parsed: serde_json::Value = serde_json::from_slice(&data)
-                    .map_err(|e| JsValue::from_str(&format!("deserialization error: {e}")))?;
-                records.push(parsed);
+        let field = [field];
+        let field_prefix = index_field_prefix(WASM_INDEX_PREFIX, entity, &field);
+        let mut records = Vec::with_capacity(index_entries.len());
+        for candidate in index_candidates(&index_entries, &field_prefix, None) {
+            let data = self.storage.get_sync(&candidate.data_key(entity))?;
+            if let Some(record) = candidate.record(entity, &field, data)? {
+                records.push(record);
             }
         }
 
