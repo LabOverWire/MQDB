@@ -563,26 +563,26 @@ mod tests {
     impl AuthProvider for DenyAllAuthProvider {
         fn authenticate<'a>(
             &'a self,
-            _connect: &'a ConnectPacket,
-            _client_addr: SocketAddr,
+            _: &'a ConnectPacket,
+            _: SocketAddr,
         ) -> Pin<Box<dyn Future<Output = Result<AuthResult>> + Send + 'a>> {
             Box::pin(async { Ok(AuthResult::success()) })
         }
 
         fn authorize_publish<'a>(
             &'a self,
-            _client_id: &str,
-            _user_id: Option<&'a str>,
-            _topic: &'a str,
+            _: &str,
+            _: Option<&'a str>,
+            _: &'a str,
         ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
             Box::pin(async { false })
         }
 
         fn authorize_subscribe<'a>(
             &'a self,
-            _client_id: &str,
-            _user_id: Option<&'a str>,
-            _topic_filter: &'a str,
+            _: &str,
+            _: Option<&'a str>,
+            _: &'a str,
         ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
             Box::pin(async { false })
         }
@@ -1358,7 +1358,7 @@ mod tests {
 
     #[tokio::test]
     async fn scoped_events_need_view_access_to_the_scope_record() {
-        let (_tmp, provider, _db) = scope_access_provider().await;
+        let (tmp, provider, db) = scope_access_provider().await;
         for filter in [
             "$DB/lists/L1/#",
             "$DB/lists/L1/events/#",
@@ -1393,12 +1393,14 @@ mod tests {
                     .await
             );
         }
+        drop(db);
+        drop(tmp);
     }
 
     #[tokio::test]
     async fn a_share_opens_scoped_events_and_a_revoke_closes_new_subscriptions() {
         use crate::database::{GranteeIdentity, ShareActor};
-        let (_tmp, provider, db) = scope_access_provider().await;
+        let (tmp, provider, db) = scope_access_provider().await;
         let filter = "$DB/lists/L1/#";
         let ownership = OwnershipConfig::parse("lists=ownerId").unwrap();
         for (grantee, permission) in [("vera", "view"), ("ed", "edit")] {
@@ -1453,11 +1455,13 @@ mod tests {
                 .authorize_subscribe("c", Some("vera"), filter)
                 .await
         );
+        drop(db);
+        drop(tmp);
     }
 
     #[tokio::test]
     async fn a_scope_that_does_not_exist_yet_is_closed_to_non_admins() {
-        let (_tmp, provider, _db) = scope_access_provider().await;
+        let (tmp, provider, db) = scope_access_provider().await;
         let filter = "$DB/lists/not-created-yet/#";
         assert!(
             !provider
@@ -1469,11 +1473,13 @@ mod tests {
                 .authorize_subscribe("c", Some("root"), filter)
                 .await
         );
+        drop(db);
+        drop(tmp);
     }
 
     #[tokio::test]
     async fn wildcards_across_scopes_are_admin_only() {
-        let (_tmp, provider, _db) = scope_access_provider().await;
+        let (tmp, provider, db) = scope_access_provider().await;
         for filter in [
             "$DB/lists/#",
             "$DB/lists/+/#",
@@ -1496,11 +1502,13 @@ mod tests {
                     .await
             );
         }
+        drop(db);
+        drop(tmp);
     }
 
     #[tokio::test]
     async fn owning_a_prefix_of_a_scope_value_grants_nothing_over_it() {
-        let (_tmp, provider, _db) = scope_access_provider().await;
+        let (tmp, provider, db) = scope_access_provider().await;
         assert!(
             provider
                 .authorize_subscribe("c", Some("mallory"), "$DB/lists/a/#")
@@ -1521,11 +1529,13 @@ mod tests {
             .event_topic(0),
             "$DB/lists/a/#"
         ));
+        drop(db);
+        drop(tmp);
     }
 
     #[tokio::test]
     async fn other_subscriptions_are_untouched_by_scope_access() {
-        let (_tmp, provider, _db) = scope_access_provider().await;
+        let (tmp, provider, db) = scope_access_provider().await;
         for filter in [
             "$DB/items/events/#",
             "$DB/+/events/#",
@@ -1540,6 +1550,8 @@ mod tests {
                 "{filter} must stay open"
             );
         }
+        drop(db);
+        drop(tmp);
     }
 
     #[tokio::test]

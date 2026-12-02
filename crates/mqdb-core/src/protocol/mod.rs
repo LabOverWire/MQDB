@@ -137,7 +137,7 @@ type ListOptions = (
     Option<Vec<String>>,
 );
 
-#[allow(clippy::must_use_candidate)]
+#[must_use]
 pub fn parse_admin_topic(topic: &str) -> Option<AdminOperation> {
     if topic == "$DB/_health" {
         return Some(AdminOperation::Health);
@@ -230,7 +230,7 @@ pub fn parse_admin_topic(topic: &str) -> Option<AdminOperation> {
     }
 }
 
-#[allow(clippy::must_use_candidate)]
+#[must_use]
 pub fn parse_db_topic(topic: &str) -> Option<DbOperation> {
     let parts: Vec<&str> = topic.strip_prefix("$DB/")?.split('/').collect();
 
@@ -477,7 +477,6 @@ fn extract_read_options(data: &Value) -> (Vec<String>, Option<Vec<String>>) {
     (includes, projection)
 }
 
-#[allow(clippy::cast_possible_truncation)]
 fn extract_list_options(data: &Value) -> ListOptions {
     let filters: Vec<Filter> = data
         .get("filters")
@@ -496,11 +495,11 @@ fn extract_list_options(data: &Value) -> ListOptions {
             let limit = data
                 .get("limit")
                 .and_then(serde_json::Value::as_u64)
-                .map(|v| v as usize);
+                .map(|v| usize::try_from(v).unwrap_or(usize::MAX));
             let offset = data
                 .get("offset")
                 .and_then(serde_json::Value::as_u64)
-                .map(|v| v as usize);
+                .map(|v| usize::try_from(v).unwrap_or(usize::MAX));
             match (limit, offset) {
                 (Some(l), Some(o)) => Some(Pagination::new(l, o)),
                 (Some(l), None) => Some(Pagination::new(l, 0)),

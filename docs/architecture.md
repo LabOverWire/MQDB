@@ -551,6 +551,8 @@ Writes forwarded to remote primaries publish change events fire-and-forget on th
 ```
 db.create("users", json!({...}))
     ↓
+Refuse an entity name containing `/`
+    ↓
 Apply schema defaults (if schema exists)
     ↓
 Refuse a client id no topic level can address (empty, over 512 bytes, `/` `+` `#` or NUL, or `create` `list` `shared` `events`)

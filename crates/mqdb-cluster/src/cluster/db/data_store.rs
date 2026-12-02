@@ -6,7 +6,7 @@ use crate::cluster::protocol::Operation;
 use crate::cluster::{NodeId, PartitionId};
 use bebytes::BeBytes;
 use std::collections::{HashMap, HashSet};
-use std::sync::{Mutex, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Mutex, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 #[derive(Debug, Clone, PartialEq, Eq, BeBytes)]
 pub struct DbEntity {
@@ -138,15 +138,15 @@ impl DbDataStore {
     }
 
     fn read_entities(&self) -> RwLockReadGuard<'_, HashMap<String, DbEntity>> {
-        self.entities.read().expect("db entity lock poisoned")
+        self.entities.read().unwrap_or_else(PoisonError::into_inner)
     }
 
     fn write_entities(&self) -> RwLockWriteGuard<'_, HashMap<String, DbEntity>> {
-        self.entities.write().expect("db entity lock poisoned")
+        self.entities
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// # Panics
-    /// Panics if the internal lock is poisoned.
     #[must_use]
     pub fn len(&self) -> usize {
         self.read_entities().len()
@@ -173,16 +173,12 @@ impl DbDataStore {
         result
     }
 
-    /// # Panics
-    /// Panics if the internal lock is poisoned.
     #[must_use]
     pub fn get(&self, entity: &str, id: &str) -> Option<DbEntity> {
         let key = format!("{entity}/{id}");
         self.read_entities().get(&key).cloned()
     }
 
-    /// # Panics
-    /// Panics if the internal lock is poisoned.
     #[must_use]
     pub fn contains(&self, entity: &str, id: &str) -> bool {
         self.read_entities().contains_key(&format!("{entity}/{id}"))
@@ -197,8 +193,6 @@ impl DbDataStore {
             .count()
     }
 
-    /// # Panics
-    /// Panics if the internal lock is poisoned.
     #[must_use]
     pub fn list(&self, entity_type: &str) -> Vec<DbEntity> {
         let prefix = format!("{entity_type}/");
@@ -210,8 +204,6 @@ impl DbDataStore {
             .collect()
     }
 
-    /// # Panics
-    /// Panics if the internal lock is poisoned.
     pub fn for_each_record(&self, entity_type: &str, mut f: impl FnMut(&DbEntity)) {
         let prefix = format!("{entity_type}/");
         let entities = self.read_entities();
@@ -222,8 +214,6 @@ impl DbDataStore {
         }
     }
 
-    /// # Panics
-    /// Panics if the internal lock is poisoned.
     #[must_use]
     pub fn list_for_partition(&self, entity_type: &str, partition: PartitionId) -> Vec<DbEntity> {
         let prefix = format!("{entity_type}/");
@@ -235,15 +225,11 @@ impl DbDataStore {
             .collect()
     }
 
-    /// # Panics
-    /// Panics if the internal lock is poisoned.
     #[must_use]
     pub fn count(&self) -> usize {
         self.read_entities().len()
     }
 
-    /// # Panics
-    /// Panics if the internal lock is poisoned.
     pub fn clear_partition(&self, partition: PartitionId) -> usize {
         let mut entities = self.write_entities();
         let before = entities.len();
@@ -251,8 +237,6 @@ impl DbDataStore {
         before - entities.len()
     }
 
-    /// # Panics
-    /// Panics if the internal lock is poisoned.
     #[must_use]
     pub fn query(
         &self,
@@ -332,9 +316,6 @@ impl DbDataStore {
         DbEntity::try_from_be_bytes(bytes).ok().map(|(e, _)| e)
     }
 
-    /// # Panics
-    /// Panics if the internal lock is poisoned.
-    ///
     /// # Errors
     /// Returns `SerializationError` if deserialization fails.
     pub fn apply_replicated(
@@ -357,8 +338,6 @@ impl DbDataStore {
         }
     }
 
-    /// # Panics
-    /// Panics if the internal lock is poisoned.
     #[must_use]
     pub fn export_for_partition(&self, partition: PartitionId) -> Vec<u8> {
         let entities = self.read_entities();
@@ -379,9 +358,6 @@ impl DbDataStore {
         join_snapshot_entries(&encoded)
     }
 
-    /// # Panics
-    /// Panics if the internal lock is poisoned.
-    ///
     /// # Errors
     /// Returns `SerializationError` if a key fails UTF-8 parsing or an entity
     /// fails to deserialize.
@@ -434,8 +410,6 @@ impl DbDataStore {
         Ok(imported)
     }
 
-    /// # Panics
-    /// Panics if the internal lock is poisoned.
     #[must_use]
     pub fn scan_expired_ttl(&self, now_secs: u64) -> Vec<(String, String)> {
         let entities = self.read_entities();
@@ -495,8 +469,6 @@ impl FkReverseIndex {
         }
     }
 
-    /// # Panics
-    /// Panics if the internal lock is poisoned.
     pub fn insert(
         &self,
         target_entity: &str,
@@ -508,14 +480,12 @@ impl FkReverseIndex {
         let key = fk_index_key(target_entity, target_id, source_entity, source_field);
         self.index
             .lock()
-            .expect("fk reverse index lock poisoned")
+            .unwrap_or_else(PoisonError::into_inner)
             .entry(key)
             .or_default()
             .insert(source_id.to_string());
     }
 
-    /// # Panics
-    /// Panics if the internal lock is poisoned.
     pub fn remove(
         &self,
         target_entity: &str,
@@ -525,7 +495,7 @@ impl FkReverseIndex {
         source_id: &str,
     ) {
         let key = fk_index_key(target_entity, target_id, source_entity, source_field);
-        let mut map = self.index.lock().expect("fk reverse index lock poisoned");
+        let mut map = self.index.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(set) = map.get_mut(&key) {
             set.remove(source_id);
             if set.is_empty() {
@@ -534,8 +504,6 @@ impl FkReverseIndex {
         }
     }
 
-    /// # Panics
-    /// Panics if the internal lock is poisoned.
     #[must_use]
     pub fn lookup(
         &self,
@@ -547,7 +515,7 @@ impl FkReverseIndex {
         let key = fk_index_key(target_entity, target_id, source_entity, source_field);
         self.index
             .lock()
-            .expect("fk reverse index lock poisoned")
+            .unwrap_or_else(PoisonError::into_inner)
             .get(&key)
             .map(|set| set.iter().cloned().collect())
             .unwrap_or_default()

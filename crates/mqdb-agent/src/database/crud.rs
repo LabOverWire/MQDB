@@ -89,6 +89,14 @@ impl VisibleChildren<'_> {
     }
 }
 
+fn slash_entity_name_refusal(entity_name: &str) -> Option<Error> {
+    entity_name.contains('/').then(|| {
+        Error::Validation(format!(
+            "entity name '{entity_name}' contains '/', which cannot appear in a stored key"
+        ))
+    })
+}
+
 pub struct CallerContext<'a> {
     pub sender: Option<&'a str>,
     pub client_id: Option<&'a str>,
@@ -112,10 +120,8 @@ impl Database {
         client_id: Option<&str>,
         scope_config: &ScopeConfig,
     ) -> Result<Value> {
-        if entity_name.contains('/') {
-            return Err(Error::Validation(format!(
-                "entity name '{entity_name}' contains '/', which cannot appear in a stored key"
-            )));
+        if let Some(refusal) = slash_entity_name_refusal(&entity_name) {
+            return Err(refusal);
         }
         let schema_registry = self.schema_registry.read().await;
         schema_registry.apply_defaults(&entity_name, &mut data)?;
@@ -145,6 +151,9 @@ impl Database {
         entity_name: String,
         mut data: Value,
     ) -> Result<Value> {
+        if let Some(refusal) = slash_entity_name_refusal(&entity_name) {
+            return Err(refusal);
+        }
         self.schema_registry
             .read()
             .await
@@ -995,7 +1004,7 @@ mod concurrency_tests {
     async fn a_schema_change_queued_during_create_cannot_assign_the_reserved_id() {
         use mqdb_core::schema::{FieldDefinition, FieldType, Schema};
 
-        let (_tmp, db) = test_db().await;
+        let (tmp, db) = test_db().await;
         let held = db.schema_registry.write().await;
 
         let creator = {
@@ -1037,6 +1046,7 @@ mod concurrency_tests {
                 .await
                 .is_err()
         );
+        drop(tmp);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
@@ -1046,7 +1056,7 @@ mod concurrency_tests {
         const ROUNDS: usize = 200;
         const WRITERS: usize = 8;
 
-        let (_tmp, db) = test_db().await;
+        let (tmp, db) = test_db().await;
         db.add_unique_constraint("hold".to_string(), vec!["seat_id".to_string()])
             .await
             .unwrap();
@@ -1095,6 +1105,7 @@ mod concurrency_tests {
                 "round {round}: {committed} index rows for {seat}"
             );
         }
+        drop(tmp);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
@@ -1103,7 +1114,7 @@ mod concurrency_tests {
 
         const ROUNDS: usize = 200;
 
-        let (_tmp, db) = test_db().await;
+        let (tmp, db) = test_db().await;
         db.add_unique_constraint("hold".to_string(), vec!["seat_id".to_string()])
             .await
             .unwrap();
@@ -1168,11 +1179,12 @@ mod concurrency_tests {
                 "round {round}: {committed} records hold {target}"
             );
         }
+        drop(tmp);
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn delete_releases_unique_guard() {
-        let (_tmp, db) = test_db().await;
+        let (tmp, db) = test_db().await;
         db.add_unique_constraint("hold".to_string(), vec!["seat_id".to_string()])
             .await
             .unwrap();
@@ -1223,11 +1235,12 @@ mod concurrency_tests {
         )
         .await
         .expect("value must be reusable after the owner is deleted");
+        drop(tmp);
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn ttl_sweep_releases_unique_guard_and_reclaims_seat() {
-        let (_tmp, db) = test_db().await;
+        let (tmp, db) = test_db().await;
         db.add_unique_constraint("hold".to_string(), vec!["seat_id".to_string()])
             .await
             .unwrap();
@@ -1275,6 +1288,7 @@ mod concurrency_tests {
         )
         .await
         .expect("seat must be reclaimable after the TTL sweep reaps the expired hold");
+        drop(tmp);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1337,7 +1351,7 @@ mod concurrency_tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn ttl_reap_skips_row_renewed_after_scan() {
-        let (_tmp, db) = test_db().await;
+        let (tmp, db) = test_db().await;
         db.add_unique_constraint("hold".to_string(), vec!["seat_id".to_string()])
             .await
             .unwrap();
@@ -1390,11 +1404,12 @@ mod concurrency_tests {
             .is_err(),
             "the renewed hold must still hold the seat"
         );
+        drop(tmp);
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn update_and_delete_with_expected_version_are_terminal_cas() {
-        let (_tmp, db) = test_db().await;
+        let (tmp, db) = test_db().await;
         let scope = ScopeConfig::default();
         let caller = CallerContext {
             sender: None,
@@ -1487,11 +1502,12 @@ mod concurrency_tests {
         )
         .await
         .expect("delete with the matching version must succeed");
+        drop(tmp);
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn add_unique_constraint_rejects_existing_duplicates() {
-        let (_tmp, db) = test_db().await;
+        let (tmp, db) = test_db().await;
         let scope = ScopeConfig::default();
 
         for id in ["a", "b"] {
@@ -1514,12 +1530,13 @@ mod concurrency_tests {
             res.is_err(),
             "adding a unique constraint over existing duplicates must fail"
         );
+        drop(tmp);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn concurrent_updates_to_distinct_fields_all_converge() {
         const WRITERS: usize = 16;
-        let (_tmp, db) = test_db().await;
+        let (tmp, db) = test_db().await;
         let scope = ScopeConfig::default();
         db.create(
             "counter".to_string(),
@@ -1575,12 +1592,13 @@ mod concurrency_tests {
                 "field f{i} was lost across concurrent updates"
             );
         }
+        drop(tmp);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn concurrent_delete_and_update_leave_no_stale_index() {
         const ROUNDS: usize = 200;
-        let (_tmp, db) = test_db().await;
+        let (tmp, db) = test_db().await;
         let scope = ScopeConfig::default();
         db.add_index("item".to_string(), vec!["tag".to_string()])
             .await
@@ -1642,5 +1660,6 @@ mod concurrency_tests {
                 );
             }
         }
+        drop(tmp);
     }
 }

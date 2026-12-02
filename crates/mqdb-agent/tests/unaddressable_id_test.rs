@@ -179,3 +179,42 @@ async fn library_create_refuses_an_entity_name_with_a_slash() {
     .await
     .expect("plain create");
 }
+
+#[tokio::test]
+async fn restore_refuses_an_entity_name_with_a_slash() {
+    let tmp = TempDir::new().unwrap();
+    let db = Database::open_without_background_tasks(tmp.path().join("db"))
+        .await
+        .unwrap();
+    let scope = mqdb_core::types::ScopeConfig::default();
+    db.create(
+        "a".to_string(),
+        json!({"id": "x", "v": 1}),
+        None,
+        None,
+        None,
+        &scope,
+    )
+    .await
+    .unwrap();
+
+    let backup = tmp.path().join("slash-entity.jsonl");
+    let line = json!({"_entity": "a/b", "_data": {"id": "c", "v": 2}}).to_string();
+    std::fs::write(&backup, line).unwrap();
+
+    let refused = db.restore_logical(&backup).await;
+    assert!(
+        matches!(&refused, Err(mqdb_core::error::Error::Validation(message)) if message.contains("'/'")),
+        "{refused:?}"
+    );
+
+    let listed = db
+        .list("a".to_string(), vec![], vec![], None, vec![], None)
+        .await
+        .unwrap();
+    let ids: Vec<&str> = listed
+        .iter()
+        .filter_map(|record| record["id"].as_str())
+        .collect();
+    assert_eq!(ids, ["x"], "{listed:?}");
+}
