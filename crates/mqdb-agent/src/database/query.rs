@@ -373,8 +373,15 @@ impl Database {
                 return if ids.is_empty() {
                     Ok(vec![])
                 } else {
-                    self.list_from_index_ids(entity_name, &ids, filters, sink, scope)
-                        .await
+                    self.list_from_index_ids(
+                        entity_name,
+                        &ids,
+                        filters,
+                        sink,
+                        scope,
+                        &index_manager,
+                    )
+                    .await
                 };
             }
         }
@@ -391,7 +398,7 @@ impl Database {
             )?;
             if !ids.is_empty() {
                 return self
-                    .list_from_index_ids(entity_name, &ids, filters, sink, scope)
+                    .list_from_index_ids(entity_name, &ids, filters, sink, scope, &index_manager)
                     .await;
             }
         }
@@ -424,7 +431,11 @@ impl Database {
         filters: &[Filter],
         mut sink: RowSink<'_>,
         scope: &mut RowScope<'_>,
+        index_manager: &IndexManager,
     ) -> Result<Vec<Value>> {
+        let indexed_fields = index_manager
+            .get_indexed_fields(entity_name)
+            .map_or(&[][..], Vec::as_slice);
         for id in ids {
             if sink.is_full() {
                 break;
@@ -441,7 +452,7 @@ impl Database {
                     }
                 }
                 Err(Error::NotFound { .. }) => {
-                    match self.purge_stale_index_entries(entity_name, id) {
+                    match self.purge_stale_index_entries(entity_name, id, indexed_fields) {
                         Ok(0) => tracing::debug!(
                             entity = entity_name,
                             id = %id,
@@ -467,7 +478,12 @@ impl Database {
         Ok(sink.into_rows())
     }
 
-    fn purge_stale_index_entries(&self, entity_name: &str, id: &str) -> Result<usize> {
+    fn purge_stale_index_entries(
+        &self,
+        entity_name: &str,
+        id: &str,
+        indexed_fields: &[String],
+    ) -> Result<usize> {
         let data_key = keys::encode_data_key(entity_name, id);
         if self.storage.get(&data_key)?.is_some() {
             return Ok(0);
@@ -489,10 +505,11 @@ impl Database {
         let mut removed = 0usize;
         for key in candidate_keys {
             if key.ends_with(&id_suffix)
-                && !self.held_by_a_live_record(
+                && self.index_key_is_stale(
                     entity_name,
                     &key,
                     &key[entity_index_prefix.len()..],
+                    indexed_fields,
                 )?
             {
                 batch.remove(key);
@@ -505,37 +522,41 @@ impl Database {
         Ok(removed)
     }
 
-    fn held_by_a_live_record(
+    fn index_key_is_stale(
         &self,
         entity_name: &str,
         key: &[u8],
         key_rest: &[u8],
+        indexed_fields: &[String],
     ) -> Result<bool> {
-        let Some(field_end) = key_rest.iter().position(|byte| *byte == keys::SEPARATOR) else {
-            return Ok(false);
-        };
-        let Ok(field) = std::str::from_utf8(&key_rest[..field_end]) else {
-            return Ok(false);
-        };
-        for (at, _) in key_rest
-            .iter()
-            .enumerate()
-            .skip(field_end + 1)
-            .filter(|(_, byte)| **byte == keys::SEPARATOR)
-        {
-            if let Ok(candidate) = std::str::from_utf8(&key_rest[at + 1..])
-                && IndexManager::record_holds_key(
-                    &self.storage,
-                    entity_name,
-                    field,
-                    candidate,
-                    key,
-                )?
+        let mut attributed = false;
+        for field in indexed_fields {
+            let Some(value_and_id) = key_rest
+                .strip_prefix(field.as_bytes())
+                .and_then(|rest| rest.strip_prefix(&[keys::SEPARATOR]))
+            else {
+                continue;
+            };
+            attributed = true;
+            for (at, _) in value_and_id
+                .iter()
+                .enumerate()
+                .filter(|(_, byte)| **byte == keys::SEPARATOR)
             {
-                return Ok(true);
+                if let Ok(candidate) = std::str::from_utf8(&value_and_id[at + 1..])
+                    && IndexManager::record_holds_key(
+                        &self.storage,
+                        entity_name,
+                        field,
+                        candidate,
+                        key,
+                    )?
+                {
+                    return Ok(false);
+                }
             }
         }
-        Ok(false)
+        Ok(attributed)
     }
 
     /// # Errors
@@ -820,11 +841,60 @@ mod stale_index_tests {
         batch.insert(stale_key.clone(), Vec::new());
         batch.commit().unwrap();
 
-        assert_eq!(db.purge_stale_index_entries("items", "b").unwrap(), 1);
+        assert_eq!(
+            db.purge_stale_index_entries("items", "b", &["tag".to_string()])
+                .unwrap(),
+            1
+        );
         assert!(db.storage.get(&stale_key).unwrap().is_none());
         assert!(
             db.storage.get(&live_key).unwrap().is_some(),
             "the entry of a/b must survive a purge of b"
+        );
+        drop(tmp);
+    }
+
+    #[tokio::test]
+    async fn list_purge_keeps_the_live_entry_of_an_indexed_field_with_a_slash() {
+        let (tmp, db) = test_db().await;
+        db.add_index("items".to_string(), vec!["tag".to_string()])
+            .await
+            .unwrap();
+        db.add_index("items".to_string(), vec!["f/g".to_string()])
+            .await
+            .unwrap();
+        db.restore_record("items".to_string(), json!({ "id": "a/b", "f/g": "v" }))
+            .await
+            .unwrap();
+
+        let live_value = keys::encode_value_for_index(&json!("v")).unwrap();
+        let live_key = keys::encode_index_key("items", "f/g", &live_value, "a/b");
+        let stale_value = keys::encode_value_for_index(&json!("x")).unwrap();
+        let stale_key = keys::encode_index_key("items", "tag", &stale_value, "b");
+        let mut batch = db.storage.batch();
+        batch.insert(stale_key.clone(), Vec::new());
+        batch.commit().unwrap();
+
+        let rows = db
+            .list(
+                "items".to_string(),
+                vec![Filter {
+                    field: "tag".to_string(),
+                    op: FilterOp::Eq,
+                    value: json!("x"),
+                }],
+                vec![],
+                None,
+                vec![],
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(rows.is_empty());
+        assert!(db.storage.get(&stale_key).unwrap().is_none());
+        assert!(
+            db.storage.get(&live_key).unwrap().is_some(),
+            "the f/g entry of a/b must survive a purge of b"
         );
         drop(tmp);
     }
@@ -845,7 +915,11 @@ mod stale_index_tests {
         batch.insert(stale_key.clone(), Vec::new());
         batch.commit().unwrap();
 
-        assert_eq!(db.purge_stale_index_entries("items", "b").unwrap(), 1);
+        assert_eq!(
+            db.purge_stale_index_entries("items", "b", &["tag".to_string()])
+                .unwrap(),
+            1
+        );
         assert!(db.storage.get(&stale_key).unwrap().is_none());
         let live_value = keys::encode_value_for_index(&json!("q")).unwrap();
         let live_key = keys::encode_index_key("items", "tag", &live_value, "y/b");
@@ -931,7 +1005,9 @@ mod stale_index_tests {
         batch.insert(stray_key.clone(), Vec::new());
         batch.commit().unwrap();
 
-        let removed = db.purge_stale_index_entries("users", "ghost").unwrap();
+        let removed = db
+            .purge_stale_index_entries("users", "ghost", &["email".to_string()])
+            .unwrap();
         assert_eq!(removed, 0, "must not purge when data row still exists");
         assert!(
             db.storage.get(&stray_key).unwrap().is_some(),

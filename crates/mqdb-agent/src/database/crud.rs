@@ -1080,7 +1080,8 @@ mod concurrency_tests {
             }
 
             let seat_bytes = keys::encode_value_for_index(&json!(seat)).unwrap();
-            let prefix = keys::encode_index_prefix("hold", "seat_id", Some(&seat_bytes));
+            let mut prefix = keys::encode_index_prefix("hold", "seat_id", Some(&seat_bytes));
+            prefix.push(keys::SEPARATOR);
             let committed = db.storage.prefix_scan(&prefix).unwrap().len();
             assert_eq!(
                 winners, 1,
@@ -1154,7 +1155,8 @@ mod concurrency_tests {
             }
 
             let seat_bytes = keys::encode_value_for_index(&json!(target)).unwrap();
-            let prefix = keys::encode_index_prefix("hold", "seat_id", Some(&seat_bytes));
+            let mut prefix = keys::encode_index_prefix("hold", "seat_id", Some(&seat_bytes));
+            prefix.push(keys::SEPARATOR);
             let committed = db.storage.prefix_scan(&prefix).unwrap().len();
             assert_eq!(
                 winners, 1,
