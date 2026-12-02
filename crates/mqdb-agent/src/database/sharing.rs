@@ -273,11 +273,6 @@ impl Database {
     ) -> Result<Value> {
         let ShareActor { sender, ownership } = actor;
         self.require_owner_or_admin(ownership, entity, id, sender)?;
-        if grantee.key.trim().is_empty() {
-            return Err(Error::Validation("grantee is required".to_string()));
-        }
-        let level = AccessLevel::parse(permission)
-            .ok_or_else(|| Error::Validation(format!("invalid permission '{permission}'")))?;
         let key = keys::encode_data_key(entity, id);
         if self.storage.get(&key)?.is_none() {
             return Err(Error::NotFound {
@@ -285,6 +280,11 @@ impl Database {
                 id: id.to_string(),
             });
         }
+        if grantee.key.trim().is_empty() {
+            return Err(Error::Validation("grantee is required".to_string()));
+        }
+        let level = AccessLevel::parse(permission)
+            .ok_or_else(|| Error::Validation(format!("invalid permission '{permission}'")))?;
         let granted_by = sender.unwrap_or_default();
         self.write_grant(entity, id, grantee, level, granted_by, ownership)
             .await?;
