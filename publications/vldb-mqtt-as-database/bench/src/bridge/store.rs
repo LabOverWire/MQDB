@@ -56,22 +56,41 @@ impl Store {
         }
     }
 
-    pub async fn insert_record(&self, id: &str, entity: &str, data: &Value) -> Result<(), BoxError> {
-        let registry = self.constraints().read().await;
-        if let Some(uniques) = registry.unique_fields.get(entity) {
-            for field_set in uniques {
-                check_unique(self, entity, field_set, data, None).await?;
-            }
-        }
-        if let Some(fks) = registry.foreign_keys.get(entity) {
-            for fk in fks {
-                check_fk_target(self, &fk.target_entity, &fk.target_field, fk.child_field.as_str(), data).await?;
-            }
-        }
-        drop(registry);
+    pub async fn insert_record(
+        &self,
+        id: &str,
+        entity: &str,
+        data: &Value,
+    ) -> Result<(), BoxError> {
+        let (uniques, fks) = {
+            let registry = self.constraints().read().await;
+            (
+                registry
+                    .unique_fields
+                    .get(entity)
+                    .cloned()
+                    .unwrap_or_default(),
+                registry
+                    .foreign_keys
+                    .get(entity)
+                    .cloned()
+                    .unwrap_or_default(),
+            )
+        };
         match self {
-            Self::Pg { pool, .. } => pg::insert_record(pool, id, entity, data).await,
-            Self::Redis { conn, .. } => redis_store::insert_record(conn, id, entity, data).await,
+            Self::Pg { pool, .. } => {
+                for field_set in &uniques {
+                    pg_check_unique(pool, entity, field_set, data, None).await?;
+                }
+                check_fk_targets(self, &fks, data).await?;
+                pg::insert_record(pool, id, entity, data).await
+            }
+            Self::Redis { conn, .. } => {
+                let keys = unique_keys(entity, &uniques, data);
+                redis_store::ensure_unique_free(conn, &keys).await?;
+                check_fk_targets(self, &fks, data).await?;
+                redis_store::insert_record(conn, id, entity, data, &keys).await
+            }
         }
     }
 
@@ -82,17 +101,30 @@ impl Store {
         }
     }
 
-    pub async fn update_record(&self, entity: &str, id: &str, data: &Value) -> Result<bool, BoxError> {
-        let registry = self.constraints().read().await;
-        if let Some(uniques) = registry.unique_fields.get(entity) {
-            for field_set in uniques {
-                check_unique(self, entity, field_set, data, Some(id)).await?;
-            }
-        }
-        drop(registry);
+    pub async fn update_record(
+        &self,
+        entity: &str,
+        id: &str,
+        data: &Value,
+    ) -> Result<bool, BoxError> {
+        let uniques = self.unique_fields_of(entity).await;
         match self {
-            Self::Pg { pool, .. } => pg::update_record(pool, entity, id, data).await,
-            Self::Redis { conn, .. } => redis_store::update_record(conn, entity, id, data).await,
+            Self::Pg { pool, .. } => {
+                for field_set in &uniques {
+                    pg_check_unique(pool, entity, field_set, data, Some(id)).await?;
+                }
+                pg::update_record(pool, entity, id, data).await
+            }
+            Self::Redis { conn, .. } => {
+                redis_store::update_record(
+                    conn,
+                    entity,
+                    id,
+                    data,
+                    &unique_keys(entity, &uniques, data),
+                )
+                .await
+            }
         }
     }
 
@@ -108,8 +140,8 @@ impl Store {
             let registry = self.constraints().read().await;
             let child_fks: Vec<ForeignKey> = registry
                 .foreign_keys
-                .iter()
-                .flat_map(|(_, v)| v.iter().cloned())
+                .values()
+                .flat_map(|v| v.iter().cloned())
                 .filter(|fk| fk.target_entity == cur_entity && fk.on_delete == "cascade")
                 .collect();
             drop(registry);
@@ -144,11 +176,23 @@ impl Store {
         parent_id: &str,
     ) -> Result<Vec<(String, String)>, BoxError> {
         match self {
-            Self::Pg { pool, .. } => pg::find_children(pool, child_entity, child_field, parent_id).await,
+            Self::Pg { pool, .. } => {
+                pg::find_children(pool, child_entity, child_field, parent_id).await
+            }
             Self::Redis { conn, .. } => {
                 redis_store::find_children(conn, child_entity, child_field, parent_id).await
             }
         }
+    }
+
+    async fn unique_fields_of(&self, entity: &str) -> Vec<Vec<String>> {
+        self.constraints()
+            .read()
+            .await
+            .unique_fields
+            .get(entity)
+            .cloned()
+            .unwrap_or_default()
     }
 
     pub async fn list_records(&self, entity: &str, limit: i64) -> Result<Vec<Value>, BoxError> {
@@ -158,7 +202,11 @@ impl Store {
         }
     }
 
-    pub async fn add_unique_constraint(&self, entity: &str, fields: &[String]) -> Result<(), BoxError> {
+    pub async fn add_unique_constraint(
+        &self,
+        entity: &str,
+        fields: &[String],
+    ) -> Result<(), BoxError> {
         let mut registry = self.constraints().write().await;
         registry
             .unique_fields
@@ -192,28 +240,40 @@ impl Store {
     }
 }
 
-async fn check_unique(
-    store: &Store,
+async fn pg_check_unique(
+    pool: &Pool,
     entity: &str,
     fields: &[String],
     data: &Value,
     excluding_id: Option<&str>,
 ) -> Result<(), BoxError> {
-    if fields.is_empty() {
-        return Ok(());
-    }
     let values: Vec<Value> = fields
         .iter()
         .map(|f| data.get(f).cloned().unwrap_or(Value::Null))
         .collect();
-    match store {
-        Store::Pg { pool, .. } => {
-            pg::check_unique(pool, entity, fields, &values, excluding_id).await
-        }
-        Store::Redis { conn, .. } => {
-            redis_store::check_unique(conn, entity, fields, &values, excluding_id).await
-        }
+    pg::check_unique(pool, entity, fields, &values, excluding_id).await
+}
+
+fn unique_keys(entity: &str, uniques: &[Vec<String>], data: &Value) -> Vec<String> {
+    uniques
+        .iter()
+        .filter(|fields| !fields.is_empty())
+        .map(|fields| redis_store::unique_key(entity, fields, data))
+        .collect()
+}
+
+async fn check_fk_targets(store: &Store, fks: &[ForeignKey], data: &Value) -> Result<(), BoxError> {
+    for fk in fks {
+        check_fk_target(
+            store,
+            &fk.target_entity,
+            &fk.target_field,
+            &fk.child_field,
+            data,
+        )
+        .await?;
     }
+    Ok(())
 }
 
 async fn check_fk_target(
@@ -234,5 +294,26 @@ async fn check_fk_target(
         Store::Redis { conn, .. } => {
             redis_store::check_fk(conn, target_entity, target_field, value).await
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::unique_keys;
+
+    fn fields(names: &[&str]) -> Vec<String> {
+        names.iter().map(ToString::to_string).collect()
+    }
+
+    #[test]
+    fn unique_keys_cover_every_non_empty_field_set() {
+        let uniques = vec![fields(&["email"]), fields(&[]), fields(&["org", "code"])];
+        let data = json!({"id": "k1", "email": "a@x", "org": 7});
+        assert_eq!(
+            unique_keys("pu", &uniques, &data),
+            vec!["unique:pu:email=a@x", "unique:pu:org=7:code=null"]
+        );
     }
 }
