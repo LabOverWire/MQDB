@@ -376,9 +376,10 @@ impl WasmDatabase {
         let inner = self.borrow_inner()?;
         let name = fields.join("_");
         Ok(inner.indexes.get(entity).is_some_and(|index_defs| {
-            index_defs
-                .iter()
-                .any(|other| nests_under(&name, &other.join("_")))
+            index_defs.iter().any(|other| {
+                let other = other.join("_");
+                nests_under(&name, &other) || nests_under(&other, &name)
+            })
         }))
     }
 

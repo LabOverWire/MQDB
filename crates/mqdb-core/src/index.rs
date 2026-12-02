@@ -154,7 +154,9 @@ impl IndexManager {
     }
 
     fn has_nested_field(field: &str, indexed_fields: &[String]) -> bool {
-        indexed_fields.iter().any(|other| nests_under(field, other))
+        indexed_fields
+            .iter()
+            .any(|other| nests_under(field, other) || nests_under(other, field))
     }
 
     #[must_use]
@@ -586,6 +588,30 @@ mod tests {
         let value = keys::encode_value_for_index(&json!("x/v")).unwrap();
 
         let ids = mgr.lookup_by_field(&storage, "items", "f", &value).unwrap();
+
+        assert_eq!(ids, vec!["c"]);
+    }
+
+    #[test]
+    fn field_lookup_skips_a_key_of_the_field_it_nests_under() {
+        let storage = Storage::memory();
+        let mut mgr = IndexManager::new();
+        mgr.add_index(IndexDefinition::new(
+            "items".into(),
+            vec!["f".into(), "f/x".into()],
+        ));
+        for (id, data) in [("b", json!({ "f": "x/v" })), ("c", json!({ "f/x": "v" }))] {
+            let entity = Entity::new("items".into(), id.into(), data);
+            let mut batch = storage.batch();
+            batch.insert(entity.key(), entity.serialize().unwrap());
+            mgr.update_indexes(&mut batch, &entity, None);
+            batch.commit().unwrap();
+        }
+        let value = keys::encode_value_for_index(&json!("v")).unwrap();
+
+        let ids = mgr
+            .lookup_by_field(&storage, "items", "f/x", &value)
+            .unwrap();
 
         assert_eq!(ids, vec!["c"]);
     }
