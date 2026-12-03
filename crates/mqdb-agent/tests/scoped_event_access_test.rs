@@ -40,7 +40,7 @@ impl User {
     }
 }
 
-async fn start_agent(users: &[&User]) -> RunningAgent {
+async fn start_agent(users: &[&User]) -> (RunningAgent, Database) {
     let tmp = TempDir::new().unwrap();
     let password_file = tmp.path().join("passwd");
     let lines: String = users
@@ -60,12 +60,12 @@ async fn start_agent(users: &[&User]) -> RunningAgent {
         .with_derivations("fixes=collarId>collars")
         .unwrap()
         .with_admin_users(admins.clone());
-    let agent = MqdbAgent::new(db)
+    let agent = MqdbAgent::new(db.clone())
         .with_password_file(password_file)
         .with_admin_users(admins)
         .with_ownership_config(ownership)
         .with_scope_config(ScopeConfig::parse("collars=collarId").unwrap());
-    RunningAgent::start(agent, tmp).await
+    (RunningAgent::start(agent, tmp).await, db)
 }
 
 async fn request(client: &MqttClient, topic: &str, payload: &Value) -> Value {
@@ -125,7 +125,7 @@ async fn scoped_events_reach_only_users_who_can_view_the_scope() {
     let mallory = User::new("mallory");
     let vera = User::new("vera");
     let root = User::new("root");
-    let agent = start_agent(&[&alice, &mallory, &vera, &root]).await;
+    let (agent, _) = start_agent(&[&alice, &mallory, &vera, &root]).await;
 
     let alice_client = alice.connect(agent.port).await;
     let mallory_client = mallory.connect(agent.port).await;
@@ -202,24 +202,25 @@ async fn a_slash_in_a_scope_value_cannot_be_forged_or_read_through_a_prefix() {
     let alice = User::new("alice");
     let mallory = User::new("mallory");
     let root = User::new("root");
-    let agent = start_agent(&[&alice, &mallory, &root]).await;
+    let (agent, db) = start_agent(&[&alice, &mallory, &root]).await;
 
     let alice_client = alice.connect(agent.port).await;
     let mallory_client = mallory.connect(agent.port).await;
     let root_client = root.connect(agent.port).await;
 
-    for (client, id, owner) in [
-        (&alice_client, "a/b", "alice"),
-        (&mallory_client, "a", "mallory"),
-    ] {
-        let created = request(
-            client,
-            "$DB/collars/create",
-            &json!({"id": id, "ownerId": owner}),
-        )
-        .await;
-        assert_eq!(created["status"], "ok", "{created}");
-    }
+    let backups = TempDir::new().unwrap();
+    let backup = backups.path().join("collars.jsonl");
+    let legacy = json!({"_entity": "collars", "_data": {"id": "a/b", "ownerId": "alice"}});
+    std::fs::write(&backup, legacy.to_string()).unwrap();
+    assert_eq!(db.restore_logical(&backup).await.unwrap(), 1);
+
+    let created = request(
+        &mallory_client,
+        "$DB/collars/create",
+        &json!({"id": "a", "ownerId": "mallory"}),
+    )
+    .await;
+    assert_eq!(created["status"], "ok", "{created}");
 
     let prefix_events = watch(&mallory_client, "$DB/collars/a/#").await.unwrap();
     assert!(
