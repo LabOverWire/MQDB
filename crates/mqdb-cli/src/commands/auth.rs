@@ -1,23 +1,73 @@
 // Copyright 2025-2026 LabOverWire. All rights reserved.
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+fn check_username(username: &str) -> Result<(), String> {
+    let refused = username.is_empty()
+        || username.contains(':')
+        || username.starts_with('#')
+        || username.trim() != username
+        || username.chars().any(char::is_control);
+    if refused {
+        Err(format!(
+            "invalid username {username:?}: it must be non-empty, without ':' or control characters, not start with '#' and not start or end with whitespace"
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+fn names_user(line: &str, username: &str) -> bool {
+    line.trim()
+        .split_once(':')
+        .is_some_and(|(name, _)| name.trim() == username)
+}
+
+fn names_scram_user(line: &str, username: &str) -> bool {
+    let trimmed = line.trim();
+    !trimmed.starts_with('#') && trimmed.split(':').next() == Some(username)
+}
+
+fn read_user_file(path: &Path) -> Result<String, String> {
+    match std::fs::read_to_string(path) {
+        Ok(contents) => Ok(contents),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(format!("cannot read {}: {e}", path.display())),
+    }
+}
+
+fn write_user_lines(path: &Path, lines: &[&str]) -> Result<(), String> {
+    let kept: Vec<&str> = lines
+        .iter()
+        .copied()
+        .filter(|line| !line.is_empty())
+        .collect();
+    let contents = if kept.is_empty() {
+        String::new()
+    } else {
+        kept.join("\n") + "\n"
+    };
+    std::fs::write(path, contents).map_err(|e| format!("cannot write {}: {e}", path.display()))
+}
 
 pub(crate) fn cmd_passwd(
     username: &str,
     batch: Option<String>,
     delete: bool,
+    stdout: bool,
     file: Option<PathBuf>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    check_username(username)?;
     if delete {
         let path = file.ok_or("--file is required for --delete")?;
-        let contents = std::fs::read_to_string(&path)?;
-        let prefix = format!("{username}:");
+        let contents = std::fs::read_to_string(&path)
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
         let remaining: Vec<&str> = contents
             .lines()
-            .filter(|line| !line.starts_with(&prefix))
+            .filter(|line| !names_user(line, username))
             .collect();
-        std::fs::write(&path, remaining.join("\n") + "\n")?;
+        write_user_lines(&path, &remaining)?;
         eprintln!("Deleted user '{username}' from {}", path.display());
         return Ok(());
     }
@@ -33,35 +83,36 @@ pub(crate) fn cmd_passwd(
 
     let hash = mqtt5::broker::auth::PasswordAuthProvider::hash_password(&password)?;
 
-    if let Some(path) = file {
-        let mut contents = std::fs::read_to_string(&path).unwrap_or_default();
-        let prefix = format!("{username}:");
-        let mut found = false;
-        let updated: Vec<String> = contents
-            .lines()
-            .map(|line| {
-                if line.starts_with(&prefix) {
-                    found = true;
-                    format!("{username}:{hash}")
-                } else {
-                    line.to_string()
-                }
-            })
-            .collect();
-        contents = updated.join("\n") + "\n";
-        if !found {
-            use std::fmt::Write;
-            let _ = writeln!(contents, "{username}:{hash}");
-        }
-        std::fs::write(&path, &contents)?;
-        eprintln!(
-            "{} user '{username}' in {}",
-            if found { "Updated" } else { "Added" },
-            path.display()
-        );
-    } else {
-        println!("{username}:{hash}");
+    let line = format!("{username}:{hash}");
+    let Some(path) = file.filter(|_| !stdout) else {
+        println!("{line}");
+        return Ok(());
+    };
+
+    let contents = read_user_file(&path)?;
+    let mut found = false;
+    let mut lines: Vec<&str> = contents
+        .lines()
+        .filter_map(|existing| {
+            if !names_user(existing, username) {
+                Some(existing)
+            } else if found {
+                None
+            } else {
+                found = true;
+                Some(line.as_str())
+            }
+        })
+        .collect();
+    if !found {
+        lines.push(&line);
     }
+    write_user_lines(&path, &lines)?;
+    eprintln!(
+        "{} user '{username}' in {}",
+        if found { "Updated" } else { "Added" },
+        path.display()
+    );
 
     Ok(())
 }
@@ -79,8 +130,9 @@ pub(crate) fn cmd_scram(
     };
     use std::collections::HashMap;
 
-    if username.contains(':') {
-        return Err("username cannot contain ':' character".into());
+    check_username(username)?;
+    if username.contains(',') {
+        return Err("SCRAM usernames cannot contain ','".into());
     }
     if iterations < 10000 {
         return Err("iteration count must be at least 10000".into());
@@ -88,13 +140,13 @@ pub(crate) fn cmd_scram(
 
     if delete {
         let path = file.ok_or("--file is required for --delete")?;
-        let contents = std::fs::read_to_string(&path)?;
-        let prefix = format!("{username}:");
+        let contents = std::fs::read_to_string(&path)
+            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
         let remaining: Vec<&str> = contents
             .lines()
-            .filter(|line| !line.starts_with(&prefix))
+            .filter(|line| !names_scram_user(line, username))
             .collect();
-        std::fs::write(&path, remaining.join("\n") + "\n")?;
+        write_user_lines(&path, &remaining)?;
         eprintln!("Deleted user '{username}' from {}", path.display());
         return Ok(());
     }
@@ -114,16 +166,14 @@ pub(crate) fn cmd_scram(
         generate_scram_credential_line_with_iterations(username, &password, iterations)?
     };
 
-    if stdout || file.is_none() {
+    let Some(path) = file.filter(|_| !stdout) else {
         println!("{line}");
         return Ok(());
-    }
-
-    let path = file.unwrap();
+    };
     let mut users: HashMap<String, String> = HashMap::new();
 
-    if path.exists() {
-        let contents = std::fs::read_to_string(&path)?;
+    {
+        let contents = read_user_file(&path)?;
         for file_line in contents.lines() {
             let trimmed = file_line.trim();
             if trimmed.is_empty() || trimmed.starts_with('#') {
@@ -151,8 +201,150 @@ pub(crate) fn cmd_scram(
             output.push('\n');
         }
     }
-    std::fs::write(&path, &output)?;
+    std::fs::write(&path, &output).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
     eprintln!("{action} user '{username}' in {}", path.display());
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{cmd_passwd, cmd_scram};
+    use std::error::Error;
+
+    #[test]
+    fn deleting_the_last_user_then_adding_one_leaves_no_blank_line() -> Result<(), Box<dyn Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("passwd.txt");
+        cmd_passwd("alice", Some("pw".into()), false, false, Some(path.clone()))?;
+        cmd_passwd("alice", None, true, false, Some(path.clone()))?;
+        assert_eq!(std::fs::read_to_string(&path)?, "");
+        cmd_passwd("carol", Some("pw".into()), false, false, Some(path.clone()))?;
+        assert!(std::fs::read_to_string(&path)?.starts_with("carol:"));
+        Ok(())
+    }
+
+    #[test]
+    fn an_unreadable_user_file_is_named_and_left_unchanged() -> Result<(), Box<dyn Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("scram.txt");
+        std::fs::write(&path, [0xff, 0xfe, b'\n'])?;
+        let error = cmd_scram(
+            "alice",
+            Some("pw".into()),
+            false,
+            false,
+            Some(path.clone()),
+            10000,
+        )
+        .expect_err("a file that is not UTF-8 is refused")
+        .to_string();
+        assert!(
+            error.starts_with(&format!("cannot read {}", path.display())),
+            "{error}"
+        );
+        assert_eq!(std::fs::read(&path)?, [0xff, 0xfe, b'\n']);
+        Ok(())
+    }
+
+    #[test]
+    fn passwd_refuses_to_rewrite_a_file_it_cannot_read() -> Result<(), Box<dyn Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("passwd.txt");
+        std::fs::write(&path, [0xff, b'\n'])?;
+        let error = cmd_passwd("alice", Some("pw".into()), false, false, Some(path.clone()))
+            .expect_err("a file that is not UTF-8 is refused")
+            .to_string();
+        assert!(
+            error.starts_with(&format!("cannot read {}", path.display())),
+            "{error}"
+        );
+        assert_eq!(std::fs::read(&path)?, [0xff, b'\n']);
+        Ok(())
+    }
+
+    #[test]
+    fn usernames_the_broker_cannot_load_are_refused_by_both_commands() {
+        for name in ["", "alice:x", "#alice", " alice", "alice ", "a\nb"] {
+            assert!(
+                cmd_passwd(name, Some("pw".into()), false, true, None).is_err(),
+                "passwd {name:?}"
+            );
+            assert!(
+                cmd_scram(name, Some("pw".into()), false, true, None, 10000).is_err(),
+                "scram {name:?}"
+            );
+        }
+        assert!(cmd_passwd("alice.smith@example", Some("pw".into()), false, true, None).is_ok());
+    }
+
+    #[test]
+    fn delete_and_update_match_a_user_written_with_surrounding_spaces() -> Result<(), Box<dyn Error>>
+    {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("passwd.txt");
+        std::fs::write(&path, " alice:OLD\nalice:NEW\nbob:B\n")?;
+        cmd_passwd("alice", Some("pw".into()), false, false, Some(path.clone()))?;
+        let updated = std::fs::read_to_string(&path)?;
+        assert_eq!(
+            updated
+                .lines()
+                .filter(|line| line.trim().starts_with("alice:"))
+                .count(),
+            1
+        );
+        cmd_passwd("alice", None, true, false, Some(path.clone()))?;
+        assert_eq!(std::fs::read_to_string(&path)?, "bob:B\n");
+        Ok(())
+    }
+
+    #[test]
+    fn scram_delete_keeps_a_line_the_broker_loads_as_another_user() -> Result<(), Box<dyn Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("scram.txt");
+        std::fs::write(&path, "alice :s:1:k:k\nalice:s:1:k:k\nbob:s:1:k:k\n")?;
+        cmd_scram("alice", None, true, false, Some(path.clone()), 10000)?;
+        assert_eq!(
+            std::fs::read_to_string(&path)?,
+            "alice :s:1:k:k\nbob:s:1:k:k\n"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn scram_refuses_a_username_with_a_comma() {
+        assert!(cmd_scram("a,b", Some("pw".into()), false, true, None, 10000).is_err());
+    }
+
+    #[test]
+    fn passwd_stdout_leaves_the_file_untouched() -> Result<(), Box<dyn Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("passwd.txt");
+        cmd_passwd("alice", Some("pw".into()), false, true, Some(path.clone()))?;
+        assert!(!path.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn passwd_file_holds_one_line_per_user() -> Result<(), Box<dyn Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("passwd.txt");
+        cmd_passwd("alice", Some("pw".into()), false, false, Some(path.clone()))?;
+        cmd_passwd("bob", Some("pw".into()), false, false, Some(path.clone()))?;
+        cmd_passwd(
+            "alice",
+            Some("pw2".into()),
+            false,
+            false,
+            Some(path.clone()),
+        )?;
+        let contents = std::fs::read_to_string(&path)?;
+        let users: Vec<&str> = contents
+            .lines()
+            .map(|line| line.split(':').next().unwrap_or(line))
+            .collect();
+        assert_eq!(users, ["alice", "bob"]);
+        assert!(contents.ends_with('\n'));
+        Ok(())
+    }
 }
