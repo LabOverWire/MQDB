@@ -485,6 +485,39 @@ mqdb update cluster_users <bob-id> --data '{"email": "alice@test.com"}' \
 
 **Expected:** Update succeeds — the old unique value was released when Alice changed her email.
 
+### Unique Constraint Over Existing Records
+
+```bash
+# 1. Start cluster
+mqdb dev start-cluster --nodes 3 --clean
+
+# 2. Create records on different nodes, two of them sharing a value
+mqdb create gadgets --data '{"id": "g1", "code": "dup"}' --broker 127.0.0.1:1883 --user admin --pass admin
+mqdb create gadgets --data '{"id": "g2", "code": "dup"}' --broker 127.0.0.1:1884 --user admin --pass admin
+mqdb create gadgets --data '{"id": "g3", "code": "one"}' --broker 127.0.0.1:1885 --user admin --pass admin
+
+# 3. Add the constraint (should fail)
+mqdb constraint add gadgets --unique code --broker 127.0.0.1:1885 --user admin --pass admin
+
+# 4. Remove the duplicate, add again (should succeed)
+mqdb delete gadgets g2 --broker 127.0.0.1:1884 --user admin --pass admin
+mqdb constraint add gadgets --unique code --broker 127.0.0.1:1885 --user admin --pass admin
+
+# 5. Reuse a stored value from every node, right after the add (each should fail)
+mqdb create gadgets --data '{"code": "dup"}' --broker 127.0.0.1:1883 --user admin --pass admin
+mqdb create gadgets --data '{"code": "one"}' --broker 127.0.0.1:1884 --user admin --pass admin
+mqdb create gadgets --data '{"code": "dup"}' --broker 127.0.0.1:1885 --user admin --pass admin
+```
+
+**Expected:** Step 3 fails with 400
+`unique constraint violation: gadgets.code value 'dup' already exists`, as in agent mode, and
+`mqdb constraint list gadgets` shows no constraint. Step 4 succeeds. The creates in step 5 fail with
+409: the nodes claim the stored values as soon as they receive the constraint, not at the next
+10-second reconcile. A create sent within a fraction of a second of the add's answer can still get
+through, because the add answers before the claims land. If a node does not answer the add's check
+within 10 seconds, or a partition's primary is down, the add fails with 500; if a node holds 10,000 or
+more records of the entity it fails with 413.
+
 ### Foreign Key Across Nodes
 
 ```bash

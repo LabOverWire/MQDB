@@ -4,6 +4,16 @@ All notable changes to this project will be documented in this file.
 
 Each entry lists the date and the crate versions that were released.
 
+## [Unreleased]
+
+### Fixed
+
+- **Cluster unique constraints check existing records** (#394). Adding a unique constraint in cluster mode now refuses with 400 `UniqueViolation`, as agent mode does, when stored records share a value, and the nodes claim the stored values as soon as the constraint arrives instead of at the next 10-second reconcile. The add fails with 500 if a node does not answer within 10 seconds or a partition's primary is down, and with 413 if a node holds 10,000 or more records of the entity.
+
+### Known limitations
+
+- The add answers before the nodes have claimed the stored values, so a create sent right after it can still reuse one for a short time; concurrent creates during the add are #393.
+
 ## 2026-11-10 — mqdb-core 0.10.1, mqdb-cluster 0.8.0, mqdb-cli 0.8.70
 
 ### Upgrading from v0.8.69

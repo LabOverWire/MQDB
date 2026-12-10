@@ -249,7 +249,7 @@ impl StoreManager {
             self.db_constraints
                 .apply_replicated(write.operation, &write.id, &write.data)
                 .map_err(|_| StoreApplyError::DbConstraintError)?;
-            self.rebuild_fk_index_for_constraint(&constraint);
+            self.note_constraint_added(&constraint);
             return Ok(());
         }
         self.db_constraints

@@ -7,6 +7,7 @@ mod config;
 mod event_loop;
 mod init;
 mod transport;
+mod unique_constraint_add;
 
 pub use transport::ClusterTransportKind;
 

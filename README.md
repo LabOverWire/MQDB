@@ -302,6 +302,19 @@ and a record-driven reconciler repairs claims lost to failover. The design is ve
 While a partition is briefly unsealed after a promotion, a unique create fails closed with a retryable
 `503` rather than a spurious conflict.
 
+Adding a unique constraint checks the records already stored, in both modes, and refuses the add with
+`400` `unique constraint violation: <entity>.<field> value '<value>' already exists` when two records
+share a value. In cluster mode the node that receives the add asks every partition primary and every
+live node for its records of the entity and checks them before it stores the constraint. It refuses
+with `500` when a node does not answer within 10 seconds, and with `413` when a node holds 10,000 or
+more records of the entity, because such a list is cut at that size and cannot prove the values
+distinct. A partition whose primary is down makes the add fail with `500` until failover moves it.
+Each node claims the values of the records it is primary for as soon as it receives the constraint,
+instead of at the next 10-second reconcile. The add answers before those claims land, so a create
+sent right after the answer can still reuse a stored value for a short time (well under a second in
+our tests); the reconcile then logs the duplicate as an oversell. A create that runs while the add is
+in flight can also store a duplicate, as in agent mode (#393).
+
 ### Not-Null Constraints
 
 ```rust

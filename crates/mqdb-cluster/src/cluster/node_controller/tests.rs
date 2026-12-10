@@ -3289,6 +3289,7 @@ mod snapshot;
 mod snapshot_replace;
 mod stale_log;
 mod store_failure;
+mod unique_backfill;
 mod unique_release;
 
 #[tokio::test]
