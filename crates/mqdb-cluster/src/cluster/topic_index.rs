@@ -218,16 +218,24 @@ impl TopicIndexEntry {
         super::store_utils::bytes_to_str(&self.topic)
     }
 
-    pub fn add_subscriber(&mut self, client_id: &str, client_partition: PartitionId, qos: u8) {
-        if self
+    pub fn add_subscriber(
+        &mut self,
+        client_id: &str,
+        client_partition: PartitionId,
+        qos: u8,
+    ) -> Option<SubscriberLocation> {
+        let subscriber = SubscriberLocation::create(client_id, client_partition, qos);
+        match self
             .subscribers
-            .iter()
-            .any(|s| s.client_id_str() == client_id)
+            .iter_mut()
+            .find(|s| s.client_id_str() == client_id)
         {
-            return;
+            Some(existing) => Some(std::mem::replace(existing, subscriber)),
+            None => {
+                self.subscribers.push(subscriber);
+                None
+            }
         }
-        self.subscribers
-            .push(SubscriberLocation::create(client_id, client_partition, qos));
     }
 
     #[must_use]
@@ -384,17 +392,12 @@ impl IndexedEntries {
             .by_topic
             .entry(topic.to_string())
             .or_insert_with(|| TopicIndexEntry::create(topic));
-        let present = entry
-            .subscribers
-            .iter()
-            .any(|s| s.client_id_str() == client_id);
-        if !present {
-            entry.add_subscriber(client_id, client_partition, qos);
-        }
+        let replaced = entry.add_subscriber(client_id, client_partition, qos);
         let subscribers = entry.subscribers.len();
-        if !present {
-            self.link(topic, client_id, qos);
+        if let Some(previous) = replaced {
+            self.unlink(topic, client_id, previous.qos);
         }
+        self.link(topic, client_id, qos);
         subscribers
     }
 
@@ -1160,6 +1163,24 @@ mod tests {
 
         index.unsubscribe("topic/a", "client2").unwrap();
         assert!(index.get_entry("topic/a").is_none());
+    }
+
+    #[test]
+    fn resubscribe_with_new_qos_updates_the_index() {
+        let index = TopicIndex::new(node(1));
+        index.subscribe("a/b", "c", PartitionId::ZERO, 0).unwrap();
+        index.subscribe("a/c", "c", PartitionId::ZERO, 1).unwrap();
+        index.subscribe("a/b", "c", PartitionId::ZERO, 2).unwrap();
+
+        let mut topics = index.get_client_topics("c");
+        topics.sort();
+        assert_eq!(topics, [("a/b".to_string(), 2), ("a/c".to_string(), 1)]);
+        assert_eq!(index.get_subscribers("a/b").len(), 1);
+        assert_eq!(index.get_subscribers("a/b")[0].qos, 2);
+        assert_eq!(
+            index.digest_of(&HashSet::from(["c".to_string()])),
+            digest_term("a/b", "c", 2).wrapping_add(digest_term("a/c", "c", 1))
+        );
     }
 
     #[test]
