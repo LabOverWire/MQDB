@@ -48,11 +48,13 @@ async fn share(db: &Database, id: &str, payload: &Value, sender: Option<&str>) -
 }
 
 async fn answers(id: &str, payload: &Value) -> Vec<(Option<&'static str>, Value)> {
-    let (_tmp, db) = db_with_alice_diagram().await;
+    let (tmp, db) = db_with_alice_diagram().await;
     let mut answers = Vec::new();
     for sender in [Some("alice"), Some("bob"), Some("root"), None] {
         answers.push((sender, share(&db, id, payload, sender).await));
     }
+    drop(db);
+    drop(tmp);
     answers
 }
 
