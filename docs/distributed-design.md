@@ -727,7 +727,8 @@ The `MessageProcessor` (`message_processor.rs`) offloads message classification 
 struct MessageProcessor {
     node_id: NodeId,
     heartbeat_manager: HeartbeatManager,
-    forward_dedup: HashSet<u64>,          // LRU dedup with 1000 capacity
+    forward_dedup: HashSet<u64>,          // dedup fingerprints, 1000 at most
+    forward_dedup_order: VecDeque<u64>,   // insertion order, oldest evicted first
     pending_heartbeat_updates: Vec<HeartbeatUpdate>,
     tx_raft_messages: flume::Sender<RaftMessage>,
     tx_raft_events: flume::Sender<RaftEvent>,
@@ -752,8 +753,8 @@ On each tick, the processor returns a batch containing:
 - `heartbeat_to_send`: Outgoing heartbeat if interval elapsed
 - `forwarded_publishes`: Deduplicated publishes to deliver
 
-**Deduplication** (`message_processor.rs:170-202`):
-ForwardedPublish messages are fingerprinted by hash of (origin_node, timestamp_us, topic, payload). The dedup cache holds 1000 entries with LRU eviction.
+**Deduplication** (`MessageProcessor::check_forward_dedup` and `forward_fingerprint` in `message_processor.rs`):
+ForwardedPublish messages are fingerprinted by hash of (origin_node, timestamp_us, topic, payload). The dedup cache holds 1000 entries and evicts first in, first out: a hit does not refresh an entry, and a full cache drops the oldest fingerprint.
 
 ### A6.7 Dedicated Executor
 
@@ -1965,7 +1966,7 @@ for (target_node, targets) in remote_nodes {
 
 ```rust
 fn handle_forwarded_publish(&mut self, from: NodeId, fwd: &ForwardedPublish) {
-    // Deduplication check (LRU cache, 1000 capacity)
+    // Deduplication check (first-in-first-out cache, 1000 capacity)
     let fingerprint = Self::forward_fingerprint(fwd);
     if self.forward_dedup.contains(&fingerprint) {
         return; // Discard duplicate
