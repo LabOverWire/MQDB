@@ -425,10 +425,26 @@ impl ClusteredAgent {
         if field_def.field_type == mqdb_core::schema::FieldType::Null {
             return None;
         }
-        Some(format!(
-            "on_delete=set_null requires a nullable (null-typed) field; '{field}' is typed {:?}",
-            field_def.field_type
-        ))
+        Some(
+            mqdb_core::Error::SchemaViolation {
+                entity: entity.to_string(),
+                field: field.to_string(),
+                reason: format!(
+                    "on_delete=set_null requires a nullable (null-typed) field; '{field}' is typed {:?}",
+                    field_def.field_type
+                ),
+            }
+            .to_string(),
+        )
+    }
+
+    async fn constraint_exists(&self, entity: &str, name: &str) -> bool {
+        self.controller
+            .read()
+            .await
+            .constraint_list(entity)
+            .iter()
+            .any(|constraint| constraint.name_str() == name)
     }
 
     fn constraint_too_large() -> Response {
@@ -497,6 +513,9 @@ impl ClusteredAgent {
                 else {
                     return Self::constraint_too_large();
                 };
+                if self.constraint_exists(entity, name).await {
+                    return Response::error(ErrorCode::Conflict, "constraint already exists");
+                }
                 if let Some(msg) = self.missing_schema_field(entity, field, "index").await {
                     return Response::error(ErrorCode::BadRequest, msg);
                 }
@@ -1291,6 +1310,49 @@ mod tests {
             .await;
         assert_ok(&accepted);
         assert_eq!(harness.names("items").await, vec!["uniq_code".to_string()]);
+        harness.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_existing_unique_constraint_is_reported_before_a_missing_field() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let harness = ConstraintHarness::start(data_dir.path());
+        let unique = json!({"type": "unique", "name": "uniq_absent", "fields": ["absent"]});
+        assert_ok(&harness.add("items", &unique).await);
+        harness
+            .set_schema("items", &json!({"code": {"field_type": "String"}}))
+            .await;
+
+        match harness.add("items", &unique).await {
+            mqdb_core::transport::Response::Error { code, message } => {
+                assert_eq!(code, 409, "{message}");
+                assert_eq!(message, "constraint already exists");
+            }
+            mqdb_core::transport::Response::Ok { data } => {
+                panic!("expected a 409 conflict, got ok: {data}")
+            }
+        }
+        harness.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_set_null_foreign_key_on_a_typed_field_is_refused_as_a_schema_violation() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let harness = ConstraintHarness::start(data_dir.path());
+        harness
+            .set_schema("authors", &json!({"handle": {"field_type": "String"}}))
+            .await;
+        harness
+            .set_schema("posts", &json!({"author_id": {"field_type": "String"}}))
+            .await;
+
+        let mut fk = foreign_key("fk_author", "author_id", "authors", "id");
+        fk["on_delete"] = json!("set_null");
+        let refused = harness.add("posts", &fk).await;
+        assert_refused(
+            &refused,
+            "schema validation failed: posts.author_id - on_delete=set_null requires a nullable (null-typed) field; 'author_id' is typed String",
+        );
         harness.stop().await;
     }
 
