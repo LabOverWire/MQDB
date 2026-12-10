@@ -3,9 +3,10 @@
 
 use mqdb_agent::Database;
 use mqdb_agent::database::CallerContext;
-use mqdb_core::config::DatabaseConfig;
+use mqdb_core::config::{DatabaseConfig, DurabilityMode};
+use mqdb_core::constraint::{Constraint, UniqueConstraint};
 use mqdb_core::keys;
-use mqdb_core::storage::{MemoryBackend, StorageBackend};
+use mqdb_core::storage::{FjallBackend, MemoryBackend, StorageBackend};
 use mqdb_core::types::{OwnershipConfig, ScopeConfig};
 use mqdb_core::{Error, OnDeleteAction, Result};
 use serde_json::{Value, json};
@@ -351,4 +352,193 @@ async fn a_set_null_cascade_releases_the_pair_of_the_nulled_record() {
         reclaimed.is_ok(),
         "the pair of a nulled record must be free: {reclaimed:?}"
     );
+}
+
+fn unique_meta(fields: &[&str]) -> (Vec<u8>, Vec<u8>) {
+    let constraint = Constraint::Unique(UniqueConstraint::new(
+        "items",
+        fields.iter().map(|f| (*f).to_string()).collect(),
+    ));
+    (
+        keys::encode_constraint_key("unique", "items", constraint.name()),
+        serde_json::to_vec(&constraint).unwrap(),
+    )
+}
+
+fn seed_old_constraints(backend: &dyn StorageBackend, constraints: &[&[&str]]) {
+    for fields in constraints {
+        let (key, value) = unique_meta(fields);
+        backend.insert(&key, &value).unwrap();
+    }
+    backend
+        .remove(&keys::encode_meta_key("composite_unique_guards"))
+        .unwrap();
+}
+
+fn seed_old_guards(backend: &dyn StorageBackend, holder: &str, guards: &[(&str, Value)]) {
+    for (field, value) in guards {
+        backend
+            .insert(&legacy_guard(field, value), holder.as_bytes())
+            .unwrap();
+    }
+}
+
+async fn index_fields(db: &Database, fields: &[&str]) {
+    db.add_index(
+        "items".into(),
+        fields.iter().map(|f| (*f).to_string()).collect(),
+    )
+    .await
+    .unwrap();
+}
+
+fn pair_guard_count(backend: &MemoryBackend) -> usize {
+    backend.prefix_scan(b"uniqc/").unwrap().len()
+}
+
+#[tokio::test]
+async fn a_pair_too_large_for_one_storage_key_is_still_guarded() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::open_without_background_tasks(dir.path())
+        .await
+        .unwrap();
+    db.add_unique_constraint("items".into(), vec!["a".into(), "b".into()])
+        .await
+        .unwrap();
+    let a = "x".repeat(30_000);
+    let b = "y".repeat(40_000);
+
+    let first = create(&db, json!({"id": "1", "a": a, "b": b})).await;
+    let same = create(&db, json!({"id": "2", "a": a, "b": b})).await;
+    let other = create(&db, json!({"id": "3", "a": a, "b": "z"})).await;
+
+    assert!(first.is_ok(), "a 30k and a 40k value: {first:?}");
+    assert!(
+        matches!(&same, Err(Error::UniqueViolation { field, .. }) if field == "a, b"),
+        "the same large pair: {same:?}"
+    );
+    assert!(
+        other.is_ok(),
+        "a new pair sharing the large value: {other:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_old_database_holding_a_pair_too_large_for_one_storage_key_opens() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = "x".repeat(30_000);
+    let b = "y".repeat(40_000);
+    {
+        let db = Database::open_without_background_tasks(dir.path())
+            .await
+            .unwrap();
+        create(&db, json!({"id": "1", "a": a, "b": b}))
+            .await
+            .unwrap();
+    }
+    {
+        let backend = FjallBackend::open(dir.path(), DurabilityMode::Immediate).unwrap();
+        seed_old_constraints(&backend, &[&["a", "b"]]);
+        seed_old_guards(&backend, "1", &[("a", json!(a)), ("b", json!(b))]);
+        backend.flush().unwrap();
+    }
+
+    let reopened = Database::open_without_background_tasks(dir.path()).await;
+    let db = reopened.unwrap();
+    let same = create(&db, json!({"id": "2", "a": a, "b": b})).await;
+    let other = create(&db, json!({"id": "3", "a": a, "b": "z"})).await;
+    assert!(is_unique_violation(&same), "migrated large pair: {same:?}");
+    assert!(other.is_ok(), "new pair after migration: {other:?}");
+}
+
+#[tokio::test]
+async fn an_old_guard_shared_with_a_nested_field_reserves_no_pair() {
+    let backend = Arc::new(MemoryBackend::new());
+    {
+        let db = open(&backend).await;
+        create(&db, json!({"id": "r", "a": "b/x", "c": 1, "d": 1}))
+            .await
+            .unwrap();
+    }
+    seed_old_constraints(backend.as_ref(), &[&["a", "c"], &["a/b", "d"]]);
+    seed_old_guards(
+        backend.as_ref(),
+        "r",
+        &[("a", json!("b/x")), ("c", json!(1)), ("d", json!(1))],
+    );
+
+    let db = open(&backend).await;
+    index_fields(&db, &["a", "c", "a/b", "d"]).await;
+    let migrated_pairs = pair_guard_count(&backend);
+
+    let unheld = create(&db, json!({"id": "s", "a/b": "x", "d": 1})).await;
+    let held = create(&db, json!({"id": "t", "a": "b/x", "c": 1})).await;
+    assert!(unheld.is_ok(), "(a/b=x, d=1) is held by nobody: {unheld:?}");
+    assert!(
+        is_unique_violation(&held),
+        "r's real pair is still refused by the index check: {held:?}"
+    );
+    assert_eq!(migrated_pairs, 0, "no pair is invented");
+}
+
+#[tokio::test]
+async fn an_old_guard_a_single_field_constraint_may_own_is_kept() {
+    let backend = Arc::new(MemoryBackend::new());
+    {
+        let db = open(&backend).await;
+        create(&db, json!({"id": "r", "a": "b/x", "c": 1}))
+            .await
+            .unwrap();
+    }
+    seed_old_constraints(backend.as_ref(), &[&["a", "c"], &["a/b"]]);
+    seed_old_guards(
+        backend.as_ref(),
+        "r",
+        &[("a", json!("b/x")), ("c", json!(1))],
+    );
+
+    let db = open(&backend).await;
+    index_fields(&db, &["a", "c"]).await;
+
+    assert_eq!(pair_guard_count(&backend), 0, "no pair is invented");
+    assert_eq!(
+        backend.get(&legacy_guard("a", &json!("b/x"))).unwrap(),
+        Some(b"r".to_vec()),
+        "a key the single-field a/b constraint may own stays"
+    );
+    assert_eq!(backend.get(&legacy_guard("c", &json!(1))).unwrap(), None);
+    let held = create(&db, json!({"id": "t", "a": "b/x", "c": 1})).await;
+    let new_pair = create(&db, json!({"id": "u", "a": "b/x", "c": 2})).await;
+    assert!(is_unique_violation(&held), "r's pair: {held:?}");
+    assert!(new_pair.is_ok(), "a new pair: {new_pair:?}");
+}
+
+#[tokio::test]
+async fn an_id_holding_two_old_guards_on_one_field_reserves_no_pair() {
+    let backend = Arc::new(MemoryBackend::new());
+    {
+        let db = open(&backend).await;
+        create(&db, json!({"id": "r", "a": "m", "b": "w"}))
+            .await
+            .unwrap();
+    }
+    seed_old_constraints(backend.as_ref(), &[&["a", "b"]]);
+    seed_old_guards(
+        backend.as_ref(),
+        "r",
+        &[("a", json!("m")), ("b", json!("w")), ("a", json!("z"))],
+    );
+
+    let db = open(&backend).await;
+    index_fields(&db, &["a", "b"]).await;
+    let migrated_pairs = pair_guard_count(&backend);
+
+    let stale = create(&db, json!({"id": "s", "a": "z", "b": "w"})).await;
+    let held = create(&db, json!({"id": "t", "a": "m", "b": "w"})).await;
+    assert!(stale.is_ok(), "(z, w) is held by nobody: {stale:?}");
+    assert!(
+        is_unique_violation(&held),
+        "r's real pair is still refused by the index check: {held:?}"
+    );
+    assert_eq!(migrated_pairs, 0, "no pair is invented");
 }

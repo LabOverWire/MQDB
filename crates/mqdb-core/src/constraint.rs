@@ -110,22 +110,49 @@ fn unique_violation(entity: &str, fields: &[String], values: &[Vec<u8>]) -> Erro
     }
 }
 
-#[must_use]
-pub fn unique_violation_for_guard_key(key: &[u8]) -> Option<Error> {
-    if let Some((entity, field, value)) = keys::decode_unique_guard_key(key) {
-        return Some(unique_violation(&entity, &[field], &[value]));
+struct StagedGuard {
+    key: Vec<u8>,
+    violation: Error,
+}
+
+#[derive(Default)]
+pub struct StagedGuards {
+    guards: Vec<StagedGuard>,
+}
+
+impl StagedGuards {
+    fn stage(
+        &mut self,
+        batch: &mut BatchWriter,
+        constraint: &UniqueConstraint,
+        values: &[Vec<u8>],
+        holder: &str,
+    ) {
+        let key = constraint.guard_key_for(values);
+        batch.expect_absent(key.clone());
+        batch.insert(key.clone(), holder.as_bytes().to_vec());
+        self.guards.push(StagedGuard {
+            key,
+            violation: constraint.violation(values),
+        });
     }
-    let guard = keys::decode_composite_unique_guard_key(key)?;
-    Some(unique_violation(
-        &guard.entity,
-        &guard.fields,
-        &guard.values,
-    ))
+
+    #[must_use]
+    pub fn conflict(self, err: Error) -> Error {
+        let Error::AbsentPreconditionViolated(ref key) = err else {
+            return err;
+        };
+        self.guards
+            .into_iter()
+            .find(|guard| guard.key == *key)
+            .map_or(err, |guard| guard.violation)
+    }
 }
 
 struct LegacyGuards {
     keys: Vec<Vec<u8>>,
     values_by_id: HashMap<String, Vec<u8>>,
+    ambiguous: HashSet<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -327,21 +354,21 @@ impl ConstraintManager {
         indexed_fields: &[String],
         batch: &mut BatchWriter,
         storage: &Storage,
-    ) -> Result<()> {
-        let constraints = self.get_constraints(&entity.name);
-
-        for constraint in constraints {
+    ) -> Result<StagedGuards> {
+        let mut staged = StagedGuards::default();
+        for constraint in self.get_constraints(&entity.name) {
             match constraint {
                 Constraint::NotNull(c) => Self::validate_not_null(entity, c)?,
                 Constraint::Unique(c) => {
                     Self::validate_unique(entity, c, indexed_fields, storage)?;
-                    Self::stage_unique_guards(entity, c, batch)?;
+                    if let Some(values) = c.encoded_values(entity)? {
+                        staged.stage(batch, c, &values, &entity.id);
+                    }
                 }
                 Constraint::ForeignKey(c) => Self::validate_foreign_key(entity, c, storage)?,
             }
         }
-
-        Ok(())
+        Ok(staged)
     }
 
     /// # Errors
@@ -353,33 +380,19 @@ impl ConstraintManager {
         indexed_fields: &[String],
         batch: &mut BatchWriter,
         storage: &Storage,
-    ) -> Result<()> {
-        let constraints = self.get_constraints(&entity.name);
-
-        for constraint in constraints {
+    ) -> Result<StagedGuards> {
+        let mut staged = StagedGuards::default();
+        for constraint in self.get_constraints(&entity.name) {
             match constraint {
                 Constraint::NotNull(c) => Self::validate_not_null(entity, c)?,
                 Constraint::Unique(c) => {
                     Self::validate_unique(entity, c, indexed_fields, storage)?;
-                    Self::stage_unique_guards_update(entity, old_entity, c, batch)?;
+                    Self::stage_unique_guards_update(entity, old_entity, c, batch, &mut staged)?;
                 }
                 Constraint::ForeignKey(c) => Self::validate_foreign_key(entity, c, storage)?,
             }
         }
-
-        Ok(())
-    }
-
-    fn stage_unique_guards(
-        entity: &Entity,
-        constraint: &UniqueConstraint,
-        batch: &mut BatchWriter,
-    ) -> Result<()> {
-        if let Some(guard) = constraint.guard_key(entity)? {
-            batch.expect_absent(guard.clone());
-            batch.insert(guard, entity.id.as_bytes().to_vec());
-        }
-        Ok(())
+        Ok(staged)
     }
 
     fn stage_unique_guards_update(
@@ -387,18 +400,18 @@ impl ConstraintManager {
         old_entity: &Entity,
         constraint: &UniqueConstraint,
         batch: &mut BatchWriter,
+        staged: &mut StagedGuards,
     ) -> Result<()> {
-        let new_guard = constraint.guard_key(entity)?;
-        let old_guard = constraint.guard_key(old_entity)?;
-        if new_guard == old_guard {
+        let new_values = constraint.encoded_values(entity)?;
+        let old_values = constraint.encoded_values(old_entity)?;
+        if new_values == old_values {
             return Ok(());
         }
-        if let Some(guard) = new_guard {
-            batch.expect_absent(guard.clone());
-            batch.insert(guard, entity.id.as_bytes().to_vec());
+        if let Some(values) = new_values {
+            staged.stage(batch, constraint, &values, &entity.id);
         }
-        if let Some(guard) = old_guard {
-            batch.remove(guard);
+        if let Some(values) = old_values {
+            batch.remove(constraint.guard_key_for(&values));
         }
         Ok(())
     }
@@ -476,6 +489,7 @@ impl ConstraintManager {
                 _ => None,
             })
             .collect();
+        let single_prefixes = Self::guard_prefixes(entity, single.iter());
         for constraint in self
             .unique_constraints(entity)
             .filter(|c| c.fields.len() > 1)
@@ -487,8 +501,11 @@ impl ConstraintManager {
                 .collect::<Result<Vec<_>>>()?;
             Self::stage_tuple_guards(constraint, &legacy, batch);
             for (field, guards) in constraint.fields.iter().zip(&legacy) {
-                if !single.contains(field.as_str()) {
-                    for key in &guards.keys {
+                if single.contains(field.as_str()) {
+                    continue;
+                }
+                for key in &guards.keys {
+                    if !single_prefixes.iter().any(|prefix| key.starts_with(prefix)) {
                         batch.remove(key.clone());
                     }
                 }
@@ -504,29 +521,29 @@ impl ConstraintManager {
         constrained: &HashSet<&str>,
     ) -> Result<LegacyGuards> {
         let prefix = keys::encode_unique_guard_key(entity, field, &[]);
-        let nested: Vec<Vec<u8>> = constrained
-            .iter()
-            .filter(|other| **other != field)
-            .map(|other| keys::encode_unique_guard_key(entity, other, &[]))
-            .filter(|other_prefix| other_prefix.starts_with(&prefix))
-            .collect();
+        let others = Self::guard_prefixes(entity, constrained.iter().filter(|f| **f != field));
         let mut guards = LegacyGuards {
             keys: Vec::new(),
             values_by_id: HashMap::new(),
+            ambiguous: HashSet::new(),
         };
         for (key, holder) in storage.prefix_scan(&prefix)? {
-            if nested
-                .iter()
-                .any(|other_prefix| key.starts_with(other_prefix))
-            {
-                continue;
-            }
             if let (Some(value), Ok(id)) = (key.get(prefix.len()..), String::from_utf8(holder)) {
+                let shared = others.iter().any(|other| key.starts_with(other));
+                if shared || guards.values_by_id.contains_key(&id) {
+                    guards.ambiguous.insert(id.clone());
+                }
                 guards.values_by_id.insert(id, value.to_vec());
             }
             guards.keys.push(key);
         }
         Ok(guards)
+    }
+
+    fn guard_prefixes<'f>(entity: &str, fields: impl Iterator<Item = &'f &'f str>) -> Vec<Vec<u8>> {
+        fields
+            .map(|field| keys::encode_unique_guard_key(entity, field, &[]))
+            .collect()
     }
 
     fn stage_tuple_guards(
@@ -538,6 +555,9 @@ impl ConstraintManager {
             return;
         };
         for id in first.values_by_id.keys() {
+            if legacy.iter().any(|guards| guards.ambiguous.contains(id)) {
+                continue;
+            }
             let values: Option<Vec<Vec<u8>>> = legacy
                 .iter()
                 .map(|guards| guards.values_by_id.get(id).cloned())
