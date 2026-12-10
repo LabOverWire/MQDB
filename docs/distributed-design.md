@@ -753,7 +753,7 @@ On each tick, the processor returns a batch containing:
 - `forwarded_publishes`: Deduplicated publishes to deliver
 
 **Deduplication** (`message_processor.rs:170-202`):
-ForwardedPublish messages are fingerprinted by hash of (origin_node, timestamp_ms, topic, payload). The dedup cache holds 1000 entries with LRU eviction.
+ForwardedPublish messages are fingerprinted by hash of (origin_node, timestamp_us, topic, payload). The dedup cache holds 1000 entries with LRU eviction.
 
 ### A6.7 Dedicated Executor
 
@@ -1698,7 +1698,7 @@ BridgeConfig::new(format!("bridge-to-node-{}", peer_id), remote_addr)
 
 **Root Cause**: ForwardedPublish deduplication used (origin, topic, payload) fingerprint, causing legitimate repeated messages to be dropped.
 
-**Fix Applied**: Added `timestamp_ms` field to ForwardedPublish (VERSION 2) for proper deduplication.
+**Fix Applied**: Added a timestamp field to ForwardedPublish (VERSION 2; now `timestamp_us`) for proper deduplication.
 
 ### 11.10 Auto-Rebalance Race Condition
 
@@ -1977,7 +1977,7 @@ fn handle_forwarded_publish(&mut self, from: NodeId, fwd: &ForwardedPublish) {
 }
 ```
 
-**Deduplication fingerprint** = hash of (origin_node, timestamp_ms, topic, payload)
+**Deduplication fingerprint** = hash of (origin_node, timestamp_us, topic, payload)
 
 ### 13.6 Final Delivery
 
