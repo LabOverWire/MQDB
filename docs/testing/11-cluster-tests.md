@@ -444,6 +444,25 @@ mqdb create cluster_users --data '{"name": "Bob", "email": "alice@test.com"}' \
 
 **Expected:** Second create fails with unique constraint violation.
 
+### Replayed Create on a Unique Entity
+
+```bash
+# 1. Start cluster
+mqdb dev start-cluster --nodes 3 --clean
+
+# 2. Add unique constraint
+mqdb constraint add hold --unique seat --broker 127.0.0.1:1883 --user admin --pass admin
+
+# 3. Create, then replay the same create on every node
+mqdb create hold --data '{"id": "h1", "seat": "S1"}' --broker 127.0.0.1:1883 --user admin --pass admin
+mqdb create hold --data '{"id": "h1", "seat": "S1"}' --broker 127.0.0.1:1884 --user admin --pass admin
+
+# 4. Create a new id with the taken value
+mqdb create hold --data '{"id": "h2", "seat": "S1"}' --broker 127.0.0.1:1885 --user admin --pass admin
+```
+
+**Expected:** The replay is refused with 409 `entity already exists` on every node, as in agent mode, and the record is unchanged. The new id is refused with 409 `unique constraint violation on field 'seat'`. After deleting `h1`, a create with seat `S1` succeeds.
+
 ### Unique Constraint on Update Across Nodes (Conflict)
 
 ```bash
