@@ -4,6 +4,75 @@ All notable changes to this project will be documented in this file.
 
 Each entry lists the date and the crate versions that were released.
 
+## [Unreleased]
+
+### Upgrading from v0.8.70
+
+- Agent constraint names now write `_` inside an entity, field or target name as `%5F`, and `%` as `%25`, so two different constraints never share a name. Every foreign key on a field such as `author_id` gets a new name, for example `posts_author%5Fid_users_fk`. Opening a database renames constraints stored under the old names, in one batch. Names whose parts hold no `_` or `%`, such as `users_email_unique`, do not change.
+- Agent constraint add answers 409 `constraint already exists` for a constraint that already exists (it answered 200 and held it twice), 400 `invalid on_delete value` for an unknown `on_delete` (it was treated as `restrict`; `cascade`, `set_null`, `setnull` and `restrict` are accepted in any case), and 500 when the constraint cannot be stored (it answered 400). A unique constraint with no fields or an empty field name is refused.
+- Cluster constraint add refuses a unique constraint, or a foreign key, on a field missing from the entity's schema (or, for a foreign key, from the target's schema) with 400 and the agent's message, such as `schema validation failed: items.absent - index field does not exist in schema`. A constraint that already exists still answers 409 first. Entities without a schema, and the field `id`, are accepted as before. A set-null foreign key on a typed field is refused with the agent's message, now prefixed `schema validation failed: {entity}.{field} -`.
+- In agent mode a share of a missing record answers 404 before the grantee and permission are checked, for every sender. An admin or a request with no sender got 400 there for an empty grantee or an invalid permission; the cluster already answered 404.
+- Agent and wasm lists sorted on a field holding values of different JSON types order them by type: null, booleans, numbers, strings, arrays, objects. Before, values of different types compared equal. The cluster is unchanged.
+- A read reply too large for one MQTT packet is answered with 413 `response too large: N bytes exceeds the M byte limit` (new code 413) instead of no answer, in agent and cluster mode. A write reply too large to echo the record is `{"status":"ok","data":{"id":..,"_version":..}}`, since the write was applied.
+- In a cluster, an update that waits on a remote foreign key or unique check now answers 409 if another write changed one of its fields during the wait, 412 if it named `_expected_version` and the record moved, and 404 if the record is gone. A delete with `_expected_version` that waits on a remote foreign key lookup answers 412 if the record changed during the wait.
+- `mqdb restore` runs offline and takes `--db <path>` (or `MQDB_DB`) and `--name <backup>` instead of broker connection flags. `$DB/_admin/restore` answers 400 naming `mqdb restore --db` in agent mode (it answered 500) and 400 `restore is not supported in cluster mode` in a cluster.
+- Cluster `$DB/_admin/backup` refuses an empty or non-ASCII name, as the agent does. A backup listing with an unreadable entry answers 500, in agent and cluster mode. A role whose `rules` is not an array or holds a malformed rule is refused with 400 instead of being created without them, in agent and cluster mode. In agent mode a share or unshare answers 500 when the grantee lookup or the grantee email encryption fails.
+- In a cluster, `$DB/_sub/subscribe`, `$DB/_sub/{id}/heartbeat` and `$DB/_sub/{id}/unsubscribe` answer 403 `subscription endpoints not supported in cluster mode` instead of nothing.
+- A cluster create with `ttl_secs` on a node whose clock is before the Unix epoch answers 500, as agent mode does.
+- `mqdb subscribe`, `mqdb backup create` and `mqdb backup list` exit non-zero when the broker answers with an error.
+- Agent records created through the vault with `ttl_secs` before this version keep an encrypted `ttl_secs` and no `_expires_at`, so they still never expire. There is no migration.
+- Cluster nodes on this version ask each peer for its clients' subscriptions when it comes up (new message types 63 and 64). A node on an older version never answers; the new node stops asking it after about 5 minutes. Location entries carry 16 more bytes, which older nodes ignore. Topic index entries with a client id over 255 bytes or more than 65535 subscribers use a new layout that older nodes refuse below 64 KiB and can misread above it, so upgrade every node before clients use such ids.
+- `mqdb bench db` (sync mode) no longer times client setup and warmup, so its throughput is not comparable with older results. `mqdb dev bench pubsub` no longer times the client connects; save pub/sub baselines again before comparing.
+- The `latest` Docker tag points to the agent image. For v0.8.70 it pointed to the cluster image.
+
+### Fixed
+
+- **A restarted cluster node gets its peers' subscriptions back** (#367). A node that restarted lost the topic index entries of subscribers connected to other nodes, so their messages from that node stopped. Nodes now resync subscriptions and client locations from each peer at boot and every 5 minutes, and a client location ranks connections by connect order instead of arrival. A topic index or wildcard snapshot import keeps the importing node's own entries for its clients (#372, for those clients only).
+- **A cluster update that waits on a remote check no longer overwrites writes made during the wait** (#347). It re-reads the record when the check returns and writes only its own fields.
+- **Unique values in a cluster.** A forwarded update waits for its unique reservation to reach a majority before it writes, as creates already did, and answers 503 when the majority fails (#299). When one unique reservation of a write fails, the others it made on remote nodes are released, so other writers no longer get a false 409 on those values for up to 30 s.
+- **Vault replies to forwarded writes are decrypted** (#278). A create or update by a vault user that waited on a remote foreign key or unique check could reach the client as ciphertext.
+- **A reply too large for one packet is answered** (#323). Read replies get 413 and write replies an acknowledgement, in agent and cluster mode. A peer's part of a cluster list too large for one frame is refused with 413 instead of being dropped, so the list fails instead of returning `ok` with rows missing.
+- Agent sorted lists sort every matching row (#380). With more rows than the scan cap, only the first rows scanned were sorted. A list whose offset is past `max_list_results` returns an empty page instead of failing (#354).
+- A cluster list on a node with no alive peers sorts before paging (#383). Sorting and filtering on `id` work in cluster lists for records whose id the server generated.
+- Agent and wasm index lookups return the whole record id when it contains `/`, and the unique check no longer refuses a value that only prefixes a held one (`a` while another record holds `ab`) (#456). The agent's stale index purge no longer removes the live entry of an id ending in the purged id, and the TTL sweep removes expired records whose id contains `/`.
+- A cluster delete with `_expected_version` that waits on a remote foreign key lookup checks the version again when the lookup returns (#275).
+- The internal `__mqdb_fk_expected` field is dropped from client creates and updates (#290). In a cluster it turned a forwarded update into a no-op that answered `ok`; in agent mode it was stored as record data.
+- Cluster schema and constraint admin writes that the node cannot store answer 500 and are not sent to peers (#279).
+- Distinct agent constraints get distinct names (#392). A unique on `["a_b"]` and one on `["a", "b"]` shared a name and the second was refused with 409.
+- Agent vault creates with `ttl_secs` get a plain `_expires_at`, so the TTL sweep removes them (#269).
+- A cluster node whose clock is before the Unix epoch no longer stores `ttl_secs` records with an expiry in 1970, and its TTL sweep skips its pass, as the agent does (#413).
+- A cluster share whose grantee email cannot be encrypted is refused with 500 `failed to encrypt grantee` and stores no grant, as in agent mode (#414).
+- A will sent to other cluster nodes keeps its properties (content type, payload format, message expiry, response topic, correlation data, user properties) and carries the sender as `x-mqtt-sender` and `x-mqtt-client-id` (#184).
+- A cluster resubscribe with a different QoS replaces the stored subscription in the topic index and the wildcard trie (#374). Delivered QoS was not affected.
+- Retained messages held on other cluster nodes reach every subscription that asked for them (#424). Two lookups started in the same tick shared an id, and one got no answer.
+- A cluster node whose listening port is taken exits with the bind error instead of panicking (#321), and its message processor serves heartbeat ticks under sustained inbound traffic (#386).
+- A QUIC bind or TLS setup failure is reported as `failed to bind QUIC endpoint: ...` without the `send failed:` prefix (#378).
+- `mqdb backup create` no longer copies the `backups` directory into itself until `File name too long` (#212). A backup replaces one of the same name only when its copy is complete.
+- An agent started with `--bind 127.0.0.1:0` connects its internal clients to the port it actually bound, and logs that port.
+- `mqdb dev start-cluster` fails when a node's port is in use or a node exits or never listens, and creates the parent directory of `--db-prefix` (#297, #406). `mqdb dev test` refuses a cluster that is not ready and confirms each subscription before publishing (#313).
+- `mqdb dev bench` and `mqdb dev profile` start their agent in a default build, with a throwaway admin passwd file (#298). `mqdb dev bench db` sends creates to `$DB/{entity}/create` (#435), and `mqdb dev bench pubsub` connects its clients before the timed window (#447). `mqdb dev baseline save` and `compare` print a `dev bench` command that runs (#442).
+- `mqdb bench db` counts error replies, unanswered requests and failed publishes as errors in the sync, async, unique, changefeed and cascade modes, and a sync or async run where no operation succeeds exits non-zero with the first error (#439, #444).
+
+### Added
+
+- `mqdb restore --db <path> --name <backup>` restores an agent database offline from `<db>/backups/<name>` and keeps every backup (#212). It refuses a database in use, a missing backup and a cluster node database. A restore interrupted after its copy blocks the agent from opening the database until it is run again.
+
+### Breaking changes
+
+- `mqdb-core`: new `ErrorCode::PayloadTooLarge` (413), which breaks exhaustive matches. `query::extract_id_from_index_key` and `query::extract_ids_from_index_keys` are removed; use `query::index_key_ids`. `ConstraintManager::validate_create` and `validate_update` take the entity's indexed fields. `build_request` drops `__mqdb_fk_expected` from creates and updates. Constraint names built by `UniqueConstraint::new`, `ForeignKeyConstraint::new` and `NotNullConstraint::new` escape `_` and `%` inside a part. New `ttl::resolve_ttl_expiry`, `protocol::FK_EXPECTED_FIELD`, `protocol::without_internal_fields`, `query::compare_by_sort`, `query::IndexKeyIds`, `query::index_field_prefix`, `query::nests_under`, `Constraint::with_derived_name`, `IndexManager::ids_for_value` and `IndexManager::record_holds_key`.
+- `mqdb-agent`: new `MqdbAgent::start_bound` and `StartedAgent`, the `response_limit` module, `Database::restore_backup` and `is_valid_backup_name`.
+- `mqdb-wasm`: `list_sync` and `count_sync` take `entity: &str`. The JavaScript API is unchanged.
+- `mqdb-cluster`: `ClusterMessage` has new `SubscriptionResyncRequest` and `SubscriptionResync` variants and `TransportError` new `ReceiveFailed`, `MessageTooLarge` and `Setup` variants. `QuicDirectTransport::bind` returns the bound address. `RoutedPublish` has a new `properties` field. `MessageType` is removed.
+
+### Known limitations
+
+- The cluster does not parse schemas in the flat field-map format that `mqdb schema set` sends (#271), so constraint adds on such entities still accept missing fields.
+- A cross-node will is still forwarded at disconnect, ignoring the Will Delay Interval (#182). A will republished after a restart carries no properties.
+- A cluster list fails with 413 once the rows a peer holds pass about 10 MB, even with a projection or a limit, because peers send their part unprojected and unpaged. Filters still help. A sorted cluster list over 10,000 rows can return the wrong rows (#395).
+- Field names containing `/` make index and unique guard keys ambiguous (#459). A value and an id that both contain `/` can produce the same index key.
+- A client with a half-open older connection on one node and a newer one on another can be routed to the older connection until it closes: within 10 minutes of a node restart when the newer connect's location write was lost, and at any time when the client reconnects on a node that has not yet heard of the older connection.
+- An offline persistent session in a cluster does not get QoS 1 messages published on other nodes (#417).
+
 ## 2026-11-10 — mqdb-core 0.10.1, mqdb-cluster 0.8.0, mqdb-cli 0.8.70
 
 ### Upgrading from v0.8.69
