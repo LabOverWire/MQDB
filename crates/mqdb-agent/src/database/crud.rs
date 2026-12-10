@@ -3,6 +3,7 @@
 
 use super::Database;
 use super::query::RowScope;
+use mqdb_core::constraint::StagedGuards;
 use mqdb_core::entity::Entity;
 use mqdb_core::error::{Error, Result};
 use mqdb_core::events::ChangeEvent;
@@ -19,20 +20,7 @@ use mqdb_core::types::{
 
 const MAX_WRITE_ATTEMPTS: u32 = 32;
 
-fn map_unique_guard_conflict(err: Error) -> Error {
-    if let Error::AbsentPreconditionViolated(ref key) = err
-        && let Some((entity, field, value_bytes)) = keys::decode_unique_guard_key(key)
-    {
-        return Error::UniqueViolation {
-            entity,
-            field,
-            value: String::from_utf8_lossy(&value_bytes).to_string(),
-        };
-    }
-    err
-}
-
-fn map_create_conflict(err: Error, entity: &Entity) -> Error {
+fn map_create_conflict(err: Error, entity: &Entity, guards: StagedGuards) -> Error {
     match err {
         Error::AbsentPreconditionViolated(ref key) if *key == entity.key() => {
             Error::AlreadyExists {
@@ -40,7 +28,7 @@ fn map_create_conflict(err: Error, entity: &Entity) -> Error {
                 id: entity.id.clone(),
             }
         }
-        other => map_unique_guard_conflict(other),
+        other => guards.conflict(other),
     }
 }
 
@@ -218,7 +206,7 @@ impl Database {
 
         let indexed_fields = self.indexed_fields(&entity_name).await;
         let constraint_manager = self.constraint_manager.read().await;
-        constraint_manager.validate_create(
+        let guards = constraint_manager.validate_create(
             &constraint_entity,
             &indexed_fields,
             &mut batch,
@@ -243,7 +231,7 @@ impl Database {
 
         batch
             .commit()
-            .map_err(|err| map_create_conflict(err, &entity))?;
+            .map_err(|err| map_create_conflict(err, &entity, guards))?;
 
         self.dispatcher.dispatch(event).await?;
         self.outbox.mark_delivered(&operation_id)?;
@@ -439,7 +427,7 @@ impl Database {
 
         let indexed_fields = self.indexed_fields(entity_name).await;
         let constraint_manager = self.constraint_manager.read().await;
-        constraint_manager.validate_update(
+        let guards = constraint_manager.validate_update(
             &constraint_new,
             &constraint_old,
             &indexed_fields,
@@ -469,7 +457,7 @@ impl Database {
         let operation_id = uuid::Uuid::new_v4().to_string();
         self.outbox.enqueue_event(&mut batch, &operation_id, &event);
 
-        batch.commit().map_err(map_unique_guard_conflict)?;
+        batch.commit().map_err(|err| guards.conflict(err))?;
 
         self.dispatcher.dispatch(event).await?;
         self.outbox.mark_delivered(&operation_id)?;
@@ -623,15 +611,11 @@ impl Database {
 
                         let old_entity = entity.clone();
 
-                        if let Some(old_val) = old_entity.get_field(&set_null_op.field) {
-                            let value_bytes = mqdb_core::keys::encode_value_for_index(old_val)?;
-                            let guard = keys::encode_unique_guard_key(
-                                &set_null_op.entity,
-                                &set_null_op.field,
-                                &value_bytes,
-                            );
-                            batch.remove(guard);
-                        }
+                        constraint_manager.release_unique_guards_on_field(
+                            &old_entity,
+                            &set_null_op.field,
+                            &mut batch,
+                        )?;
 
                         if let Some(obj) = entity.data.as_object_mut() {
                             obj.insert(set_null_op.field.clone(), serde_json::Value::Null);
