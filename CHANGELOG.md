@@ -8,7 +8,7 @@ Each entry lists the date and the crate versions that were released.
 
 ### Fixed
 
-- **A replayed create on a unique entity says the record exists in a cluster** (#350). A create on an id that already exists now answers 409 `entity already exists` before any unique value is reserved, as agent mode does, instead of 409 `unique constraint violation`. A create with a new id and a taken value is still refused as a unique violation.
+- **A replayed create on a unique entity says the record exists in a cluster** (#350). A create on an id that already exists now answers 409 `entity already exists` before any foreign key check or unique reserve, instead of 409 `unique constraint violation`; an identical replay gets the same answer as in agent mode. A create with a new id and a taken value is still refused as a unique violation. When the body of a create on an existing id also breaks a unique or foreign key constraint, the cluster answers `entity already exists` while agent mode reports the constraint violation, and a replay that arrives while the first create still waits on a remote unique reserve can still get the unique violation (#475).
 
 ## 2026-11-10 — mqdb-core 0.10.1, mqdb-cluster 0.8.0, mqdb-cli 0.8.70
 
