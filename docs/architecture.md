@@ -302,8 +302,16 @@ let schema = Schema::new("users")
 **1. Unique Constraints**
 - Prevent duplicate values across entities
 - Single-field: `email` must be unique
-- Composite: `(user_id, slug)` pair must be unique
-- Implementation: Validated via index prefix scans
+- Composite: `(user_id, slug)` pair must be unique; records sharing only one of the values are accepted
+- Implementation: Validated via index prefix scans (a composite holder must match every field), and
+  reserved atomically by one guard key per record per constraint. A single-field constraint keys its
+  guard `uniq/{entity}/{field}/{value}`; a composite constraint keys one guard for the whole tuple under
+  `uniqc/`, with the entity, every field name and every value length-prefixed, so it never collides with
+  a single-field guard or another constraint's guard. A record missing any of the fields reserves nothing
+- Databases written before composite guards held one guard per field for a composite constraint; the
+  first open replaces them with tuple guards and removes the per-field ones that no single-field
+  constraint uses (once, recorded under `meta/composite_unique_guards`)
+- Cluster mode accepts single-field unique constraints only (multi-field is refused with `400`)
 - Automatically creates indexes for performance
 
 **2. Not-Null Constraints**

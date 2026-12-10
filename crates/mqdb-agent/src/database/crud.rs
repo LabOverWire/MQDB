@@ -3,6 +3,7 @@
 
 use super::Database;
 use super::query::RowScope;
+use mqdb_core::constraint::unique_violation_for_guard_key;
 use mqdb_core::entity::Entity;
 use mqdb_core::error::{Error, Result};
 use mqdb_core::events::ChangeEvent;
@@ -21,13 +22,9 @@ const MAX_WRITE_ATTEMPTS: u32 = 32;
 
 fn map_unique_guard_conflict(err: Error) -> Error {
     if let Error::AbsentPreconditionViolated(ref key) = err
-        && let Some((entity, field, value_bytes)) = keys::decode_unique_guard_key(key)
+        && let Some(violation) = unique_violation_for_guard_key(key)
     {
-        return Error::UniqueViolation {
-            entity,
-            field,
-            value: String::from_utf8_lossy(&value_bytes).to_string(),
-        };
+        return violation;
     }
     err
 }
@@ -623,15 +620,11 @@ impl Database {
 
                         let old_entity = entity.clone();
 
-                        if let Some(old_val) = old_entity.get_field(&set_null_op.field) {
-                            let value_bytes = mqdb_core::keys::encode_value_for_index(old_val)?;
-                            let guard = keys::encode_unique_guard_key(
-                                &set_null_op.entity,
-                                &set_null_op.field,
-                                &value_bytes,
-                            );
-                            batch.remove(guard);
-                        }
+                        constraint_manager.release_unique_guards_on_field(
+                            &old_entity,
+                            &set_null_op.field,
+                            &mut batch,
+                        )?;
 
                         if let Some(obj) = entity.data.as_object_mut() {
                             obj.insert(set_null_op.field.clone(), serde_json::Value::Null);

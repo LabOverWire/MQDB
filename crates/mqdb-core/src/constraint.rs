@@ -9,7 +9,9 @@ use crate::storage::{BatchWriter, Storage};
 use crate::types::OwnershipConfig;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+
+const COMPOSITE_GUARDS_MARKER: &str = "composite_unique_guards";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum OnDeleteAction {
@@ -57,6 +59,73 @@ impl UniqueConstraint {
             name,
         }
     }
+
+    /// # Errors
+    /// Returns an error if a value cannot be index-encoded.
+    pub fn encoded_values(&self, entity: &Entity) -> Result<Option<Vec<Vec<u8>>>> {
+        let values = self
+            .fields
+            .iter()
+            .map(|field| {
+                entity
+                    .get_field(field)
+                    .map(keys::encode_value_for_index)
+                    .transpose()
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(values.into_iter().collect())
+    }
+
+    #[must_use]
+    pub fn guard_key_for(&self, values: &[Vec<u8>]) -> Vec<u8> {
+        match (self.fields.as_slice(), values) {
+            ([field], [value]) => keys::encode_unique_guard_key(&self.entity, field, value),
+            _ => keys::encode_composite_unique_guard_key(&self.entity, &self.fields, values),
+        }
+    }
+
+    /// # Errors
+    /// Returns an error if a value cannot be index-encoded.
+    pub fn guard_key(&self, entity: &Entity) -> Result<Option<Vec<u8>>> {
+        Ok(self
+            .encoded_values(entity)?
+            .map(|values| self.guard_key_for(&values)))
+    }
+
+    #[must_use]
+    pub fn violation(&self, values: &[Vec<u8>]) -> Error {
+        unique_violation(&self.entity, &self.fields, values)
+    }
+}
+
+fn unique_violation(entity: &str, fields: &[String], values: &[Vec<u8>]) -> Error {
+    let shown: Vec<String> = values
+        .iter()
+        .map(|value| String::from_utf8_lossy(value).to_string())
+        .collect();
+    Error::UniqueViolation {
+        entity: entity.to_string(),
+        field: fields.join(", "),
+        value: shown.join(", "),
+    }
+}
+
+#[must_use]
+pub fn unique_violation_for_guard_key(key: &[u8]) -> Option<Error> {
+    if let Some((entity, field, value)) = keys::decode_unique_guard_key(key) {
+        return Some(unique_violation(&entity, &[field], &[value]));
+    }
+    let guard = keys::decode_composite_unique_guard_key(key)?;
+    Some(unique_violation(
+        &guard.entity,
+        &guard.fields,
+        &guard.values,
+    ))
+}
+
+struct LegacyGuards {
+    keys: Vec<Vec<u8>>,
+    values_by_id: HashMap<String, Vec<u8>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -306,13 +375,9 @@ impl ConstraintManager {
         constraint: &UniqueConstraint,
         batch: &mut BatchWriter,
     ) -> Result<()> {
-        for field in &constraint.fields {
-            if let Some(value) = entity.get_field(field) {
-                let value_bytes = keys::encode_value_for_index(value)?;
-                let guard = keys::encode_unique_guard_key(&entity.name, field, &value_bytes);
-                batch.expect_absent(guard.clone());
-                batch.insert(guard, entity.id.as_bytes().to_vec());
-            }
+        if let Some(guard) = constraint.guard_key(entity)? {
+            batch.expect_absent(guard.clone());
+            batch.insert(guard, entity.id.as_bytes().to_vec());
         }
         Ok(())
     }
@@ -323,49 +388,164 @@ impl ConstraintManager {
         constraint: &UniqueConstraint,
         batch: &mut BatchWriter,
     ) -> Result<()> {
-        for field in &constraint.fields {
-            let new_bytes = match entity.get_field(field) {
-                Some(v) => Some(keys::encode_value_for_index(v)?),
-                None => None,
-            };
-            let old_bytes = match old_entity.get_field(field) {
-                Some(v) => Some(keys::encode_value_for_index(v)?),
-                None => None,
-            };
-            if new_bytes == old_bytes {
-                continue;
-            }
-            if let Some(nb) = &new_bytes {
-                let guard_new = keys::encode_unique_guard_key(&entity.name, field, nb);
-                batch.expect_absent(guard_new.clone());
-                batch.insert(guard_new, entity.id.as_bytes().to_vec());
-            }
-            if let Some(ob) = &old_bytes {
-                let guard_old = keys::encode_unique_guard_key(&entity.name, field, ob);
-                batch.remove(guard_old);
+        let new_guard = constraint.guard_key(entity)?;
+        let old_guard = constraint.guard_key(old_entity)?;
+        if new_guard == old_guard {
+            return Ok(());
+        }
+        if let Some(guard) = new_guard {
+            batch.expect_absent(guard.clone());
+            batch.insert(guard, entity.id.as_bytes().to_vec());
+        }
+        if let Some(guard) = old_guard {
+            batch.remove(guard);
+        }
+        Ok(())
+    }
+
+    fn unique_constraints<'a>(
+        &'a self,
+        entity: &str,
+    ) -> impl Iterator<Item = &'a UniqueConstraint> + use<'a> {
+        self.get_constraints(entity)
+            .iter()
+            .filter_map(|constraint| match constraint {
+                Constraint::Unique(c) => Some(c),
+                _ => None,
+            })
+    }
+
+    /// # Errors
+    /// Returns an error if a value fails index encoding.
+    pub fn release_unique_guards(&self, entity: &Entity, batch: &mut BatchWriter) -> Result<()> {
+        for constraint in self.unique_constraints(&entity.name) {
+            if let Some(guard) = constraint.guard_key(entity)? {
+                batch.remove(guard);
             }
         }
         Ok(())
     }
 
-    /// Stages removal of every unique-guard key owned by `entity` (for deletes).
-    ///
     /// # Errors
     /// Returns an error if a value fails index encoding.
-    pub fn release_unique_guards(&self, entity: &Entity, batch: &mut BatchWriter) -> Result<()> {
-        for constraint in self.get_constraints(&entity.name) {
-            if let Constraint::Unique(c) = constraint {
-                for field in &c.fields {
-                    if let Some(value) = entity.get_field(field) {
-                        let value_bytes = keys::encode_value_for_index(value)?;
-                        let guard =
-                            keys::encode_unique_guard_key(&entity.name, field, &value_bytes);
-                        batch.remove(guard);
+    pub fn release_unique_guards_on_field(
+        &self,
+        entity: &Entity,
+        field: &str,
+        batch: &mut BatchWriter,
+    ) -> Result<()> {
+        for constraint in self.unique_constraints(&entity.name) {
+            if constraint.fields.iter().any(|f| f == field)
+                && let Some(guard) = constraint.guard_key(entity)?
+            {
+                batch.remove(guard);
+            }
+        }
+        Ok(())
+    }
+
+    /// # Errors
+    /// Returns an error if reading or writing storage fails.
+    pub fn migrate_composite_unique_guards(&self, storage: &Storage) -> Result<()> {
+        let marker = keys::encode_meta_key(COMPOSITE_GUARDS_MARKER);
+        if storage.get(&marker)?.is_some() {
+            return Ok(());
+        }
+        let mut batch = storage.batch();
+        for entity in self.constraints.keys() {
+            self.migrate_entity_guards(storage, entity, &mut batch)?;
+        }
+        batch.insert(marker, b"1".to_vec());
+        batch.commit()
+    }
+
+    fn migrate_entity_guards(
+        &self,
+        storage: &Storage,
+        entity: &str,
+        batch: &mut BatchWriter,
+    ) -> Result<()> {
+        let constrained: HashSet<&str> = self
+            .unique_constraints(entity)
+            .flat_map(|c| c.fields.iter().map(String::as_str))
+            .collect();
+        let single: HashSet<&str> = self
+            .unique_constraints(entity)
+            .filter_map(|c| match c.fields.as_slice() {
+                [field] => Some(field.as_str()),
+                _ => None,
+            })
+            .collect();
+        for constraint in self
+            .unique_constraints(entity)
+            .filter(|c| c.fields.len() > 1)
+        {
+            let legacy = constraint
+                .fields
+                .iter()
+                .map(|field| Self::legacy_guards(storage, entity, field, &constrained))
+                .collect::<Result<Vec<_>>>()?;
+            Self::stage_tuple_guards(constraint, &legacy, batch);
+            for (field, guards) in constraint.fields.iter().zip(&legacy) {
+                if !single.contains(field.as_str()) {
+                    for key in &guards.keys {
+                        batch.remove(key.clone());
                     }
                 }
             }
         }
         Ok(())
+    }
+
+    fn legacy_guards(
+        storage: &Storage,
+        entity: &str,
+        field: &str,
+        constrained: &HashSet<&str>,
+    ) -> Result<LegacyGuards> {
+        let prefix = keys::encode_unique_guard_key(entity, field, &[]);
+        let nested: Vec<Vec<u8>> = constrained
+            .iter()
+            .filter(|other| **other != field)
+            .map(|other| keys::encode_unique_guard_key(entity, other, &[]))
+            .filter(|other_prefix| other_prefix.starts_with(&prefix))
+            .collect();
+        let mut guards = LegacyGuards {
+            keys: Vec::new(),
+            values_by_id: HashMap::new(),
+        };
+        for (key, holder) in storage.prefix_scan(&prefix)? {
+            if nested
+                .iter()
+                .any(|other_prefix| key.starts_with(other_prefix))
+            {
+                continue;
+            }
+            if let (Some(value), Ok(id)) = (key.get(prefix.len()..), String::from_utf8(holder)) {
+                guards.values_by_id.insert(id, value.to_vec());
+            }
+            guards.keys.push(key);
+        }
+        Ok(guards)
+    }
+
+    fn stage_tuple_guards(
+        constraint: &UniqueConstraint,
+        legacy: &[LegacyGuards],
+        batch: &mut BatchWriter,
+    ) {
+        let Some(first) = legacy.first() else {
+            return;
+        };
+        for id in first.values_by_id.keys() {
+            let values: Option<Vec<Vec<u8>>> = legacy
+                .iter()
+                .map(|guards| guards.values_by_id.get(id).cloned())
+                .collect();
+            if let Some(values) = values {
+                batch.insert(constraint.guard_key_for(&values), id.as_bytes().to_vec());
+            }
+        }
     }
 
     /// # Errors
@@ -623,26 +803,26 @@ impl ConstraintManager {
         indexed_fields: &[String],
         storage: &Storage,
     ) -> Result<()> {
-        for field in &constraint.fields {
-            if let Some(value) = entity.get_field(field) {
-                let value_bytes = keys::encode_value_for_index(value)?;
-                let holders = IndexManager::ids_for_value(
-                    storage,
-                    &entity.name,
-                    field,
-                    &value_bytes,
-                    indexed_fields,
-                )?;
-                if holders.iter().any(|holder| holder != &entity.id) {
-                    return Err(Error::UniqueViolation {
-                        entity: entity.name.clone(),
-                        field: field.clone(),
-                        value: String::from_utf8_lossy(&value_bytes).to_string(),
-                    });
-                }
-            }
+        let Some(values) = constraint.encoded_values(entity)? else {
+            return Ok(());
+        };
+        let mut holders: Option<Vec<String>> = None;
+        for (field, value) in constraint.fields.iter().zip(&values) {
+            let ids =
+                IndexManager::ids_for_value(storage, &entity.name, field, value, indexed_fields)?;
+            let matching: Vec<String> = match holders {
+                None => ids,
+                Some(previous) => previous.into_iter().filter(|id| ids.contains(id)).collect(),
+            };
+            holders = Some(matching);
         }
-
+        if holders
+            .unwrap_or_default()
+            .iter()
+            .any(|holder| holder != &entity.id)
+        {
+            return Err(constraint.violation(&values));
+        }
         Ok(())
     }
 

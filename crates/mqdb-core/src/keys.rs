@@ -7,6 +7,7 @@ pub const SEPARATOR: u8 = b'/';
 pub const DATA_PREFIX: &[u8] = b"data";
 pub const INDEX_PREFIX: &[u8] = b"idx";
 pub const UNIQUE_GUARD_PREFIX: &[u8] = b"uniq";
+pub const COMPOSITE_UNIQUE_GUARD_PREFIX: &[u8] = b"uniqc";
 pub const WASM_INDEX_PREFIX: &str = "index";
 pub const SUB_PREFIX: &[u8] = b"sub";
 pub const DEDUP_PREFIX: &[u8] = b"dedup";
@@ -99,6 +100,64 @@ pub fn decode_unique_guard_key(key: &[u8]) -> Option<(String, String, Vec<u8>)> 
     let field = std::str::from_utf8(parts.next()?).ok()?.to_string();
     let value = parts.next()?.to_vec();
     Some((entity, field, value))
+}
+
+fn push_length_prefixed(key: &mut Vec<u8>, part: &[u8]) {
+    key.extend_from_slice(&(part.len() as u64).to_be_bytes());
+    key.extend_from_slice(part);
+}
+
+fn split_length_prefixed(bytes: &[u8]) -> Option<(&[u8], &[u8])> {
+    let (len, rest) = bytes.split_first_chunk::<8>()?;
+    let len = usize::try_from(u64::from_be_bytes(*len)).ok()?;
+    (len <= rest.len()).then(|| rest.split_at(len))
+}
+
+#[must_use]
+pub fn encode_composite_unique_guard_key(
+    entity: &str,
+    fields: &[String],
+    values: &[Vec<u8>],
+) -> Vec<u8> {
+    let mut key = Vec::with_capacity(COMPOSITE_UNIQUE_GUARD_PREFIX.len() + 1 + 8 + entity.len());
+    key.extend_from_slice(COMPOSITE_UNIQUE_GUARD_PREFIX);
+    key.push(SEPARATOR);
+    push_length_prefixed(&mut key, entity.as_bytes());
+    for (field, value) in fields.iter().zip(values) {
+        push_length_prefixed(&mut key, field.as_bytes());
+        push_length_prefixed(&mut key, value);
+    }
+    key
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct CompositeGuard {
+    pub entity: String,
+    pub fields: Vec<String>,
+    pub values: Vec<Vec<u8>>,
+}
+
+#[must_use]
+pub fn decode_composite_unique_guard_key(key: &[u8]) -> Option<CompositeGuard> {
+    let rest = key
+        .strip_prefix(COMPOSITE_UNIQUE_GUARD_PREFIX)?
+        .strip_prefix(&[SEPARATOR])?;
+    let (entity, mut rest) = split_length_prefixed(rest)?;
+    let mut guard = CompositeGuard {
+        entity: std::str::from_utf8(entity).ok()?.to_string(),
+        fields: Vec::new(),
+        values: Vec::new(),
+    };
+    while !rest.is_empty() {
+        let (field, after_field) = split_length_prefixed(rest)?;
+        let (value, after_value) = split_length_prefixed(after_field)?;
+        guard
+            .fields
+            .push(std::str::from_utf8(field).ok()?.to_string());
+        guard.values.push(value.to_vec());
+        rest = after_value;
+    }
+    Some(guard)
 }
 
 #[must_use]
@@ -271,5 +330,56 @@ mod tests {
         let pos = encode_value_for_index(&serde_json::json!(5)).unwrap();
         assert!(neg < zero);
         assert!(zero < pos);
+    }
+
+    fn composite(fields: &[&str], values: &[&[u8]]) -> Vec<u8> {
+        let fields: Vec<String> = fields.iter().map(|f| (*f).to_string()).collect();
+        let values: Vec<Vec<u8>> = values.iter().map(|v| v.to_vec()).collect();
+        encode_composite_unique_guard_key("items", &fields, &values)
+    }
+
+    #[test]
+    fn composite_guard_keys_keep_separators_inside_values_apart() {
+        let keys = [
+            composite(&["a", "b"], &[b"x/y", b"z"]),
+            composite(&["a", "b"], &[b"x", b"y/z"]),
+            composite(&["a", "b/x"], &[b"y", b"z"]),
+            composite(&["a/b", "x"], &[b"y", b"z"]),
+            composite(&["b", "a"], &[b"z", b"x/y"]),
+            composite(&["a", "b", "c"], &[b"x/y", b"z", b""]),
+        ];
+        for (i, left) in keys.iter().enumerate() {
+            for right in &keys[i + 1..] {
+                assert_ne!(left, right);
+            }
+        }
+    }
+
+    #[test]
+    fn composite_guard_keys_never_match_a_single_field_guard() {
+        let pair = composite(&["a", "b"], &[b"1", b"2"]);
+        assert!(!pair.starts_with(b"uniq/"));
+        assert_eq!(decode_unique_guard_key(&pair), None);
+        assert_eq!(
+            decode_composite_unique_guard_key(&encode_unique_guard_key("items", "a", b"1")),
+            None
+        );
+    }
+
+    #[test]
+    fn composite_guard_key_round_trips() {
+        let key = composite(&["a/b", "c"], &[b"x/y", b""]);
+        assert_eq!(
+            decode_composite_unique_guard_key(&key),
+            Some(CompositeGuard {
+                entity: "items".to_string(),
+                fields: vec!["a/b".to_string(), "c".to_string()],
+                values: vec![b"x/y".to_vec(), Vec::new()],
+            })
+        );
+        assert_eq!(
+            decode_composite_unique_guard_key(&key[..key.len() - 1]),
+            None
+        );
     }
 }
