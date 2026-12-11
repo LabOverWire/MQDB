@@ -254,11 +254,12 @@ async fn a_reply_that_is_not_a_primary_only_list_is_not_taken_as_a_scan_answer()
         "the read reply was taken as a scan answer"
     );
     assert!(
-        ctrl.transport()
+        !ctrl
+            .transport()
             .response_correlations()
             .iter()
             .any(|(topic, _)| *topic == scan_topic),
-        "the read reply was not delivered to its response topic"
+        "a reply on a unique scan topic was published on the local broker"
     );
 
     deliver(
@@ -307,8 +308,46 @@ async fn an_abandoned_scan_is_dropped_and_ignores_a_late_reply() {
     assert!(ctrl.unique_scans.pending.is_empty());
     assert_eq!(result.try_recv(), Err(oneshot::error::TryRecvError::Closed));
 
-    deliver(&mut ctrl, request_id, topic, primary_reply(&[], &[peer])).await;
+    deliver(
+        &mut ctrl,
+        request_id,
+        topic.clone(),
+        primary_reply(&[], &[peer]),
+    )
+    .await;
     assert!(ctrl.unique_scans.pending.is_empty());
+    assert!(
+        !ctrl
+            .transport()
+            .response_correlations()
+            .iter()
+            .any(|(published, _)| *published == topic),
+        "a late scan reply was published on the local broker"
+    );
+}
+
+#[tokio::test]
+async fn a_late_scan_reply_leaves_a_pending_vault_decrypt_with_the_same_id() {
+    let peer = data_partition("items", "b");
+    let mut ctrl = controller_with_peer_primary_of(peer);
+    let UniqueScan { id, .. } = ctrl.start_unique_scan("items", "code").await;
+    let (request_id, topic) = sent_scan_topic(&ctrl);
+    ctrl.abandon_unique_scan(id);
+    ctrl.pending_vault_decrypts.insert(
+        request_id,
+        crate::cluster::node_controller::PendingVaultDecrypt {
+            entity: "items".to_string(),
+            sender: "alice".to_string(),
+            op: "read".to_string(),
+            created_at_ms: 0,
+        },
+    );
+
+    deliver(&mut ctrl, request_id, topic, primary_reply(&[], &[peer])).await;
+    assert!(
+        ctrl.pending_vault_decrypts.contains_key(&request_id),
+        "a late scan reply took another request's pending vault decrypt"
+    );
 }
 
 #[tokio::test]

@@ -210,33 +210,41 @@ impl<T: ClusterTransport> NodeController<T> {
         response_topic: &str,
         payload: &[u8],
     ) -> bool {
-        let Some(scan_id) = response_topic
-            .strip_prefix(&self.unique_scan_topic_prefix())
-            .and_then(|id| id.parse::<u64>().ok())
-        else {
+        let Some(scan_id) = response_topic.strip_prefix(&self.unique_scan_topic_prefix()) else {
             return false;
         };
-        let awaited = self
-            .unique_scans
-            .pending
-            .get(&scan_id)
-            .is_some_and(|scan| scan.awaiting.contains(&from));
-        if !awaited {
-            return false;
+        let answer = scan_id.parse::<u64>().ok().and_then(|scan_id| {
+            let awaited = self
+                .unique_scans
+                .pending
+                .get(&scan_id)
+                .is_some_and(|scan| scan.awaiting.contains(&from));
+            awaited
+                .then(|| PrimaryOnlyList::parse(payload))
+                .flatten()
+                .map(|reply| (scan_id, reply))
+        });
+        match answer {
+            Some((scan_id, reply)) => self.absorb_scan_answer(scan_id, from, &reply),
+            None => tracing::debug!(
+                from = ?from,
+                response_topic,
+                "dropped a reply on a unique scan topic that answers no pending scan"
+            ),
         }
-        let Some(reply) = PrimaryOnlyList::parse(payload) else {
-            return false;
-        };
+        true
+    }
+
+    fn absorb_scan_answer(&mut self, scan_id: u64, from: NodeId, reply: &PrimaryOnlyList) {
         let Some(mut scan) = self.unique_scans.pending.remove(&scan_id) else {
-            return false;
+            return;
         };
         scan.awaiting.remove(&from);
-        match scan.absorb(&reply) {
+        match scan.absorb(reply) {
             ScanProgress::Continue(scan) => {
                 self.unique_scans.pending.insert(scan_id, scan);
             }
             ScanProgress::Done(scan, result) => scan.finish(result),
         }
-        true
     }
 }
