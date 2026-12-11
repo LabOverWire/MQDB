@@ -1,29 +1,209 @@
 // Copyright 2025-2026 LabOverWire. All rights reserved.
 // SPDX-License-Identifier: AGPL-3.0-only
 
-use std::sync::Arc;
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use mqtt5::client::MqttClient;
-use mqtt5::types::{PublishOptions, PublishProperties};
 use serde_json::{Value, json};
 
 use super::common::{BenchDbArgs, wait_for_broker_ready};
+use super::reply::{
+    add_constraint, as_f64, disconnect, extract_event_id, nanos_since, percentiles_us,
+    refuse_cleanup, request,
+};
 use crate::cli_types::{ConnectionArgs, OutputFormat};
 use crate::common::connect_with_timeout;
 
-#[allow(
-    clippy::too_many_lines,
-    clippy::cast_precision_loss,
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss
-)]
+const CREATE_TIMEOUT: Duration = Duration::from_secs(5);
+const DELETE_TIMEOUT: Duration = Duration::from_secs(30);
+const ADMIN_TIMEOUT: Duration = Duration::from_secs(5);
+const CASCADE_WAIT: Duration = Duration::from_mins(1);
+const DELETE: &str = "delete";
+const SUBSCRIBE_SETTLE: Duration = Duration::from_millis(200);
+
+#[derive(Default)]
+struct Totals {
+    delete_latencies_ns: Mutex<Vec<u64>>,
+    propagation_latencies_ns: Mutex<Vec<u64>>,
+    events_received: AtomicU64,
+    events_missing: AtomicU64,
+}
+
+struct Cascade {
+    conn: ConnectionArgs,
+    parent_entity: String,
+    child_entity: String,
+    children: u64,
+    setup: MqttClient,
+    bench_start: Instant,
+    totals: Arc<Totals>,
+}
+
+struct Watch {
+    pending: Arc<Mutex<HashSet<String>>>,
+    delete_sent_ns: Arc<Mutex<Option<u64>>>,
+    done: flume::Receiver<()>,
+}
+
+impl Cascade {
+    async fn create(&self, entity: &str, record: &Value) -> Result<(), String> {
+        let topic = format!("$DB/{entity}/create");
+        request(&self.setup, &topic, record, CREATE_TIMEOUT)
+            .await
+            .map(drop)
+            .map_err(|e| format!("setup create on {entity}: {e}"))
+    }
+
+    async fn delete_parent(&self, parent_id: &str) -> Result<(), String> {
+        let topic = format!("$DB/{}/{parent_id}/delete", self.parent_entity);
+        request(&self.setup, &topic, &json!({}), DELETE_TIMEOUT)
+            .await
+            .map(drop)
+            .map_err(|e| format!("delete {}/{parent_id}: {e}", self.parent_entity))
+    }
+
+    async fn create_family(&self, run: u64) -> Result<(String, Vec<String>), String> {
+        let parent_id = format!("parent-{run}-{}", uuid::Uuid::new_v4());
+        self.create(&self.parent_entity, &json!({ "id": parent_id }))
+            .await?;
+        let mut child_ids = Vec::new();
+        for seq in 0..self.children {
+            let child_id = format!("child-{run}-{seq}-{}", uuid::Uuid::new_v4());
+            let record = json!({
+                "id": child_id,
+                "parent_id": parent_id,
+                "seq": seq,
+            });
+            self.create(&self.child_entity, &record).await?;
+            child_ids.push(child_id);
+        }
+        Ok((parent_id, child_ids))
+    }
+
+    async fn watch(
+        &self,
+        subscriber: &MqttClient,
+        events_topic: &str,
+        child_ids: Vec<String>,
+    ) -> Result<Watch, String> {
+        let pending = Arc::new(Mutex::new(child_ids.into_iter().collect::<HashSet<_>>()));
+        let delete_sent_ns = Arc::new(Mutex::new(None));
+        let (done_tx, done) = flume::bounded::<()>(1);
+        let pending_sub = Arc::clone(&pending);
+        let delete_sent_sub = Arc::clone(&delete_sent_ns);
+        let totals = Arc::clone(&self.totals);
+        let bench_start = self.bench_start;
+        subscriber
+            .subscribe(events_topic, move |msg| {
+                let recv_ns = nanos_since(bench_start);
+                let Ok(payload) = serde_json::from_slice::<Value>(&msg.payload) else {
+                    return;
+                };
+                if !is_delete_event(&payload) {
+                    return;
+                }
+                let Some(id) = extract_event_id(&payload) else {
+                    return;
+                };
+                let Some(remaining) = pending_sub
+                    .lock()
+                    .ok()
+                    .and_then(|mut set| set.remove(&id).then_some(set.len()))
+                else {
+                    return;
+                };
+                if let Some(sent_ns) = delete_sent_sub.lock().ok().and_then(|guard| *guard)
+                    && let Ok(mut latencies) = totals.propagation_latencies_ns.lock()
+                {
+                    latencies.push(recv_ns.saturating_sub(sent_ns));
+                }
+                totals.events_received.fetch_add(1, Ordering::Relaxed);
+                if remaining == 0
+                    && let Err(e) = done_tx.try_send(())
+                {
+                    tracing::debug!(error = %e, "cascade completion already signalled");
+                }
+            })
+            .await
+            .map_err(|e| format!("subscribe {events_topic}: {e}"))?;
+        Ok(Watch {
+            pending,
+            delete_sent_ns,
+            done,
+        })
+    }
+
+    async fn run_once(&self, run: u64) -> Result<(), String> {
+        let (parent_id, child_ids) = self.create_family(run).await?;
+
+        let subscriber_id = format!("bench-cascade-sub-{run}-{}", uuid::Uuid::new_v4());
+        let subscriber = MqttClient::new(subscriber_id.clone());
+        connect_with_timeout(&subscriber, &subscriber_id, &self.conn)
+            .await
+            .map_err(|e| format!("{subscriber_id}: connect: {e}"))?;
+        let events_topic = format!("$DB/{}/events/#", self.child_entity);
+        let outcome = self
+            .measure_delete(&subscriber, &events_topic, &parent_id, child_ids)
+            .await;
+        if let Err(e) = subscriber.unsubscribe(&events_topic).await {
+            tracing::debug!(error = %e, "unsubscribe from cascade events");
+        }
+        disconnect(&subscriber).await;
+        outcome
+    }
+
+    async fn measure_delete(
+        &self,
+        subscriber: &MqttClient,
+        events_topic: &str,
+        parent_id: &str,
+        child_ids: Vec<String>,
+    ) -> Result<(), String> {
+        let watch = self.watch(subscriber, events_topic, child_ids).await?;
+        tokio::time::sleep(SUBSCRIBE_SETTLE).await;
+
+        let delete_start = Instant::now();
+        if let Ok(mut sent) = watch.delete_sent_ns.lock() {
+            *sent = Some(nanos_since(self.bench_start));
+        }
+        self.delete_parent(parent_id).await?;
+        let delete_ns = nanos_since(delete_start);
+        if let Ok(mut latencies) = self.totals.delete_latencies_ns.lock() {
+            latencies.push(delete_ns);
+        }
+
+        if tokio::time::timeout(CASCADE_WAIT, watch.done.recv_async())
+            .await
+            .is_err()
+        {
+            let remaining = watch
+                .pending
+                .lock()
+                .map_or(0, |mut set| std::mem::take(&mut *set).len());
+            self.totals.events_missing.fetch_add(
+                u64::try_from(remaining).unwrap_or(u64::MAX),
+                Ordering::Relaxed,
+            );
+        }
+        Ok(())
+    }
+}
+
 pub(crate) async fn cmd_bench_db_cascade(
     args: BenchDbArgs,
     children: u64,
     runs: u64,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    refuse_cleanup(&args, "--op cascade")?;
+    if runs == 0 {
+        return Err("--runs must be at least 1".into());
+    }
+    if children == 0 {
+        return Err("--children must be at least 1".into());
+    }
     wait_for_broker_ready(&args.conn, 30).await?;
 
     let parent_entity = format!("{}_parent", args.entity);
@@ -35,182 +215,89 @@ pub(crate) async fn cmd_bench_db_cascade(
 
     register_fk_cascade(&args.conn, &parent_entity, &child_entity).await?;
 
-    let setup_client_id = format!("bench-cascade-setup-{}", uuid::Uuid::new_v4());
-    let setup_client = MqttClient::new(setup_client_id.clone());
-    connect_with_timeout(&setup_client, &setup_client_id, &args.conn).await?;
+    let setup_id = format!("bench-cascade-setup-{}", uuid::Uuid::new_v4());
+    let setup = MqttClient::new(setup_id.clone());
+    connect_with_timeout(&setup, &setup_id, &args.conn).await?;
 
-    let delete_latencies_ns: Vec<u64> = Vec::new();
-    let propagation_latencies_ns: Vec<u64> = Vec::new();
-    let delete_latencies = Arc::new(std::sync::Mutex::new(delete_latencies_ns));
-    let propagation_latencies = Arc::new(std::sync::Mutex::new(propagation_latencies_ns));
-    let total_events_received = Arc::new(AtomicU64::new(0));
-    let total_events_missing = Arc::new(AtomicU64::new(0));
+    let cascade = Cascade {
+        conn: args.conn.clone(),
+        parent_entity,
+        child_entity,
+        children,
+        setup,
+        bench_start: Instant::now(),
+        totals: Arc::new(Totals::default()),
+    };
 
-    let bench_start = Instant::now();
-
+    let mut outcome = Ok(());
     for run in 0..runs {
-        let parent_id = format!("parent-{}-{}", run, uuid::Uuid::new_v4());
-
-        publish_create(
-            &setup_client,
-            &parent_entity,
-            &json!({ "id": parent_id }),
-            5,
-        )
-        .await?;
-
-        let mut child_ids = Vec::with_capacity(children as usize);
-        for i in 0..children {
-            let child_id = format!("child-{run}-{i}-{}", uuid::Uuid::new_v4());
-            let record = json!({
-                "id": child_id,
-                "parent_id": parent_id,
-                "seq": i,
-            });
-            publish_create(&setup_client, &child_entity, &record, 5).await?;
-            child_ids.push(child_id);
+        outcome = cascade.run_once(run).await;
+        if outcome.is_err() {
+            break;
         }
-
-        let sub_client_id = format!("bench-cascade-sub-{run}-{}", uuid::Uuid::new_v4());
-        let sub_client = MqttClient::new(sub_client_id.clone());
-        connect_with_timeout(&sub_client, &sub_client_id, &args.conn).await?;
-
-        let events_topic = format!("$DB/{child_entity}/events/#");
-        let pending_children: Arc<std::sync::Mutex<std::collections::HashSet<String>>> =
-            Arc::new(std::sync::Mutex::new(child_ids.iter().cloned().collect()));
-        let (done_tx, done_rx) = flume::bounded::<()>(1);
-        let pending_sub = Arc::clone(&pending_children);
-        let propagation_sub = Arc::clone(&propagation_latencies);
-        let events_received_sub = Arc::clone(&total_events_received);
-        let delete_sent_slot: Arc<std::sync::Mutex<Option<u64>>> =
-            Arc::new(std::sync::Mutex::new(None));
-        let delete_sent_sub = Arc::clone(&delete_sent_slot);
-
-        sub_client
-            .subscribe(&events_topic, move |msg| {
-                let recv_ns = bench_start.elapsed().as_nanos() as u64;
-                let Ok(payload) = serde_json::from_slice::<Value>(&msg.payload) else {
-                    return;
-                };
-                let op = payload
-                    .get("operation")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
-                if op != "delete" {
-                    return;
-                }
-                let Some(id) = extract_event_id(&payload) else {
-                    return;
-                };
-
-                let removed = match pending_sub.lock() {
-                    Ok(mut set) => set.remove(&id),
-                    Err(_) => false,
-                };
-                if !removed {
-                    return;
-                }
-
-                let sent_ns_opt = match delete_sent_sub.lock() {
-                    Ok(guard) => *guard,
-                    Err(_) => None,
-                };
-                if let Some(sent_ns) = sent_ns_opt {
-                    let latency = recv_ns.saturating_sub(sent_ns);
-                    if let Ok(mut v) = propagation_sub.lock() {
-                        v.push(latency);
-                    }
-                }
-                events_received_sub.fetch_add(1, Ordering::Relaxed);
-
-                let remaining = match pending_sub.lock() {
-                    Ok(set) => set.len(),
-                    Err(_) => return,
-                };
-                if remaining == 0 {
-                    let _ = done_tx.try_send(());
-                }
-            })
-            .await?;
-
-        tokio::time::sleep(Duration::from_millis(200)).await;
-
-        let delete_start = Instant::now();
-        if let Ok(mut guard) = delete_sent_slot.lock() {
-            *guard = Some(bench_start.elapsed().as_nanos() as u64);
-        }
-        publish_delete(&setup_client, &parent_entity, &parent_id, 30).await?;
-        let delete_elapsed = delete_start.elapsed().as_nanos() as u64;
-        if let Ok(mut v) = delete_latencies.lock() {
-            v.push(delete_elapsed);
-        }
-
-        let wait_result = tokio::time::timeout(Duration::from_mins(1), done_rx.recv_async()).await;
-        if wait_result.is_err() {
-            let remaining = pending_children.lock().map_or(0, |s| s.len());
-            total_events_missing.fetch_add(remaining as u64, Ordering::Relaxed);
-        }
-
-        let _ = sub_client.unsubscribe(&events_topic).await;
-        let _ = sub_client.disconnect().await;
     }
+    disconnect(&cascade.setup).await;
+    outcome?;
 
-    let _ = setup_client.disconnect().await;
+    print_results(&args, children, runs, &cascade)?;
+    Ok(())
+}
 
-    let elapsed = bench_start.elapsed().as_secs_f64();
-    let events_total = total_events_received.load(Ordering::Relaxed);
-    let missing_total = total_events_missing.load(Ordering::Relaxed);
-    let expected_events = runs * children;
-
-    let (dp50, dp95, dp99) = percentiles(&delete_latencies);
-    let (pp50, pp95, pp99) = percentiles(&propagation_latencies);
-
-    let result = json!({
-        "op": "cascade",
-        "runs": runs,
-        "children_per_run": children,
-        "expected_events": expected_events,
-        "events_received": events_total,
-        "events_missing": missing_total,
-        "duration_secs": elapsed,
-        "delete_latency_p50_us": dp50 / 1000,
-        "delete_latency_p95_us": dp95 / 1000,
-        "delete_latency_p99_us": dp99 / 1000,
-        "propagation_latency_p50_us": pp50 / 1000,
-        "propagation_latency_p95_us": pp95 / 1000,
-        "propagation_latency_p99_us": pp99 / 1000,
-        "throughput_events_sec": events_total as f64 / elapsed,
-        "config": {
-            "operations": expected_events,
-            "concurrency": 1,
-            "op": "cascade",
-            "children": children,
-            "runs": runs,
-        }
-    });
+fn print_results(
+    args: &BenchDbArgs,
+    children: u64,
+    runs: u64,
+    cascade: &Cascade,
+) -> Result<(), serde_json::Error> {
+    let elapsed = cascade.bench_start.elapsed().as_secs_f64();
+    let totals = &cascade.totals;
+    let events_total = totals.events_received.load(Ordering::Relaxed);
+    let missing_total = totals.events_missing.load(Ordering::Relaxed);
+    let expected_events = runs.saturating_mul(children);
+    let [dp50, dp95, dp99] = percentiles_us(&totals.delete_latencies_ns);
+    let [pp50, pp95, pp99] = percentiles_us(&totals.propagation_latencies_ns);
 
     if matches!(args.format, OutputFormat::Json) {
+        let result = json!({
+            "op": "cascade",
+            "runs": runs,
+            "children_per_run": children,
+            "expected_events": expected_events,
+            "events_received": events_total,
+            "events_missing": missing_total,
+            "duration_secs": elapsed,
+            "delete_latency_p50_us": dp50,
+            "delete_latency_p95_us": dp95,
+            "delete_latency_p99_us": dp99,
+            "propagation_latency_p50_us": pp50,
+            "propagation_latency_p95_us": pp95,
+            "propagation_latency_p99_us": pp99,
+            "throughput_events_sec": as_f64(events_total) / elapsed,
+            "config": {
+                "operations": expected_events,
+                "concurrency": 1,
+                "op": "cascade",
+                "children": children,
+                "runs": runs,
+            }
+        });
         println!("{}", serde_json::to_string_pretty(&result)?);
-    } else {
-        let dp50_us = dp50 / 1000;
-        let dp95_us = dp95 / 1000;
-        let pp50_us = pp50 / 1000;
-        let pp95_us = pp95 / 1000;
-        println!("\n┌───────────────────────────────────────────┐");
-        println!("│          CASCADE BENCHMARK                │");
-        println!("├───────────────────────────────────────────┤");
-        println!("│ Runs:               {runs:>20} │");
-        println!("│ Children/run:       {children:>20} │");
-        println!("│ Events received:    {events_total:>20} │");
-        println!("│ Events missing:     {missing_total:>20} │");
-        println!("├───────────────────────────────────────────┤");
-        println!("│ Delete p50:         {dp50_us:>17} µs │");
-        println!("│ Delete p95:         {dp95_us:>17} µs │");
-        println!("│ Propagation p50:    {pp50_us:>17} µs │");
-        println!("│ Propagation p95:    {pp95_us:>17} µs │");
-        println!("└───────────────────────────────────────────┘");
+        return Ok(());
     }
 
+    println!("\n┌───────────────────────────────────────────┐");
+    println!("│          CASCADE BENCHMARK                │");
+    println!("├───────────────────────────────────────────┤");
+    println!("│ Runs:               {runs:>20} │");
+    println!("│ Children/run:       {children:>20} │");
+    println!("│ Events received:    {events_total:>20} │");
+    println!("│ Events missing:     {missing_total:>20} │");
+    println!("├───────────────────────────────────────────┤");
+    println!("│ Delete p50:         {dp50:>17} µs │");
+    println!("│ Delete p95:         {dp95:>17} µs │");
+    println!("│ Propagation p50:    {pp50:>17} µs │");
+    println!("│ Propagation p95:    {pp95:>17} µs │");
+    println!("└───────────────────────────────────────────┘");
     Ok(())
 }
 
@@ -222,17 +309,7 @@ async fn register_fk_cascade(
     let client_id = format!("bench-cascade-admin-{}", uuid::Uuid::new_v4());
     let client = MqttClient::new(client_id.clone());
     connect_with_timeout(&client, &client_id, conn).await?;
-
-    let response_topic = format!("bench-cascade-admin/resp/{}", uuid::Uuid::new_v4());
-    let (tx, rx) = flume::bounded::<Vec<u8>>(4);
-    let tx_clone = tx.clone();
-    client
-        .subscribe(&response_topic, move |msg| {
-            let _ = tx_clone.try_send(msg.payload.clone());
-        })
-        .await?;
-
-    let payload = json!({
+    let definition = json!({
         "type": "foreign_key",
         "name": format!("fk_{child_entity}_parent_id"),
         "field": "parent_id",
@@ -240,121 +317,33 @@ async fn register_fk_cascade(
         "target_field": "id",
         "on_delete": "cascade"
     });
-    let topic = format!("$DB/_admin/constraint/{child_entity}/add");
-    let opts = PublishOptions {
-        properties: PublishProperties {
-            response_topic: Some(response_topic.clone()),
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    client
-        .publish_with_options(&topic, serde_json::to_vec(&payload)?, opts)
-        .await?;
-
-    let _ = tokio::time::timeout(Duration::from_secs(5), rx.recv_async()).await;
-    let _ = client.unsubscribe(&response_topic).await;
-    let _ = client.disconnect().await;
-    Ok(())
+    let outcome = add_constraint(&client, child_entity, &definition, ADMIN_TIMEOUT).await;
+    disconnect(&client).await;
+    Ok(outcome?)
 }
 
-async fn publish_create(
-    client: &MqttClient,
-    entity: &str,
-    record: &Value,
-    timeout_secs: u64,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let response_topic = format!("bench-cascade/resp/{}", uuid::Uuid::new_v4());
-    let (tx, rx) = flume::bounded::<Vec<u8>>(1);
-    let tx_clone = tx.clone();
-    client
-        .subscribe(&response_topic, move |msg| {
-            let _ = tx_clone.try_send(msg.payload.clone());
-        })
-        .await?;
-
-    let topic = format!("$DB/{entity}/create");
-    let opts = PublishOptions {
-        properties: PublishProperties {
-            response_topic: Some(response_topic.clone()),
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    client
-        .publish_with_options(&topic, serde_json::to_vec(record)?, opts)
-        .await?;
-
-    let _ = tokio::time::timeout(Duration::from_secs(timeout_secs), rx.recv_async()).await;
-    let _ = client.unsubscribe(&response_topic).await;
-    Ok(())
-}
-
-async fn publish_delete(
-    client: &MqttClient,
-    entity: &str,
-    id: &str,
-    timeout_secs: u64,
-) -> Result<(), Box<dyn std::error::Error>> {
-    let response_topic = format!("bench-cascade/resp/{}", uuid::Uuid::new_v4());
-    let (tx, rx) = flume::bounded::<Vec<u8>>(1);
-    let tx_clone = tx.clone();
-    client
-        .subscribe(&response_topic, move |msg| {
-            let _ = tx_clone.try_send(msg.payload.clone());
-        })
-        .await?;
-
-    let topic = format!("$DB/{entity}/{id}/delete");
-    let opts = PublishOptions {
-        properties: PublishProperties {
-            response_topic: Some(response_topic.clone()),
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    client
-        .publish_with_options(&topic, b"{}".to_vec(), opts)
-        .await?;
-
-    let _ = tokio::time::timeout(Duration::from_secs(timeout_secs), rx.recv_async()).await;
-    let _ = client.unsubscribe(&response_topic).await;
-    Ok(())
-}
-
-fn extract_event_id(payload: &Value) -> Option<String> {
-    if let Some(s) = payload.get("id").and_then(Value::as_str) {
-        return Some(s.to_string());
-    }
-    if let Some(s) = payload
-        .get("data")
-        .and_then(|d| d.get("id"))
+fn is_delete_event(payload: &Value) -> bool {
+    payload
+        .get("operation")
         .and_then(Value::as_str)
-    {
-        return Some(s.to_string());
-    }
-    if let Some(s) = payload.get("record_id").and_then(Value::as_str) {
-        return Some(s.to_string());
-    }
-    None
+        .is_some_and(|operation| operation.eq_ignore_ascii_case(DELETE))
 }
 
-#[allow(
-    clippy::cast_precision_loss,
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss
-)]
-fn percentiles(latencies_ns: &Arc<std::sync::Mutex<Vec<u64>>>) -> (u64, u64, u64) {
-    let Ok(mut v) = latencies_ns.lock() else {
-        return (0, 0, 0);
-    };
-    if v.is_empty() {
-        return (0, 0, 0);
+#[cfg(test)]
+mod tests {
+    use super::is_delete_event;
+
+    #[test]
+    fn delete_events_are_recognised_from_mqdb_and_the_baseline_bridge() {
+        assert!(is_delete_event(
+            &serde_json::json!({"operation": "Delete", "id": "c1"})
+        ));
+        assert!(is_delete_event(
+            &serde_json::json!({"operation": "delete", "id": "c1"})
+        ));
+        assert!(!is_delete_event(
+            &serde_json::json!({"operation": "Create", "id": "c1"})
+        ));
+        assert!(!is_delete_event(&serde_json::json!({"id": "c1"})));
     }
-    v.sort_unstable();
-    let pct = |p: f64| {
-        let idx = ((v.len() as f64) * p / 100.0) as usize;
-        v[idx.min(v.len() - 1)]
-    };
-    (pct(50.0), pct(95.0), pct(99.0))
 }

@@ -8,6 +8,7 @@ mod db_changefeed;
 mod db_sync;
 mod db_unique;
 mod pubsub;
+mod reply;
 
 pub(crate) use common::BenchDbArgs;
 pub(crate) use db_cascade::cmd_bench_db_cascade;

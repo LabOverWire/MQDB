@@ -595,6 +595,31 @@ mqdb list posts --broker 127.0.0.1:1883 --user admin --pass admin
 on their respective nodes with `author_id: null` — remote nodes filter by ownership instead of
 blindly deleting. Re-running with `--user admin` (blind cascade) deletes all three.
 
+### Constraint on a Field Missing from the Schema
+
+```bash
+# 1. Set schemas in the struct format (the cluster does not yet parse the flat field-map format, see #271)
+echo '{"entity":"items","fields":{"code":{"field_type":"String"}}}' > /tmp/items_schema.json
+echo '{"entity":"authors","fields":{"handle":{"field_type":"String"}}}' > /tmp/authors_schema.json
+mqdb schema set items --file /tmp/items_schema.json --broker 127.0.0.1:1883 --user admin --pass admin
+mqdb schema set authors --file /tmp/authors_schema.json --broker 127.0.0.1:1883 --user admin --pass admin
+
+# 2. Constraints on fields the schemas lack (each should fail)
+mqdb constraint add items --unique absent --broker 127.0.0.1:1884 --user admin --pass admin
+mqdb constraint add items --fk "absent:authors:id:restrict" --broker 127.0.0.1:1884 --user admin --pass admin
+mqdb constraint add items --fk "code:authors:absent:restrict" --broker 127.0.0.1:1884 --user admin --pass admin
+
+# 3. Constraints on present fields, and on an entity without a schema (each should succeed)
+mqdb constraint add items --unique code --broker 127.0.0.1:1884 --user admin --pass admin
+mqdb constraint add items --fk "code:authors:handle:restrict" --broker 127.0.0.1:1884 --user admin --pass admin
+mqdb constraint add widgets --unique anything --broker 127.0.0.1:1884 --user admin --pass admin
+```
+
+**Expected:** The three adds in step 2 fail with 400, as in agent mode, e.g.
+`schema validation failed: items.absent - index field does not exist in schema` and
+`schema validation failed: authors.absent - foreign key field does not exist in schema`.
+`id` counts as present. The adds in step 3 succeed.
+
 ---
 
 ## 20. Cluster Database Features

@@ -4,8 +4,10 @@
 use super::{
     ChangeEvent, ForeignKeyEntry, JsValue, OnDeleteAction, Relationship, WasmDatabase, wasm_bindgen,
 };
+use crate::query::index_candidates;
 use crate::types::WasmBatch;
 use mqdb_core::keys::{WASM_INDEX_PREFIX, encode_constraint_key, encode_index_definition_key};
+use mqdb_core::query::index_field_prefix;
 
 fn reject_incompatible_set_null(
     inner: &crate::types::DatabaseInner,
@@ -318,18 +320,8 @@ impl WasmDatabase {
     ///
     /// # Errors
     /// Returns an error if the backend is not memory-based or backfill fails.
-    #[allow(clippy::needless_pass_by_value)]
     #[wasm_bindgen(js_name = "addIndex")]
     pub fn add_index(&self, entity: String, fields: Vec<String>) -> Result<(), JsValue> {
-        {
-            let mut inner = self.borrow_inner_mut()?;
-            inner
-                .indexes
-                .entry(entity.clone())
-                .or_default()
-                .push(fields.clone());
-        }
-
         let prefix = format!("data/{entity}/");
         let items = self.storage.prefix_scan_sync(prefix.as_bytes())?;
         for (key, value) in items {
@@ -341,6 +333,11 @@ impl WasmDatabase {
                 self.storage.insert_sync(&index_key, &[])?;
             }
         }
+        self.borrow_inner_mut()?
+            .indexes
+            .entry(entity)
+            .or_default()
+            .push(fields);
         Ok(())
     }
 
@@ -481,12 +478,26 @@ impl WasmDatabase {
 
                 let index_prefix =
                     Self::build_unique_index_prefix(entity, &constraint_fields, value)?;
+                let field_prefix =
+                    index_field_prefix(WASM_INDEX_PREFIX, entity, &constraint_fields);
+                let encoded = Self::unique_value(&index_prefix, &field_prefix)?;
+                let verify_each = self.has_nested_index(entity, &constraint_fields)?;
                 let matches = self.storage.prefix_scan(&index_prefix).await?;
 
-                for (key, _) in &matches {
-                    let hit_id = Self::extract_id_from_index_key(key);
-                    if hit_id.as_deref() == current_id {
+                for candidate in
+                    index_candidates(&matches, &field_prefix, Some(encoded), verify_each)
+                {
+                    if Some(candidate.id()) == current_id {
                         continue;
+                    }
+                    if candidate.needs_record() {
+                        let data = self.storage.get(&candidate.data_key(entity)).await?;
+                        if candidate
+                            .record(entity, &constraint_fields, data)?
+                            .is_none()
+                        {
+                            continue;
+                        }
                     }
                     return Err(JsValue::from_str(&format!(
                         "unique constraint violation: {entity}.{}",
@@ -553,7 +564,7 @@ impl WasmDatabase {
             let prefix = format!("data/{}/", fk.source_entity);
             let items = self.storage.prefix_scan(prefix.as_bytes()).await?;
 
-            for (_key, data) in items {
+            for (_, data) in items {
                 let value: serde_json::Value =
                     serde_json::from_slice(&data).map_err(|e| JsValue::from_str(&e.to_string()))?;
 
@@ -660,12 +671,26 @@ impl WasmDatabase {
 
                 let index_prefix =
                     Self::build_unique_index_prefix(entity, &constraint_fields, value)?;
+                let field_prefix =
+                    index_field_prefix(WASM_INDEX_PREFIX, entity, &constraint_fields);
+                let encoded = Self::unique_value(&index_prefix, &field_prefix)?;
+                let verify_each = self.has_nested_index(entity, &constraint_fields)?;
                 let matches = self.storage.prefix_scan_sync(&index_prefix)?;
 
-                for (key, _) in &matches {
-                    let hit_id = Self::extract_id_from_index_key(key);
-                    if hit_id.as_deref() == current_id {
+                for candidate in
+                    index_candidates(&matches, &field_prefix, Some(encoded), verify_each)
+                {
+                    if Some(candidate.id()) == current_id {
                         continue;
+                    }
+                    if candidate.needs_record() {
+                        let data = self.storage.get_sync(&candidate.data_key(entity))?;
+                        if candidate
+                            .record(entity, &constraint_fields, data)?
+                            .is_none()
+                        {
+                            continue;
+                        }
                     }
                     return Err(JsValue::from_str(&format!(
                         "unique constraint violation: {entity}.{}",
@@ -732,7 +757,7 @@ impl WasmDatabase {
             let prefix = format!("data/{}/", fk.source_entity);
             let items = self.storage.prefix_scan_sync(prefix.as_bytes())?;
 
-            for (_key, data) in items {
+            for (_, data) in items {
                 let value: serde_json::Value =
                     serde_json::from_slice(&data).map_err(|e| JsValue::from_str(&e.to_string()))?;
 
@@ -883,8 +908,11 @@ impl WasmDatabase {
             .ok_or_else(|| JsValue::from_str("missing field for unique check"))
     }
 
-    fn extract_id_from_index_key(key: &[u8]) -> Option<String> {
-        mqdb_core::query::extract_id_from_index_key(key)
+    fn unique_value<'p>(index_prefix: &'p [u8], field_prefix: &[u8]) -> Result<&'p [u8], JsValue> {
+        index_prefix
+            .strip_prefix(field_prefix)
+            .and_then(|rest| rest.strip_suffix(b"/"))
+            .ok_or_else(|| JsValue::from_str("invalid unique index prefix"))
     }
 
     fn extract_id_from_data_key(key: &[u8]) -> Option<String> {
