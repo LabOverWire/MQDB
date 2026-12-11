@@ -116,23 +116,34 @@ impl TopicTrie {
             };
         }
 
-        if !node
+        let new_term = digest_term(pattern, &subscriber);
+        let replaced_term = match node
             .subscribers
-            .iter()
-            .any(|s| s.client_id == subscriber.client_id)
+            .iter_mut()
+            .find(|s| s.client_id == subscriber.client_id)
         {
-            self.patterns_by_client
-                .entry(subscriber.client_id.clone())
-                .or_default()
-                .insert(pattern.to_string());
-            let digest = self
-                .digest_by_client
-                .entry(subscriber.client_id.clone())
-                .or_default();
-            *digest = digest.wrapping_add(digest_term(pattern, &subscriber));
-            node.subscribers.push(subscriber);
-            self.pattern_count += 1;
-        }
+            Some(existing) => {
+                let old_term = digest_term(pattern, existing);
+                *existing = subscriber.clone();
+                Some(old_term)
+            }
+            None => {
+                self.patterns_by_client
+                    .entry(subscriber.client_id.clone())
+                    .or_default()
+                    .insert(pattern.to_string());
+                node.subscribers.push(subscriber.clone());
+                self.pattern_count += 1;
+                None
+            }
+        };
+        let digest = self
+            .digest_by_client
+            .entry(subscriber.client_id)
+            .or_default();
+        *digest = digest
+            .wrapping_sub(replaced_term.unwrap_or_default())
+            .wrapping_add(new_term);
         if parse_shared_subscription(pattern).1.is_some() {
             self.shared_patterns.insert(pattern.to_string());
         }
@@ -406,6 +417,21 @@ pub fn validate_pattern(pattern: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resubscribe_with_new_qos_replaces_the_wildcard_subscriber() {
+        let mut trie = TopicTrie::new();
+        trie.insert("a/+", WildcardSubscriber::mqtt("c", 0));
+        trie.insert("a/+", WildcardSubscriber::mqtt("c", 2));
+
+        let qos: Vec<u8> = trie.match_topic("a/b").iter().map(|s| s.qos).collect();
+        assert_eq!(qos, [2]);
+        assert_eq!(trie.pattern_count(), 1);
+
+        let mut fresh = TopicTrie::new();
+        fresh.insert("a/+", WildcardSubscriber::mqtt("c", 2));
+        assert_eq!(trie.client_digest("c"), fresh.client_digest("c"));
+    }
 
     #[test]
     fn single_level_wildcard_match() {

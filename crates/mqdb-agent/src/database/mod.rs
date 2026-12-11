@@ -115,6 +115,7 @@ impl Database {
 
         let mut constraint_manager = ConstraintManager::new();
         constraint_manager.load_constraints(&storage)?;
+        constraint_manager.migrate_composite_unique_guards(&storage)?;
         let constraint_manager = Arc::new(RwLock::new(constraint_manager));
 
         let mut entity_names: HashSet<String> = HashSet::new();
