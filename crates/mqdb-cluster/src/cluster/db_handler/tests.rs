@@ -5077,3 +5077,51 @@ async fn list_filters_by_the_record_key_after_an_update_writes_an_id_field() {
     }
     assert_eq!(listed_ids(&last), ["a"], "{last}");
 }
+
+#[tokio::test]
+async fn a_replayed_create_on_a_unique_entity_says_the_record_exists() {
+    use super::super::db::ClusterConstraint;
+
+    let mut ctrl = setup_controller_all_partitions();
+    ctrl.constraint_add(&ClusterConstraint::unique("hold", "uniq_seat", "seat").unwrap())
+        .await
+        .unwrap();
+    let record = serde_json::json!({"id": "h1", "seat": "S1"});
+    let stored = ctrl
+        .db_create("hold", "h1", &serde_json::to_vec(&record).unwrap(), 1000)
+        .await
+        .unwrap();
+    let seat = serde_json::to_vec(&serde_json::json!("S1")).unwrap();
+    ctrl.stores()
+        .db_unique
+        .reassert("hold", "seat", &seat, "h1", stored.partition(), 1000);
+    let claim = ctrl.stores().unique_get("hold", "seat", &seat);
+    assert!(claim.is_some());
+
+    for body in [
+        record.clone(),
+        serde_json::json!({"id": "h1", "seat": "S2"}),
+    ] {
+        let replay = json_create(&mut ctrl, "hold", &body).await;
+        assert_eq!(replay["code"], 409, "{replay}");
+        assert_eq!(replay["message"], "entity already exists", "{replay}");
+    }
+
+    let other_id = json_create(
+        &mut ctrl,
+        "hold",
+        &serde_json::json!({"id": "h2", "seat": "S1"}),
+    )
+    .await;
+    assert_eq!(other_id["code"], 409, "{other_id}");
+    assert_eq!(
+        other_id["message"], "unique constraint violation on field 'seat'",
+        "{other_id}"
+    );
+    assert!(ctrl.db_get("hold", "h2").is_none());
+
+    assert_eq!(ctrl.stores().unique_get("hold", "seat", &seat), claim);
+    let s2 = serde_json::to_vec(&serde_json::json!("S2")).unwrap();
+    assert!(ctrl.stores().unique_get("hold", "seat", &s2).is_none());
+    assert_eq!(ctrl.db_get("hold", "h1").unwrap().data, stored.data);
+}
