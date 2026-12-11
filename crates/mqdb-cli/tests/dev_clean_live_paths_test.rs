@@ -7,11 +7,22 @@ mod common;
 
 use std::ffi::OsStr;
 use std::path::Path;
-use std::process::{Child, Command, Output};
+use std::process::{Child, Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use common::free_port_block;
 use tempfile::TempDir;
+
+const STAND_IN_TEST: &str = "stand_in_node_sleeps_when_spawned_as_one";
+const STAND_IN_VARIABLE: &str = "DEV_CLEAN_STAND_IN";
+
+#[test]
+#[ignore = "spawned by the other tests as a stand-in node"]
+fn stand_in_node_sleeps_when_spawned_as_one() {
+    if std::env::var_os(STAND_IN_VARIABLE).is_some() {
+        std::thread::sleep(Duration::from_secs(60));
+    }
+}
 
 struct StandIn(Child);
 
@@ -71,13 +82,16 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    let mut command = Command::new("python3");
+    let mut command = Command::new(std::env::current_exe().expect("own test binary"));
     command
-        .args(["-c", "import time; time.sleep(60)", mode, "start"])
+        .args(["--exact", "--ignored", STAND_IN_TEST, "--", mode, "start"])
         .args(["--bind", "127.0.0.1:1", "--node-name"])
         .arg(marker)
         .args(args)
-        .env_clear();
+        .env_clear()
+        .env(STAND_IN_VARIABLE, "1")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
     setup(&mut command);
     let stand_in = StandIn(command.spawn().expect("spawn the stand-in node"));
     wait_until_listed(marker);
@@ -139,7 +153,7 @@ fn assert_clean_refused(prefix: &Path, kept: &Path) {
     assert!(output_text.contains("still use"), "{output_text}");
     assert!(
         kept.exists(),
-        "dev clean removed the passwd file a live node uses"
+        "dev clean removed a path a live node uses: {output_text}"
     );
 }
 
