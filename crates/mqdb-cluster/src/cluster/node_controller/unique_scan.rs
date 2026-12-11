@@ -14,7 +14,6 @@ pub(crate) const PRIMARY_ONLY_LIST: &[u8] = br#"{"primary_only":true}"#;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UniqueScanFailure {
     TooManyRecords,
-    Refused(Vec<u8>),
     Unreachable(NodeId),
     Unanswered(PartitionId),
     TimedOut,
@@ -46,25 +45,33 @@ enum ScanProgress {
     Done(PendingUniqueScan, UniqueScanResult),
 }
 
-impl PendingUniqueScan {
-    fn absorb(mut self, payload: &[u8]) -> ScanProgress {
-        let parsed = serde_json::from_slice::<serde_json::Value>(payload).ok();
-        let Some(items) = parsed
-            .as_ref()
-            .and_then(|reply| reply.get("data"))
-            .and_then(serde_json::Value::as_array)
-        else {
-            return ScanProgress::Done(self, Err(UniqueScanFailure::Refused(payload.to_vec())));
+struct PrimaryOnlyList {
+    items: Vec<serde_json::Value>,
+    partitions: Vec<serde_json::Value>,
+}
+
+impl PrimaryOnlyList {
+    fn parse(payload: &[u8]) -> Option<Self> {
+        let serde_json::Value::Object(mut reply) = serde_json::from_slice(payload).ok()? else {
+            return None;
         };
-        if items.len() >= MAX_LIST_RESULTS {
+        match (reply.remove("data"), reply.remove("primary_partitions")) {
+            (Some(serde_json::Value::Array(items)), Some(serde_json::Value::Array(partitions))) => {
+                Some(Self { items, partitions })
+            }
+            _ => None,
+        }
+    }
+}
+
+impl PendingUniqueScan {
+    fn absorb(mut self, reply: &PrimaryOnlyList) -> ScanProgress {
+        if reply.items.len() >= MAX_LIST_RESULTS {
             return ScanProgress::Done(self, Err(UniqueScanFailure::TooManyRecords));
         }
-        let partitions = parsed
-            .as_ref()
-            .and_then(|reply| reply.get("primary_partitions"))
-            .and_then(serde_json::Value::as_array)
-            .into_iter()
-            .flatten()
+        let partitions = reply
+            .partitions
+            .iter()
             .filter_map(serde_json::Value::as_u64);
         for partition in partitions {
             if let Some(answered) = usize::try_from(partition)
@@ -74,7 +81,7 @@ impl PendingUniqueScan {
                 *answered = true;
             }
         }
-        for item in items {
+        for item in &reply.items {
             let (Some(id), Some(value)) = (
                 item.get("id").and_then(serde_json::Value::as_str),
                 item.get("data").and_then(|data| data.get(&self.field)),
@@ -137,7 +144,12 @@ impl<T: ClusterTransport> NodeController<T> {
             holders: HashMap::new(),
             reply,
         };
-        let scan = match scan.absorb(&self.handle_json_list_local(entity, PRIMARY_ONLY_LIST)) {
+        let local = PrimaryOnlyList::parse(&self.handle_json_list_local(entity, PRIMARY_ONLY_LIST))
+            .unwrap_or(PrimaryOnlyList {
+                items: Vec::new(),
+                partitions: Vec::new(),
+            });
+        let scan = match scan.absorb(&local) {
             ScanProgress::Continue(scan) => scan,
             ScanProgress::Done(scan, outcome) => {
                 scan.finish(outcome);
@@ -204,15 +216,22 @@ impl<T: ClusterTransport> NodeController<T> {
         else {
             return false;
         };
-        let Some(mut scan) = self.unique_scans.pending.remove(&scan_id) else {
-            tracing::debug!(scan_id, "unique scan response for a finished scan");
-            return true;
-        };
-        if !scan.awaiting.remove(&from) {
-            self.unique_scans.pending.insert(scan_id, scan);
-            return true;
+        let awaited = self
+            .unique_scans
+            .pending
+            .get(&scan_id)
+            .is_some_and(|scan| scan.awaiting.contains(&from));
+        if !awaited {
+            return false;
         }
-        match scan.absorb(payload) {
+        let Some(reply) = PrimaryOnlyList::parse(payload) else {
+            return false;
+        };
+        let Some(mut scan) = self.unique_scans.pending.remove(&scan_id) else {
+            return false;
+        };
+        scan.awaiting.remove(&from);
+        match scan.absorb(&reply) {
             ScanProgress::Continue(scan) => {
                 self.unique_scans.pending.insert(scan_id, scan);
             }

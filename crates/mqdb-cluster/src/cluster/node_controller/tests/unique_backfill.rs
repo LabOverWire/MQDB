@@ -194,17 +194,81 @@ async fn a_unique_scan_fails_closed_when_no_node_answers_as_primary_of_a_partiti
 }
 
 #[tokio::test]
-async fn a_unique_scan_fails_closed_when_a_node_refuses() {
-    let refusal = NodeController::<MockTransport>::json_error(413, "response too large");
-    let result = scan_with_peer_reply(
-        "items",
-        "code",
-        data_partition("items", "b"),
-        &[("a", br#"{"code":"x"}"#)],
-        refusal.clone(),
+async fn a_reply_that_is_not_a_primary_only_list_is_not_taken_as_a_scan_answer() {
+    let peer = data_partition("items", "b");
+    let mut ctrl = controller_with_peer_primary_of(peer);
+    put_record(&ctrl.stores.db_data, "items", "a", br#"{"code":"x"}"#, 1);
+    let UniqueScan { mut result, .. } = ctrl.start_unique_scan("items", "code").await;
+    let (scan_request_id, scan_topic) = sent_scan_topic(&ctrl);
+
+    let handler = crate::cluster::db_handler::DbRequestHandler::new(node(1));
+    handler
+        .handle_publish(
+            &mut ctrl,
+            "$DB/items/b",
+            b"",
+            &crate::cluster::db_handler::MqttRequestContext {
+                response_topic: Some(&scan_topic),
+                correlation_data: None,
+                sender: Some("reader"),
+                client_id: Some("reader-client"),
+            },
+        )
+        .await;
+    let forwarded = ctrl
+        .transport()
+        .take_sent()
+        .into_iter()
+        .find_map(|(to, message)| match message {
+            ClusterMessage::JsonDbRequest { request, .. } if to == node(2) => Some(request),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("the read was not forwarded to node 2"));
+
+    let mut primary = create_test_controller(node(2), MockTransport::new(node(2)));
+    setup_all_partitions_primary(&mut primary, node(2));
+    put_record(&primary.stores.db_data, "items", "b", br#"{"code":"y"}"#, 1);
+    primary
+        .handle_json_db_request(node(1), peer, &forwarded)
+        .await;
+    let read_reply = primary
+        .transport()
+        .take_sent()
+        .into_iter()
+        .find_map(|(to, message)| match message {
+            ClusterMessage::JsonDbResponse(response) if to == node(1) => Some(response),
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("node 2 sent no read reply"));
+    deliver(
+        &mut ctrl,
+        read_reply.request_id,
+        read_reply.response_topic,
+        read_reply.payload,
     )
     .await;
-    assert_eq!(result, Err(UniqueScanFailure::Refused(refusal)));
+
+    assert_eq!(
+        result.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty),
+        "the read reply was taken as a scan answer"
+    );
+    assert!(
+        ctrl.transport()
+            .response_correlations()
+            .iter()
+            .any(|(topic, _)| *topic == scan_topic),
+        "the read reply was not delivered to its response topic"
+    );
+
+    deliver(
+        &mut ctrl,
+        scan_request_id,
+        scan_topic,
+        primary_reply(&[("b", json!({"code": "y"}))], &[peer]),
+    )
+    .await;
+    assert_eq!(result.try_recv(), Ok(Ok(None)));
 }
 
 #[tokio::test]

@@ -92,21 +92,6 @@ fn scan_failure_response(constraint: &ClusterConstraint, failure: &UniqueScanFai
                 "cannot check {entity} for duplicate values: a node holds {MAX_LIST_RESULTS} or more records"
             ),
         ),
-        UniqueScanFailure::Refused(payload) => {
-            let refusal: Value = serde_json::from_slice(payload).unwrap_or(Value::Null);
-            let code = match refusal.get("code").and_then(Value::as_u64) {
-                Some(413) => ErrorCode::PayloadTooLarge,
-                _ => ErrorCode::Internal,
-            };
-            let reason = refusal
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or("unreadable reply");
-            Response::error(
-                code,
-                format!("cannot check {entity} for duplicate values: a node refused ({reason})"),
-            )
-        }
         UniqueScanFailure::Unreachable(node) => Response::error(
             ErrorCode::Internal,
             format!(
