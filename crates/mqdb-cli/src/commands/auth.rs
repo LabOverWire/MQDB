@@ -68,7 +68,7 @@ pub(crate) fn cmd_passwd(
             .filter(|line| !names_user(line, username))
             .collect();
         write_user_lines(&path, &remaining)?;
-        eprintln!("Deleted user '{username}' from {}", path.display());
+        eprintln!("Deleted the user from {}", path.display());
         return Ok(());
     }
 
@@ -109,7 +109,7 @@ pub(crate) fn cmd_passwd(
     }
     write_user_lines(&path, &lines)?;
     eprintln!(
-        "{} user '{username}' in {}",
+        "{} the user in {}",
         if found { "Updated" } else { "Added" },
         path.display()
     );
@@ -147,7 +147,7 @@ pub(crate) fn cmd_scram(
             .filter(|line| !names_scram_user(line, username))
             .collect();
         write_user_lines(&path, &remaining)?;
-        eprintln!("Deleted user '{username}' from {}", path.display());
+        eprintln!("Deleted the user from {}", path.display());
         return Ok(());
     }
 
@@ -202,7 +202,7 @@ pub(crate) fn cmd_scram(
         }
     }
     std::fs::write(&path, &output).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
-    eprintln!("{action} user '{username}' in {}", path.display());
+    eprintln!("{action} the user in {}", path.display());
 
     Ok(())
 }
