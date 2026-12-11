@@ -1631,9 +1631,9 @@ dependencies = [
 
 [[package]]
 name = "mqtt5"
-version = "0.49.0"
+version = "0.55.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2da2aed7a771dfc21b731580528ce8ff78678c7282082fc512e631fe2587896c"
+checksum = "3adc32290f70e616af3bb1a8309fc984392625b63f1c1676b9b81471ed546649"
 dependencies = [
  "argon2",
  "base64 0.22.1",
@@ -1680,9 +1680,9 @@ dependencies = [
 
 [[package]]
 name = "mqtt5-protocol"
-version = "0.16.2"
+version = "0.17.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "36c722aa265377499de35265f520fe774307a774be6687269749dca095418012"
+checksum = "edbdde105e13f4a2673850f855403e08b42c8ca2b9610c804233191fd7e721ea"
 dependencies = [
  "bebytes",
  "bytes",

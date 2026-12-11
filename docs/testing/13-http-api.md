@@ -682,15 +682,14 @@ mqdb agent start --db /tmp/dur-test --durability none --passwd /tmp/passwd.txt
 
 Both limits are off (`0`) by default. `--max-retained-message-size` (`MQDB_MAX_RETAINED_MESSAGE_SIZE`) applies to agent and cluster mode; `--max-retained-messages` (`MQDB_MAX_RETAINED_MESSAGES`) to agent mode only. A refused publish gets `Quota exceeded` at QoS 1 and 2 and is dropped silently at QoS 0; it is neither stored nor delivered.
 
-The count covers every retained message the broker holds: the broker's own `$SYS/broker/...` topics (15, the last 12 appearing about 10 s after start), presence and Sparkplug certificates included. The agent logs a warning at startup when the limit is 15 or lower (shown with `RUST_LOG=warn`). MQDB's own presence and certificates are always stored, even at the limit, so with `--presence` every client id adds a retained topic the limit does not stop. Replacing or clearing an existing retained topic is always accepted. A non-retained Sparkplug birth over the size limit is delivered, but its certificate is cleared rather than stored. Retained wills are not checked against either limit.
+The count covers only retained messages published by clients. The broker's own `$SYS/broker/...` topics, presence and Sparkplug certificates do not count and are always stored, so with `--presence` every client id adds a retained topic the limit does not stop. Replacing or clearing an existing retained topic is always accepted. A non-retained Sparkplug birth over the size limit is delivered, but its certificate is cleared rather than stored. Retained wills are not checked against either limit.
 
 ```bash
 mqdb agent start --db /tmp/retained-limits --bind 127.0.0.1:1883 --passwd /tmp/passwd.txt \
-    --max-retained-messages 17 --max-retained-message-size 16
+    --max-retained-messages 2 --max-retained-message-size 16
 
 mosquitto_pub -V mqttv5 -u e2e -P e2epw -q 1 -r -t limits/large -m 'seventeen-bytes!!'
 mosquitto_pub -V mqttv5 -u e2e -P e2epw -q 1 -r -t limits/small -m 'sixteen-bytes!!!'
-sleep 12
 mosquitto_pub -V mqttv5 -u e2e -P e2epw -q 1 -r -t limits/second -m 'two'
 mosquitto_pub -V mqttv5 -u e2e -P e2epw -q 1 -r -t limits/third -m 'three'
 mosquitto_pub -V mqttv5 -u e2e -P e2epw -q 1 -r -t limits/small -m 'replaced'
@@ -699,7 +698,7 @@ mosquitto_pub -V mqttv5 -u e2e -P e2epw -q 1 -r -t limits/third -m 'three'
 mosquitto_sub -V mqttv5 -u e2e -P e2epw -t 'limits/#' -F '%t retain=%r %p' -W 2
 ```
 
-Expected: the 17-byte publish prints `Warning: Publish 1 failed: Quota exceeded.` / `Retained message too large`. The first `limits/third` publish prints `Retained message limit exceeded` (15 `$SYS` topics, `limits/small` and `limits/second` fill the 17). Replacing `limits/small` and clearing `limits/second` succeed, and the second `limits/third` publish then succeeds. The subscriber gets, in any order:
+Expected: the 17-byte publish prints `Warning: Publish 1 failed: Quota exceeded.` / `Retained message too large`. The first `limits/third` publish prints `Retained message limit exceeded` (`limits/small` and `limits/second` fill the 2). Replacing `limits/small` and clearing `limits/second` succeed, and the second `limits/third` publish then succeeds. The subscriber gets, in any order:
 ```
 limits/third retain=1 three
 limits/small retain=1 replaced

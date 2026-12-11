@@ -129,7 +129,7 @@ pub(crate) struct AgentStartFields {
         long,
         env = "MQDB_MAX_RETAINED_MESSAGES",
         default_value = "0",
-        help = "Reject client retained publishes to new topics once this many retained messages are stored, counting the broker's own $SYS topics, presence and Sparkplug certificates (0 = no limit)"
+        help = "Reject client retained publishes to new topics once clients have this many retained messages stored; the broker's own $SYS topics, presence and Sparkplug certificates do not count (0 = no limit)"
     )]
     pub(crate) max_retained_messages: usize,
     #[arg(

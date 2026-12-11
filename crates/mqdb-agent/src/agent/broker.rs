@@ -4,9 +4,7 @@
 use super::MqdbAgent;
 use super::websocket::WebSocketListener;
 use crate::auth_config::{AuthRateLimit, enhanced_auth_with_fallback, rate_limited};
-use crate::broker_defaults::{
-    BROKER_MAX_CLIENTS, BROKER_MAX_PACKET_SIZE, BROKER_SYS_RETAINED_TOPICS, SESSION_EXPIRY_SECS,
-};
+use crate::broker_defaults::{BROKER_MAX_CLIENTS, BROKER_MAX_PACKET_SIZE, SESSION_EXPIRY_SECS};
 use crate::presence::{
     PRESENCE_CHANNEL_CAPACITY, PRESENCE_TOPIC_PREFIX, PresenceEvent, PresenceEventHandler,
 };
@@ -101,7 +99,7 @@ impl MqdbAgent {
                 .ensure_index(mqdb_core::types::SHARES_ENTITY.to_string(), fields)
                 .await
             {
-                tracing::warn!(error = %e, "failed to register _shares indexes");
+                warn!(error = %e, "failed to register _shares indexes");
             }
         }
     }
@@ -119,15 +117,6 @@ impl MqdbAgent {
         Box<dyn std::error::Error + Send + Sync>,
     > {
         self.register_share_indexes().await;
-        if self.max_retained_messages > 0
-            && self.max_retained_messages <= BROKER_SYS_RETAINED_TOPICS
-        {
-            warn!(
-                limit = self.max_retained_messages,
-                sys_topics = BROKER_SYS_RETAINED_TOPICS,
-                "max retained messages is not above the broker's own retained $SYS topics, client retained publishes to new topics will be refused"
-            );
-        }
         let mqtt_storage_dir = self.db.path().join("mqtt_storage");
         let mut config = BrokerConfig {
             bind_addresses: vec![self.bind_address],

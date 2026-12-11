@@ -8,7 +8,19 @@ Each entry lists the date and the crate versions that were released.
 
 ### Upgrading
 
+- MQDB now uses mqtt5 0.55 (#476), which changes broker behaviour that clients can see:
+  - ACL rules are stricter. A subscription filter is granted only if a rule covers every topic it can match, so `read` on `a/+` no longer grants `a/#`. A deny rule also applies to each message delivered, so a client subscribed to `data/#` stops receiving topics under a deny rule such as `data/secret/#`. `$share/{group}/{filter}` is checked as `{filter}`. A `%u` rule never matches a user name containing `/`, `+` or `#`: an allow rule grants that user nothing, and a deny rule refuses that user every topic. Clients that relied on the wider grants are refused.
+  - Federated JWT roles apply only to the connection whose token carried them, until it ends or re-authenticates. `session_scoped_roles` has no effect.
+  - A CONNECT, or an AUTH before CONNACK, larger than 64 KiB is refused without a CONNACK, for example one with a large will payload or token.
+  - At most 2,500 connections, a quarter of the 10,000 client limit, may be in the middle of CONNECT at once. Over that the broker stops accepting connections until one finishes.
+  - An MQTT 3.1.1 client whose QoS 1 or 2 PUBLISH is refused (ACL, retained limits, rate limits) is disconnected instead of getting an MQTT 5 acknowledgement it cannot read.
+  - `--max-retained-messages` counts only retained messages published by clients. The broker's own `$SYS` topics, presence and Sparkplug certificates no longer count, so the same limit lets clients store 15 more topics, more with presence or Sparkplug. The startup warning for a limit of 15 or lower is gone.
+  - Failed SCRAM, JWT and federated JWT authentications and re-authentications count toward the authentication rate limit (`--rate-limit-*`), as failed password logins already did.
 - The first open of an agent database that has a multi-field unique constraint replaces that constraint's per-field guard keys with one guard per record for the whole tuple, then records that it ran. This is one-way: an older version opening the database afterwards does not know the new guards. A record whose old guards are ambiguous gets no tuple guard; the index check still refuses its pair.
+
+### Changed
+
+- The `mqtt5` dependency is upgraded from 0.49 to 0.55 (#476). mqtt5 0.55 includes published security fixes.
 
 ### Fixed
 
@@ -16,6 +28,8 @@ Each entry lists the date and the crate versions that were released.
 
 ### Breaking changes
 
+- `mqdb-agent`: `broker_defaults::BROKER_SYS_RETAINED_TOPICS` is removed.
+- `mqdb-agent`, `mqdb-cluster`: public APIs that expose `mqtt5` types now expose mqtt5 0.55's. `TopicProtectionAuthProvider` implements its `AuthProvider`, whose `authorize_publish` and `authorize_subscribe` take an `Identity` instead of a client ID and a user ID.
 - `mqdb-core`: `ConstraintManager::validate_create` and `validate_update` return `StagedGuards` instead of `()`; its `conflict` method maps a guard write conflict to the unique violation. `mqdb-core` depends on `sha2`.
 
 ## 2026-11-10 — mqdb-core 0.10.1, mqdb-cluster 0.8.0, mqdb-cli 0.8.70

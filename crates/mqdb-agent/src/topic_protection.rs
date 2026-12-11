@@ -6,7 +6,7 @@ use crate::topic_rules::{BlockReason, check_topic_access, is_change_event_topic,
 use mqdb_core::events::scope_value_from_level;
 use mqdb_core::protocol::RESERVED_RECORD_ID;
 use mqdb_core::types::OwnershipConfig;
-use mqtt5::broker::auth::{AuthProvider, AuthResult, EnhancedAuthResult};
+use mqtt5::broker::auth::{AuthProvider, AuthResult, EnhancedAuthResult, Identity};
 use mqtt5::error::Result;
 use mqtt5::packet::connect::ConnectPacket;
 use mqtt5::protocol::v5::reason_codes::ReasonCode;
@@ -341,18 +341,18 @@ impl AuthProvider for TopicProtectionAuthProvider {
 
     fn authorize_publish<'a>(
         &'a self,
-        client_id: &str,
-        user_id: Option<&'a str>,
+        identity: Identity<'a>,
         topic: &'a str,
     ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
-        let client_id_owned = client_id.to_string();
+        let client_id = identity.client_id;
+        let user_id = identity.user_id;
         let is_admin = self.is_admin_user(user_id);
         let is_internal = self.is_internal_service(user_id);
 
         Box::pin(async move {
             if self.sparkplug_aware && crate::sparkplug::is_reserved_topic(topic) {
                 debug!(
-                    client_id = %client_id_owned,
+                    client_id = %client_id,
                     topic = %topic,
                     "publish to the Sparkplug certificate namespace denied (broker-only)"
                 );
@@ -369,7 +369,7 @@ impl AuthProvider for TopicProtectionAuthProvider {
                 .is_some_and(|scope_entity| is_scoped_event_topic(topic, scope_entity))
             {
                 debug!(
-                    client_id = %client_id_owned,
+                    client_id = %client_id,
                     topic = %topic,
                     "publish to scoped event topic denied (service-only)"
                 );
@@ -378,7 +378,7 @@ impl AuthProvider for TopicProtectionAuthProvider {
 
             if self.scoped_events && user_scope_segment(topic).is_some() {
                 debug!(
-                    client_id = %client_id_owned,
+                    client_id = %client_id,
                     topic = %topic,
                     "publish to per-user event namespace denied (service-only)"
                 );
@@ -388,13 +388,10 @@ impl AuthProvider for TopicProtectionAuthProvider {
             if let Err(reason) = check_topic_access(topic, true, is_admin) {
                 if reason == BlockReason::AdminRequired {
                     let allowed = !self.has_no_acl_grant(topic)
-                        && self
-                            .inner
-                            .authorize_publish(&client_id_owned, user_id, topic)
-                            .await;
+                        && self.inner.authorize_publish(identity, topic).await;
                     if !allowed {
                         debug!(
-                            client_id = %client_id_owned,
+                            client_id = %client_id,
                             topic = %topic,
                             "publish on AdminRequired topic denied by ACL"
                         );
@@ -402,7 +399,7 @@ impl AuthProvider for TopicProtectionAuthProvider {
                     return allowed;
                 }
                 debug!(
-                    client_id = %client_id_owned,
+                    client_id = %client_id,
                     topic = %topic,
                     reason = %reason,
                     "publish blocked by topic protection"
@@ -410,19 +407,17 @@ impl AuthProvider for TopicProtectionAuthProvider {
                 return false;
             }
 
-            self.inner
-                .authorize_publish(&client_id_owned, user_id, topic)
-                .await
+            self.inner.authorize_publish(identity, topic).await
         })
     }
 
     fn authorize_subscribe<'a>(
         &'a self,
-        client_id: &str,
-        user_id: Option<&'a str>,
+        identity: Identity<'a>,
         topic_filter: &'a str,
     ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
-        let client_id_owned = client_id.to_string();
+        let client_id = identity.client_id;
+        let user_id = identity.user_id;
         let is_admin = self.is_admin_user(user_id);
         let is_internal = self.is_internal_service(user_id);
 
@@ -435,7 +430,7 @@ impl AuthProvider for TopicProtectionAuthProvider {
 
             if filter_reaches_secret_request(plain_filter) {
                 debug!(
-                    client_id = %client_id_owned,
+                    client_id = %client_id,
                     topic_filter = %topic_filter,
                     "subscribe to auth or vault requests denied"
                 );
@@ -444,7 +439,7 @@ impl AuthProvider for TopicProtectionAuthProvider {
 
             if !is_admin && filter_crosses_entities_outside_events(plain_filter) {
                 debug!(
-                    client_id = %client_id_owned,
+                    client_id = %client_id,
                     topic_filter = %topic_filter,
                     "subscribe across entities outside change events denied"
                 );
@@ -453,7 +448,7 @@ impl AuthProvider for TopicProtectionAuthProvider {
 
             if !is_admin && !self.may_receive_scope_events(user_id, topic_filter).await {
                 debug!(
-                    client_id = %client_id_owned,
+                    client_id = %client_id,
                     topic_filter = %topic_filter,
                     "subscribe to scoped events without view access denied"
                 );
@@ -462,7 +457,7 @@ impl AuthProvider for TopicProtectionAuthProvider {
 
             if !is_admin && !self.may_receive_requests(topic_filter) {
                 debug!(
-                    client_id = %client_id_owned,
+                    client_id = %client_id,
                     topic_filter = %topic_filter,
                     "subscribe to request topics of an entity with ownership denied"
                 );
@@ -474,7 +469,7 @@ impl AuthProvider for TopicProtectionAuthProvider {
                 && !(is_admin || user_id == Some(seg))
             {
                 debug!(
-                    client_id = %client_id_owned,
+                    client_id = %client_id,
                     topic_filter = %topic_filter,
                     "subscribe to another user's event namespace denied"
                 );
@@ -484,13 +479,10 @@ impl AuthProvider for TopicProtectionAuthProvider {
             if let Err(reason) = check_topic_access(plain_filter, false, is_admin) {
                 if reason == BlockReason::AdminRequired {
                     let allowed = !self.has_no_acl_grant(plain_filter)
-                        && self
-                            .inner
-                            .authorize_subscribe(&client_id_owned, user_id, topic_filter)
-                            .await;
+                        && self.inner.authorize_subscribe(identity, topic_filter).await;
                     if !allowed {
                         debug!(
-                            client_id = %client_id_owned,
+                            client_id = %client_id,
                             topic_filter = %topic_filter,
                             "subscribe on AdminRequired topic denied by ACL"
                         );
@@ -498,7 +490,7 @@ impl AuthProvider for TopicProtectionAuthProvider {
                     return allowed;
                 }
                 debug!(
-                    client_id = %client_id_owned,
+                    client_id = %client_id,
                     topic_filter = %topic_filter,
                     reason = %reason,
                     "subscribe blocked by topic protection"
@@ -506,10 +498,23 @@ impl AuthProvider for TopicProtectionAuthProvider {
                 return false;
             }
 
-            self.inner
-                .authorize_subscribe(&client_id_owned, user_id, topic_filter)
-                .await
+            self.inner.authorize_subscribe(identity, topic_filter).await
         })
+    }
+
+    fn checks_delivery(&self) -> bool {
+        self.inner.checks_delivery()
+    }
+
+    fn authorize_delivery<'a>(
+        &'a self,
+        identity: Identity<'a>,
+        topic: &'a str,
+    ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
+        if self.is_internal_service(identity.user_id) {
+            return Box::pin(async { true });
+        }
+        self.inner.authorize_delivery(identity, topic)
     }
 
     fn supports_enhanced_auth(&self) -> bool {
@@ -523,16 +528,24 @@ impl AuthProvider for TopicProtectionAuthProvider {
         client_id: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<EnhancedAuthResult>> + Send + 'a>> {
         if self.reserves_client_id(client_id, None) {
-            debug!(client_id, "enhanced auth with a reserved client id denied");
-            return Box::pin(async move {
-                Ok(EnhancedAuthResult::fail(
-                    auth_method,
-                    ReasonCode::ClientIdentifierNotValid,
-                ))
-            });
+            return reserved_client_id_refusal(auth_method, client_id);
         }
         self.inner
             .authenticate_enhanced(auth_method, auth_data, client_id)
+    }
+
+    fn authenticate_enhanced_from<'a>(
+        &'a self,
+        auth_method: &'a str,
+        auth_data: Option<&'a [u8]>,
+        client_id: &'a str,
+        client_addr: SocketAddr,
+    ) -> Pin<Box<dyn Future<Output = Result<EnhancedAuthResult>> + Send + 'a>> {
+        if self.reserves_client_id(client_id, None) {
+            return reserved_client_id_refusal(auth_method, client_id);
+        }
+        self.inner
+            .authenticate_enhanced_from(auth_method, auth_data, client_id, client_addr)
     }
 
     fn reauthenticate<'a>(
@@ -546,12 +559,37 @@ impl AuthProvider for TopicProtectionAuthProvider {
             .reauthenticate(auth_method, auth_data, client_id, user_id)
     }
 
+    fn reauthenticate_from<'a>(
+        &'a self,
+        auth_method: &'a str,
+        auth_data: Option<&'a [u8]>,
+        client_id: &'a str,
+        user_id: Option<&'a str>,
+        client_addr: SocketAddr,
+    ) -> Pin<Box<dyn Future<Output = Result<EnhancedAuthResult>> + Send + 'a>> {
+        self.inner
+            .reauthenticate_from(auth_method, auth_data, client_id, user_id, client_addr)
+    }
+
     fn cleanup_session<'a>(
         &'a self,
         user_id: &'a str,
     ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
         self.inner.cleanup_session(user_id)
     }
+}
+
+fn reserved_client_id_refusal<'a>(
+    auth_method: &'a str,
+    client_id: &'a str,
+) -> Pin<Box<dyn Future<Output = Result<EnhancedAuthResult>> + Send + 'a>> {
+    debug!(client_id, "enhanced auth with a reserved client id denied");
+    Box::pin(async move {
+        Ok(EnhancedAuthResult::fail(
+            auth_method,
+            ReasonCode::ClientIdentifierNotValid,
+        ))
+    })
 }
 
 #[cfg(test)]
@@ -564,26 +602,36 @@ mod tests {
     impl AuthProvider for DenyAllAuthProvider {
         fn authenticate<'a>(
             &'a self,
-            _connect: &'a ConnectPacket,
-            _client_addr: SocketAddr,
+            _: &'a ConnectPacket,
+            _: SocketAddr,
         ) -> Pin<Box<dyn Future<Output = Result<AuthResult>> + Send + 'a>> {
             Box::pin(async { Ok(AuthResult::success()) })
         }
 
         fn authorize_publish<'a>(
             &'a self,
-            _client_id: &str,
-            _user_id: Option<&'a str>,
-            _topic: &'a str,
+            _: Identity<'a>,
+            _: &'a str,
         ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
             Box::pin(async { false })
         }
 
         fn authorize_subscribe<'a>(
             &'a self,
-            _client_id: &str,
-            _user_id: Option<&'a str>,
-            _topic_filter: &'a str,
+            _: Identity<'a>,
+            _: &'a str,
+        ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
+            Box::pin(async { false })
+        }
+
+        fn checks_delivery(&self) -> bool {
+            true
+        }
+
+        fn authorize_delivery<'a>(
+            &'a self,
+            _: Identity<'a>,
+            _: &'a str,
         ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
             Box::pin(async { false })
         }
@@ -618,20 +666,23 @@ mod tests {
         ] {
             assert!(
                 !provider
-                    .authorize_publish("client", user, certificate)
+                    .authorize_publish(Identity::new("client", user), certificate)
                     .await,
                 "{user:?} must not publish a certificate when the broker stores them"
             );
         }
         assert!(
             provider
-                .authorize_subscribe("host", Some("edge"), "$sparkplug/certificates/#")
+                .authorize_subscribe(
+                    Identity::new("host", Some("edge")),
+                    "$sparkplug/certificates/#"
+                )
                 .await,
             "host applications must still be able to read certificates"
         );
         assert!(
             provider
-                .authorize_publish("edge", Some("edge"), "spBv1.0/G1/NBIRTH/E1")
+                .authorize_publish(Identity::new("edge", Some("edge")), "spBv1.0/G1/NBIRTH/E1")
                 .await,
             "births themselves stay publishable"
         );
@@ -643,8 +694,7 @@ mod tests {
         assert!(
             provider
                 .authorize_publish(
-                    "bridge",
-                    Some("bridge"),
+                    Identity::new("bridge", Some("bridge")),
                     "$sparkplug/certificates/spBv1.0/G1/NBIRTH/E1"
                 )
                 .await
@@ -657,15 +707,17 @@ mod tests {
 
         let result = provider
             .authorize_publish(
-                "any-client-id",
-                Some("mqdb-internal-abc123"),
+                Identity::new("any-client-id", Some("mqdb-internal-abc123")),
                 "_mqdb/cluster/heartbeat",
             )
             .await;
         assert!(result);
 
         let result = provider
-            .authorize_subscribe("any-client-id", Some("mqdb-internal-abc123"), "$DB/_idx/#")
+            .authorize_subscribe(
+                Identity::new("any-client-id", Some("mqdb-internal-abc123")),
+                "$DB/_idx/#",
+            )
             .await;
         assert!(result);
     }
@@ -682,15 +734,17 @@ mod tests {
         ] {
             assert!(
                 provider
-                    .authorize_publish("mqdb-internal-handler", Some("mqdb-internal-abc123"), topic)
+                    .authorize_publish(
+                        Identity::new("mqdb-internal-handler", Some("mqdb-internal-abc123")),
+                        topic
+                    )
                     .await,
                 "{topic}"
             );
             assert!(
                 provider
                     .authorize_subscribe(
-                        "mqdb-internal-handler",
-                        Some("mqdb-internal-abc123"),
+                        Identity::new("mqdb-internal-handler", Some("mqdb-internal-abc123")),
                         topic
                     )
                     .await,
@@ -700,15 +754,14 @@ mod tests {
         assert!(
             provider
                 .authorize_subscribe(
-                    "mqdb-internal-handler",
-                    Some("mqdb-internal-abc123"),
+                    Identity::new("mqdb-internal-handler", Some("mqdb-internal-abc123")),
                     "$DB/#"
                 )
                 .await
         );
         assert!(
             !provider
-                .authorize_subscribe("mqdb-internal-handler", Some("app"), "$DB/#")
+                .authorize_subscribe(Identity::new("mqdb-internal-handler", Some("app")), "$DB/#")
                 .await
         );
     }
@@ -719,8 +772,7 @@ mod tests {
 
         let result = provider
             .authorize_publish(
-                "mqdb-http-oauth",
-                Some("mqdb-internal-abc123"),
+                Identity::new("mqdb-http-oauth", Some("mqdb-internal-abc123")),
                 "$DB/_verify/challenges/email",
             )
             .await;
@@ -728,8 +780,7 @@ mod tests {
 
         let result = provider
             .authorize_subscribe(
-                "mqdb-http-oauth",
-                Some("mqdb-internal-abc123"),
+                Identity::new("mqdb-http-oauth", Some("mqdb-internal-abc123")),
                 "$DB/_verify/receipts/#",
             )
             .await;
@@ -742,15 +793,17 @@ mod tests {
 
         let result = provider
             .authorize_publish(
-                "client-1",
-                Some("email-verifier"),
+                Identity::new("client-1", Some("email-verifier")),
                 "$DB/_verify/challenges/email",
             )
             .await;
         assert!(result);
 
         let result = provider
-            .authorize_subscribe("client-1", Some("email-verifier"), "$DB/_verify/receipts/#")
+            .authorize_subscribe(
+                Identity::new("client-1", Some("email-verifier")),
+                "$DB/_verify/receipts/#",
+            )
             .await;
         assert!(result);
     }
@@ -760,12 +813,18 @@ mod tests {
         let provider = create_deny_provider();
 
         let result = provider
-            .authorize_publish("client-1", Some("alice"), "$DB/_verify/receipts/abc-123")
+            .authorize_publish(
+                Identity::new("client-1", Some("alice")),
+                "$DB/_verify/receipts/abc-123",
+            )
             .await;
         assert!(!result);
 
         let result = provider
-            .authorize_subscribe("client-1", Some("alice"), "$DB/_verify/challenges/email")
+            .authorize_subscribe(
+                Identity::new("client-1", Some("alice")),
+                "$DB/_verify/challenges/email",
+            )
             .await;
         assert!(!result);
     }
@@ -775,17 +834,23 @@ mod tests {
         let provider = create_test_provider(HashSet::new());
 
         let result = provider
-            .authorize_publish("client-1", Some("alice"), "_mqdb/cluster/heartbeat")
+            .authorize_publish(
+                Identity::new("client-1", Some("alice")),
+                "_mqdb/cluster/heartbeat",
+            )
             .await;
         assert!(!result);
 
         let result = provider
-            .authorize_subscribe("client-1", Some("alice"), "$DB/_idx/users")
+            .authorize_subscribe(Identity::new("client-1", Some("alice")), "$DB/_idx/users")
             .await;
         assert!(!result);
 
         let result = provider
-            .authorize_subscribe("client-1", Some("alice"), "$DB/_sessions/list")
+            .authorize_subscribe(
+                Identity::new("client-1", Some("alice")),
+                "$DB/_sessions/list",
+            )
             .await;
         assert!(!result);
     }
@@ -795,14 +860,16 @@ mod tests {
         let provider = create_test_provider_with_internal("mqdb-internal-abc123");
 
         let result = provider
-            .authorize_publish("mqdb-hacker", None, "_mqdb/cluster/heartbeat")
+            .authorize_publish(
+                Identity::new("mqdb-hacker", None),
+                "_mqdb/cluster/heartbeat",
+            )
             .await;
         assert!(!result);
 
         let result = provider
             .authorize_publish(
-                "mqdb-internal-handler",
-                Some("attacker"),
+                Identity::new("mqdb-internal-handler", Some("attacker")),
                 "_mqdb/cluster/heartbeat",
             )
             .await;
@@ -814,12 +881,12 @@ mod tests {
         let provider = create_test_provider(HashSet::new());
 
         let result = provider
-            .authorize_publish("client-1", None, "_mqdb/cluster/heartbeat")
+            .authorize_publish(Identity::new("client-1", None), "_mqdb/cluster/heartbeat")
             .await;
         assert!(!result);
 
         let result = provider
-            .authorize_subscribe("client-1", None, "$DB/_idx/users")
+            .authorize_subscribe(Identity::new("client-1", None), "$DB/_idx/users")
             .await;
         assert!(!result);
     }
@@ -829,7 +896,7 @@ mod tests {
         let provider = create_test_provider(HashSet::new());
 
         let result = provider
-            .authorize_subscribe("client-1", None, "$SYS/#")
+            .authorize_subscribe(Identity::new("client-1", None), "$SYS/#")
             .await;
         assert!(result);
     }
@@ -839,7 +906,7 @@ mod tests {
         let provider = create_test_provider(HashSet::new());
 
         let result = provider
-            .authorize_publish("client-1", None, "$SYS/broker/uptime")
+            .authorize_publish(Identity::new("client-1", None), "$SYS/broker/uptime")
             .await;
         assert!(!result);
     }
@@ -851,12 +918,15 @@ mod tests {
         let provider = create_test_provider(admin_users);
 
         let result = provider
-            .authorize_publish("client-1", Some("admin"), "$DB/_admin/backup")
+            .authorize_publish(
+                Identity::new("client-1", Some("admin")),
+                "$DB/_admin/backup",
+            )
             .await;
         assert!(result);
 
         let result = provider
-            .authorize_subscribe("client-1", Some("admin"), "$DB/_admin/#")
+            .authorize_subscribe(Identity::new("client-1", Some("admin")), "$DB/_admin/#")
             .await;
         assert!(result);
     }
@@ -866,12 +936,15 @@ mod tests {
         let provider = create_deny_provider();
 
         let result = provider
-            .authorize_publish("client-1", Some("regular"), "$DB/_admin/backup")
+            .authorize_publish(
+                Identity::new("client-1", Some("regular")),
+                "$DB/_admin/backup",
+            )
             .await;
         assert!(!result);
 
         let result = provider
-            .authorize_publish("client-1", None, "$DB/_admin/backup")
+            .authorize_publish(Identity::new("client-1", None), "$DB/_admin/backup")
             .await;
         assert!(!result);
     }
@@ -881,7 +954,10 @@ mod tests {
         let provider = create_test_provider(HashSet::new());
 
         let result = provider
-            .authorize_subscribe("client-1", Some("alice"), "$DB/users/events/#")
+            .authorize_subscribe(
+                Identity::new("client-1", Some("alice")),
+                "$DB/users/events/#",
+            )
             .await;
         assert!(result);
     }
@@ -891,7 +967,10 @@ mod tests {
         let provider = create_test_provider(HashSet::new());
 
         let result = provider
-            .authorize_publish("client-1", Some("alice"), "$DB/users/events/created")
+            .authorize_publish(
+                Identity::new("client-1", Some("alice")),
+                "$DB/users/events/created",
+            )
             .await;
         assert!(!result);
     }
@@ -902,8 +981,7 @@ mod tests {
 
         let result = provider
             .authorize_publish(
-                "mqdb-event-publisher",
-                Some("mqdb-internal-abc123"),
+                Identity::new("mqdb-event-publisher", Some("mqdb-internal-abc123")),
                 "$DB/users/events/created",
             )
             .await;
@@ -915,12 +993,12 @@ mod tests {
         let provider = create_test_provider(HashSet::new());
 
         let result = provider
-            .authorize_publish("client-1", None, "$DB/users/create")
+            .authorize_publish(Identity::new("client-1", None), "$DB/users/create")
             .await;
         assert!(result);
 
         let result = provider
-            .authorize_subscribe("client-1", None, "sensors/temperature")
+            .authorize_subscribe(Identity::new("client-1", None), "sensors/temperature")
             .await;
         assert!(result);
     }
@@ -935,7 +1013,7 @@ mod tests {
         let provider = create_scoped_provider();
         assert!(
             provider
-                .authorize_subscribe("c", Some("alice"), "$DB/u/alice/events/#")
+                .authorize_subscribe(Identity::new("c", Some("alice")), "$DB/u/alice/events/#")
                 .await
         );
     }
@@ -945,12 +1023,12 @@ mod tests {
         let provider = create_scoped_provider();
         assert!(
             !provider
-                .authorize_subscribe("c", Some("alice"), "$DB/u/bob/events/#")
+                .authorize_subscribe(Identity::new("c", Some("alice")), "$DB/u/bob/events/#")
                 .await
         );
         assert!(
             !provider
-                .authorize_subscribe("c", Some("alice"), "$DB/u/+/events/#")
+                .authorize_subscribe(Identity::new("c", Some("alice")), "$DB/u/+/events/#")
                 .await
         );
     }
@@ -960,7 +1038,10 @@ mod tests {
         let provider = create_scoped_provider();
         assert!(
             !provider
-                .authorize_publish("c", Some("alice"), "$DB/u/alice/events/diagrams/1")
+                .authorize_publish(
+                    Identity::new("c", Some("alice")),
+                    "$DB/u/alice/events/diagrams/1"
+                )
                 .await
         );
     }
@@ -973,7 +1054,10 @@ mod tests {
                 .with_scoped_events(true);
         assert!(
             provider
-                .authorize_publish("c", Some("mqdb-internal"), "$DB/u/alice/events/diagrams/1")
+                .authorize_publish(
+                    Identity::new("c", Some("mqdb-internal")),
+                    "$DB/u/alice/events/diagrams/1"
+                )
                 .await
         );
     }
@@ -986,7 +1070,7 @@ mod tests {
             .with_scoped_events(true);
         assert!(
             provider
-                .authorize_subscribe("c", Some("root"), "$DB/u/alice/events/#")
+                .authorize_subscribe(Identity::new("c", Some("root")), "$DB/u/alice/events/#")
                 .await
         );
     }
@@ -996,7 +1080,7 @@ mod tests {
         let provider = create_test_provider(HashSet::new());
         assert!(
             provider
-                .authorize_subscribe("c", Some("alice"), "$DB/u/bob/events/#")
+                .authorize_subscribe(Identity::new("c", Some("alice")), "$DB/u/bob/events/#")
                 .await
         );
     }
@@ -1006,12 +1090,18 @@ mod tests {
         let provider = create_test_provider(HashSet::new());
         assert!(
             !provider
-                .authorize_publish("c", Some("alice"), "$DB/u/bob/events/diagrams/1")
+                .authorize_publish(
+                    Identity::new("c", Some("alice")),
+                    "$DB/u/bob/events/diagrams/1"
+                )
                 .await
         );
         assert!(
             !provider
-                .authorize_publish("c", Some("alice"), "$DB/u/alice/events/diagrams/1")
+                .authorize_publish(
+                    Identity::new("c", Some("alice")),
+                    "$DB/u/alice/events/diagrams/1"
+                )
                 .await
         );
     }
@@ -1021,7 +1111,10 @@ mod tests {
         let provider = create_test_provider_with_internal("mqdb-internal");
         assert!(
             provider
-                .authorize_publish("c", Some("mqdb-internal"), "$DB/u/alice/events/diagrams/1")
+                .authorize_publish(
+                    Identity::new("c", Some("mqdb-internal")),
+                    "$DB/u/alice/events/diagrams/1"
+                )
                 .await
         );
     }
@@ -1031,12 +1124,15 @@ mod tests {
         let provider = create_test_provider(HashSet::new());
         assert!(
             provider
-                .authorize_publish("c", Some("alice"), "$DB/_sub/subscribe")
+                .authorize_publish(Identity::new("c", Some("alice")), "$DB/_sub/subscribe")
                 .await
         );
         assert!(
             provider
-                .authorize_publish("c", Some("alice"), "$DB/_sub/abc123/heartbeat")
+                .authorize_publish(
+                    Identity::new("c", Some("alice")),
+                    "$DB/_sub/abc123/heartbeat"
+                )
                 .await
         );
     }
@@ -1046,12 +1142,12 @@ mod tests {
         let provider = create_test_provider(HashSet::new());
         assert!(
             !provider
-                .authorize_subscribe("c", Some("alice"), "$DB/_sub/subscribe")
+                .authorize_subscribe(Identity::new("c", Some("alice")), "$DB/_sub/subscribe")
                 .await
         );
         assert!(
             !provider
-                .authorize_subscribe("c", Some("alice"), "$DB/_sub/#")
+                .authorize_subscribe(Identity::new("c", Some("alice")), "$DB/_sub/#")
                 .await
         );
     }
@@ -1061,7 +1157,10 @@ mod tests {
         let provider = create_test_provider_with_internal("mqdb-internal");
         assert!(
             provider
-                .authorize_subscribe("c", Some("mqdb-internal"), "$DB/_sub/subscribe")
+                .authorize_subscribe(
+                    Identity::new("c", Some("mqdb-internal")),
+                    "$DB/_sub/subscribe"
+                )
                 .await
         );
     }
@@ -1159,16 +1258,22 @@ mod tests {
             "$DB/lists/L1/items/events/updated",
         ] {
             assert!(
-                !provider.authorize_publish("c", Some("bob"), topic).await,
+                !provider
+                    .authorize_publish(Identity::new("c", Some("bob")), topic)
+                    .await,
                 "{topic} must be read-only"
             );
             assert!(
                 provider
-                    .authorize_publish("c", Some("mqdb-internal"), topic)
+                    .authorize_publish(Identity::new("c", Some("mqdb-internal")), topic)
                     .await,
                 "{topic} must stay open to the service"
             );
-            assert!(provider.authorize_subscribe("c", Some("bob"), topic).await);
+            assert!(
+                provider
+                    .authorize_subscribe(Identity::new("c", Some("bob")), topic)
+                    .await
+            );
         }
     }
 
@@ -1182,12 +1287,14 @@ mod tests {
             "$DB/lists/a%2Fb/items/events/created",
         ] {
             assert!(
-                !provider.authorize_publish("c", Some("bob"), topic).await,
+                !provider
+                    .authorize_publish(Identity::new("c", Some("bob")), topic)
+                    .await,
                 "{topic} must be read-only"
             );
             assert!(
                 provider
-                    .authorize_publish("c", Some("mqdb-internal"), topic)
+                    .authorize_publish(Identity::new("c", Some("mqdb-internal")), topic)
                     .await,
                 "{topic} must stay open to the service"
             );
@@ -1364,28 +1471,30 @@ mod tests {
         ] {
             assert!(
                 provider
-                    .authorize_subscribe("c", Some("alice"), filter)
+                    .authorize_subscribe(Identity::new("c", Some("alice")), filter)
                     .await,
                 "the owner must receive {filter}"
             );
             assert!(
                 !provider
-                    .authorize_subscribe("c", Some("mallory"), filter)
+                    .authorize_subscribe(Identity::new("c", Some("mallory")), filter)
                     .await,
                 "a stranger must not receive {filter}"
             );
             assert!(
-                !provider.authorize_subscribe("c", None, filter).await,
+                !provider
+                    .authorize_subscribe(Identity::new("c", None), filter)
+                    .await,
                 "a client with no user must not receive {filter}"
             );
             assert!(
                 provider
-                    .authorize_subscribe("c", Some("root"), filter)
+                    .authorize_subscribe(Identity::new("c", Some("root")), filter)
                     .await
             );
             assert!(
                 provider
-                    .authorize_subscribe("c", Some("mqdb-internal"), filter)
+                    .authorize_subscribe(Identity::new("c", Some("mqdb-internal")), filter)
                     .await
             );
         }
@@ -1400,7 +1509,7 @@ mod tests {
         for (grantee, permission) in [("vera", "view"), ("ed", "edit")] {
             assert!(
                 !provider
-                    .authorize_subscribe("c", Some(grantee), filter)
+                    .authorize_subscribe(Identity::new("c", Some(grantee)), filter)
                     .await
             );
             db.share_grant(
@@ -1422,7 +1531,7 @@ mod tests {
             .unwrap();
             assert!(
                 provider
-                    .authorize_subscribe("c", Some(grantee), filter)
+                    .authorize_subscribe(Identity::new("c", Some(grantee)), filter)
                     .await,
                 "a {permission} grantee must receive scoped events"
             );
@@ -1446,7 +1555,7 @@ mod tests {
         .unwrap();
         assert!(
             !provider
-                .authorize_subscribe("c", Some("vera"), filter)
+                .authorize_subscribe(Identity::new("c", Some("vera")), filter)
                 .await
         );
     }
@@ -1457,12 +1566,12 @@ mod tests {
         let filter = "$DB/lists/not-created-yet/#";
         assert!(
             !provider
-                .authorize_subscribe("c", Some("alice"), filter)
+                .authorize_subscribe(Identity::new("c", Some("alice")), filter)
                 .await
         );
         assert!(
             provider
-                .authorize_subscribe("c", Some("root"), filter)
+                .authorize_subscribe(Identity::new("c", Some("root")), filter)
                 .await
         );
     }
@@ -1482,13 +1591,13 @@ mod tests {
         ] {
             assert!(
                 !provider
-                    .authorize_subscribe("c", Some("alice"), filter)
+                    .authorize_subscribe(Identity::new("c", Some("alice")), filter)
                     .await,
                 "{filter} must be closed to non-admins"
             );
             assert!(
                 provider
-                    .authorize_subscribe("c", Some("root"), filter)
+                    .authorize_subscribe(Identity::new("c", Some("root")), filter)
                     .await
             );
         }
@@ -1499,12 +1608,12 @@ mod tests {
         let (_tmp, provider, _db) = scope_access_provider().await;
         assert!(
             provider
-                .authorize_subscribe("c", Some("mallory"), "$DB/lists/a/#")
+                .authorize_subscribe(Identity::new("c", Some("mallory")), "$DB/lists/a/#")
                 .await
         );
         assert!(
             !provider
-                .authorize_subscribe("c", Some("mallory"), "$DB/lists/a%2Fb/#")
+                .authorize_subscribe(Identity::new("c", Some("mallory")), "$DB/lists/a%2Fb/#")
                 .await
         );
         assert!(!mqtt5::validation::topic_matches_filter(
@@ -1531,7 +1640,7 @@ mod tests {
         ] {
             assert!(
                 provider
-                    .authorize_subscribe("c", Some("mallory"), filter)
+                    .authorize_subscribe(Identity::new("c", Some("mallory")), filter)
                     .await,
                 "{filter} must stay open"
             );
@@ -1550,7 +1659,9 @@ mod tests {
         });
         for filter in ["$DB/lists/L1/#", "$DB/lists/+/#", "$DB/lists/#"] {
             assert!(
-                provider.authorize_subscribe("c", Some("bob"), filter).await,
+                provider
+                    .authorize_subscribe(Identity::new("c", Some("bob")), filter)
+                    .await,
                 "{filter}"
             );
         }
@@ -1566,7 +1677,9 @@ mod tests {
             "$DB/items/L1/events/created",
         ] {
             assert!(
-                provider.authorize_publish("c", Some("bob"), topic).await,
+                provider
+                    .authorize_publish(Identity::new("c", Some("bob")), topic)
+                    .await,
                 "{topic} must be writable"
             );
         }
@@ -1644,7 +1757,9 @@ mod tests {
         let shared = format!("$share/g/{filter}");
         for candidate in [filter, shared.as_str()] {
             assert_eq!(
-                provider.authorize_subscribe("c", user, candidate).await,
+                provider
+                    .authorize_subscribe(Identity::new("c", user), candidate)
+                    .await,
                 expected,
                 "{user:?} on {candidate}"
             );
@@ -1690,13 +1805,13 @@ mod tests {
         for topic in SECRET_REQUEST_TOPICS {
             assert!(
                 without_ownership
-                    .authorize_publish("c", Some("mallory"), topic)
+                    .authorize_publish(Identity::new("c", Some("mallory")), topic)
                     .await,
                 "{topic} must stay publishable"
             );
             assert!(
                 without_ownership
-                    .authorize_publish("c", Some("root"), topic)
+                    .authorize_publish(Identity::new("c", Some("root")), topic)
                     .await,
                 "{topic} must stay publishable"
             );
@@ -1756,26 +1871,34 @@ mod tests {
             for user in [Some("mallory"), Some("root"), Some("mqdb-internal"), None] {
                 assert_eq!(
                     provider
-                        .authorize_subscribe("c", user, &format!("$share/g/{filter}"))
+                        .authorize_subscribe(
+                            Identity::new("c", user),
+                            &format!("$share/g/{filter}")
+                        )
                         .await,
-                    provider.authorize_subscribe("c", user, filter).await,
+                    provider
+                        .authorize_subscribe(Identity::new("c", user), filter)
+                        .await,
                     "{user:?} on {filter}"
                 );
             }
         }
         assert!(
             !provider
-                .authorize_subscribe("c", Some("mallory"), "$share/g/$DB/_admin/#")
+                .authorize_subscribe(Identity::new("c", Some("mallory")), "$share/g/$DB/_admin/#")
                 .await
         );
         assert!(
             !provider
-                .authorize_subscribe("c", Some("mallory"), "$share/g/$DB/u/alice/events/#")
+                .authorize_subscribe(
+                    Identity::new("c", Some("mallory")),
+                    "$share/g/$DB/u/alice/events/#"
+                )
                 .await
         );
         assert!(
             provider
-                .authorize_subscribe("c", Some("mallory"), "$share/g/sensors/#")
+                .authorize_subscribe(Identity::new("c", Some("mallory")), "$share/g/sensors/#")
                 .await
         );
     }
@@ -1791,7 +1914,10 @@ mod tests {
             }
             assert_eq!(
                 provider
-                    .authorize_publish("c", Some("mallory"), "$DB/_verify/receipts/r1")
+                    .authorize_publish(
+                        Identity::new("c", Some("mallory")),
+                        "$DB/_verify/receipts/r1"
+                    )
                     .await,
                 expected
             );
@@ -2025,7 +2151,7 @@ mod tests {
         ] {
             assert!(
                 provider
-                    .authorize_subscribe("c", Some("alice"), filter)
+                    .authorize_subscribe(Identity::new("c", Some("alice")), filter)
                     .await,
                 "the owner must keep {filter}"
             );
@@ -2039,13 +2165,13 @@ mod tests {
         ] {
             assert!(
                 !provider
-                    .authorize_subscribe("c", Some("alice"), filter)
+                    .authorize_subscribe(Identity::new("c", Some("alice")), filter)
                     .await,
                 "{filter} reaches requests the view check does not cover"
             );
             assert!(
                 provider
-                    .authorize_subscribe("c", Some("root"), filter)
+                    .authorize_subscribe(Identity::new("c", Some("root")), filter)
                     .await,
                 "{filter}"
             );
@@ -2064,13 +2190,19 @@ mod tests {
             .unwrap();
             assert!(
                 !provider
-                    .authorize_subscribe("c", Some("mallory"), &format!("$DB/lists/{id}/#"))
+                    .authorize_subscribe(
+                        Identity::new("c", Some("mallory")),
+                        &format!("$DB/lists/{id}/#")
+                    )
                     .await,
                 "a record named {id} must not open everyone's {id} requests"
             );
             assert!(
                 provider
-                    .authorize_subscribe("c", Some("mallory"), &format!("$DB/lists/{id}/events/#"))
+                    .authorize_subscribe(
+                        Identity::new("c", Some("mallory")),
+                        &format!("$DB/lists/{id}/events/#")
+                    )
                     .await,
                 "its owner must keep its events"
             );
@@ -2083,13 +2215,62 @@ mod tests {
             request_protection_provider().with_event_scope_entity(Some("notes".to_string()));
         assert!(
             !provider
-                .authorize_subscribe("c", Some("alice"), "$DB/notes/n1/#")
+                .authorize_subscribe(Identity::new("c", Some("alice")), "$DB/notes/n1/#")
                 .await
         );
         assert!(
             provider
-                .authorize_subscribe("c", Some("alice"), "$DB/notes/n1/events/#")
+                .authorize_subscribe(Identity::new("c", Some("alice")), "$DB/notes/n1/events/#")
                 .await
         );
+    }
+
+    #[tokio::test]
+    async fn delivery_checks_reach_the_wrapped_provider() {
+        let provider = create_deny_provider().with_internal_service_username(Some("svc".into()));
+        assert!(provider.checks_delivery());
+        assert!(
+            !provider
+                .authorize_delivery(Identity::new("c", Some("alice")), "secret/x")
+                .await
+        );
+        assert!(
+            provider
+                .authorize_delivery(Identity::new("c", Some("svc")), "secret/x")
+                .await
+        );
+    }
+
+    #[tokio::test]
+    async fn enhanced_auth_failures_reach_the_rate_limit() {
+        let mut config = mqtt5::broker::BrokerConfig::default();
+        config.auth_config.rate_limit = mqtt5::broker::config::RateLimitConfig {
+            enabled: true,
+            max_attempts: 2,
+            window_secs: 60,
+            lockout_secs: 300,
+        };
+        let (_, rate_limit) = crate::auth_config::take_auth_rate_limit(config);
+        let limited = crate::auth_config::rate_limited(
+            Arc::new(AllowAllAuthProvider),
+            rate_limit,
+            Some(&"svc".to_string()),
+        );
+        let provider = TopicProtectionAuthProvider::new(limited, HashSet::new())
+            .with_internal_service_username(Some("svc".into()));
+        let address = SocketAddr::from(([192, 0, 2, 7], 40000));
+
+        for _ in 0..2 {
+            let result = provider
+                .authenticate_enhanced_from("JWT", None, "c", address)
+                .await
+                .expect("authenticate");
+            assert_eq!(result.reason_code, ReasonCode::BadAuthenticationMethod);
+        }
+        let result = provider
+            .authenticate_enhanced_from("JWT", None, "c", address)
+            .await
+            .expect("authenticate");
+        assert_eq!(result.reason_code, ReasonCode::ConnectionRateExceeded);
     }
 }

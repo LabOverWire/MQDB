@@ -11,7 +11,7 @@ use mqdb_core::protocol::{AdminOperation, build_request, parse_admin_topic, pars
 use mqdb_core::transport::Response;
 use mqdb_core::types::{OwnershipConfig, ScopeConfig};
 use mqtt5::QoS;
-use mqtt5::broker::auth::{AuthProvider, ComprehensiveAuthProvider};
+use mqtt5::broker::auth::{AuthProvider, ComprehensiveAuthProvider, Identity};
 use mqtt5::broker::{AclRule, Permission};
 use mqtt5::client::MqttClient;
 use mqtt5::types::Message;
@@ -224,8 +224,7 @@ async fn is_request_accepted(
         && !ctx
             .authorizer
             .authorize_publish(
-                mqtt_client_id.unwrap_or_default(),
-                sender_uid,
+                Identity::new(mqtt_client_id.unwrap_or_default(), sender_uid),
                 response_topic,
             )
             .await

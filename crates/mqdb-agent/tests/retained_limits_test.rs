@@ -3,7 +3,6 @@
 
 mod running_agent;
 
-use mqdb_agent::broker_defaults::BROKER_SYS_RETAINED_TOPICS;
 use mqdb_agent::{Database, MqdbAgent};
 use mqtt5::client::MqttClient;
 use mqtt5::protocol::v5::reason_codes::ReasonCode;
@@ -85,28 +84,6 @@ async fn stored_retained(port: u16, client_id: &str, filter: &str) -> Vec<(Strin
     stored
 }
 
-async fn wait_for_sys_topics(port: u16) {
-    let stored = tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            let stored = stored_retained(port, "sys-probe", "$SYS/#").await;
-            if stored
-                .iter()
-                .any(|(topic, _)| topic == "$SYS/broker/subscriptions/count")
-            {
-                return stored;
-            }
-        }
-    })
-    .await
-    .expect("the broker should publish its retained $SYS topics");
-    assert_eq!(
-        stored.len(),
-        BROKER_SYS_RETAINED_TOPICS,
-        "the broker's retained $SYS topics changed, update BROKER_SYS_RETAINED_TOPICS: {:?}",
-        stored.iter().map(|(topic, _)| topic).collect::<Vec<_>>()
-    );
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn retained_publish_over_the_size_limit_is_refused_and_not_stored() {
     let agent = start_agent(Limits {
@@ -139,14 +116,13 @@ async fn retained_publish_over_the_size_limit_is_refused_and_not_stored() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn count_limit_refuses_only_new_retained_topics() {
     let agent = start_agent(Limits {
-        messages: BROKER_SYS_RETAINED_TOPICS + 2,
+        messages: 2,
         message_size: 0,
         presence: false,
         sparkplug_aware: false,
     })
     .await;
     let port = agent.port;
-    wait_for_sys_topics(port).await;
 
     let client = connect(port, "publisher").await;
     publish_retained(&client, "limits/a", b"a1").await.unwrap();
@@ -179,19 +155,21 @@ async fn count_limit_refuses_only_new_retained_topics() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn presence_and_certificates_are_stored_after_the_count_limit_is_reached() {
     let agent = start_agent(Limits {
-        messages: BROKER_SYS_RETAINED_TOPICS + 1,
+        messages: 1,
         message_size: 0,
         presence: true,
         sparkplug_aware: true,
     })
     .await;
     let port = agent.port;
-    wait_for_sys_topics(port).await;
 
     let client = connect(port, "publisher").await;
+    publish_retained(&client, "limits/a", b"a1")
+        .await
+        .expect("presence and the broker's $SYS topics must not count toward the limit");
     assert_refused(
-        publish_retained(&client, "limits/a", b"a1").await,
-        "a client retained topic once presence has filled the limit",
+        publish_retained(&client, "limits/b", b"b1").await,
+        "a second client retained topic over a limit of one",
     );
 
     let edge = connect(port, "edge-1").await;

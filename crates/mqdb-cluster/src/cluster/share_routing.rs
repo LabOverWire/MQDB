@@ -328,7 +328,7 @@ impl BrokerView {
                 session
                     .subscriptions
                     .keys()
-                    .filter_map(|topic_filter| ShareKey::parse(topic_filter))
+                    .filter_map(|key| ShareKey::parse(&key.topic_filter))
                     .collect()
             })
             .unwrap_or_default())

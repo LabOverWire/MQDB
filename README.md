@@ -492,6 +492,8 @@ user * topic +/responses permission readwrite
 
 Permission values: `readwrite`, `read` (subscribe only), `write` (publish only), `deny`.
 
+A subscription filter is granted only if a rule covers every topic the filter can match: `read` on `a/+` grants `a/+` and `a/b`, not `a/#`. `$share/{group}/{filter}` is checked as `{filter}`. A deny rule also applies to each message sent to a subscriber, so a client subscribed to `data/#` does not receive topics under `data/secret/#` if a deny rule covers them. Roles from a federated JWT apply only to the connection whose token carried them.
+
 ### Topic Protection
 
 MQDB enforces hardcoded protection on internal topics that cannot be overridden by ACL configuration. This prevents misconfigured ACLs from exposing internal machinery.
@@ -978,7 +980,7 @@ Every CLI flag can be set via environment variable. This is the primary configur
 | `MQDB_SCOPED_EVENTS` | Route change events to per-recipient topics for ownership-enabled entities (agent mode only) | `false` |
 | `MQDB_PRESENCE` | Publish client connect/disconnect presence to `$DB/_presence/{client_id}` (retained, QoS 0; agent and cluster) | `false` |
 | `MQDB_SPARKPLUG_AWARE` | Act as a Sparkplug Aware MQTT server: store each edge node's latest NBIRTH and DBIRTH and republish them retained on `$sparkplug/certificates/spBv1.0/...` (agent mode only) | `false` |
-| `MQDB_MAX_RETAINED_MESSAGES` | Reject client retained publishes to new topics once this many retained messages are stored, counting the broker's `$SYS` topics, presence and Sparkplug certificates (agent mode only; `0` = no limit) | `0` |
+| `MQDB_MAX_RETAINED_MESSAGES` | Reject client retained publishes to new topics once clients have this many retained messages stored; the broker's `$SYS` topics, presence and Sparkplug certificates do not count (agent mode only; `0` = no limit) | `0` |
 | `MQDB_MAX_RETAINED_MESSAGE_SIZE` | Reject retained publishes with a larger payload, in bytes (agent and cluster; `0` = no limit) | `0` |
 | `MQDB_EVENT_SCOPE` | Scope events by entity field | — |
 | `MQDB_WS_BIND` | WebSocket bind address: MQTT over WebSocket on `/mqtt`; in agent mode a plain HTTP `GET /health` on the same port returns `200` for load balancer health checks | — |

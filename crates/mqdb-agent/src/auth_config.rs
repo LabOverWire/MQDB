@@ -4,7 +4,7 @@
 use mqtt5::broker::BrokerConfig;
 use mqtt5::broker::auth::{
     AuthProvider, AuthRateLimiter, AuthResult, AuthorizationMode, CompositeAuthProvider,
-    EnhancedAuthResult, RateLimitedAuthProvider,
+    EnhancedAuthResult, Identity, RateLimitedAuthProvider,
 };
 use mqtt5::broker::config::{
     AuthConfig, AuthMethod, FederatedJwtConfig, JwtConfig, RateLimitConfig,
@@ -235,21 +235,30 @@ impl AuthProvider for ServiceExemptRateLimit {
 
     fn authorize_publish<'a>(
         &'a self,
-        client_id: &str,
-        user_id: Option<&'a str>,
+        identity: Identity<'a>,
         topic: &'a str,
     ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
-        self.inner.authorize_publish(client_id, user_id, topic)
+        self.inner.authorize_publish(identity, topic)
     }
 
     fn authorize_subscribe<'a>(
         &'a self,
-        client_id: &str,
-        user_id: Option<&'a str>,
+        identity: Identity<'a>,
         topic_filter: &'a str,
     ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
-        self.inner
-            .authorize_subscribe(client_id, user_id, topic_filter)
+        self.inner.authorize_subscribe(identity, topic_filter)
+    }
+
+    fn checks_delivery(&self) -> bool {
+        self.inner.checks_delivery()
+    }
+
+    fn authorize_delivery<'a>(
+        &'a self,
+        identity: Identity<'a>,
+        topic: &'a str,
+    ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
+        self.inner.authorize_delivery(identity, topic)
     }
 
     fn supports_enhanced_auth(&self) -> bool {
@@ -277,6 +286,29 @@ impl AuthProvider for ServiceExemptRateLimit {
             .reauthenticate(auth_method, auth_data, client_id, user_id)
     }
 
+    fn authenticate_enhanced_from<'a>(
+        &'a self,
+        auth_method: &'a str,
+        auth_data: Option<&'a [u8]>,
+        client_id: &'a str,
+        client_addr: SocketAddr,
+    ) -> Pin<Box<dyn Future<Output = mqtt5::error::Result<EnhancedAuthResult>> + Send + 'a>> {
+        self.limited
+            .authenticate_enhanced_from(auth_method, auth_data, client_id, client_addr)
+    }
+
+    fn reauthenticate_from<'a>(
+        &'a self,
+        auth_method: &'a str,
+        auth_data: Option<&'a [u8]>,
+        client_id: &'a str,
+        user_id: Option<&'a str>,
+        client_addr: SocketAddr,
+    ) -> Pin<Box<dyn Future<Output = mqtt5::error::Result<EnhancedAuthResult>> + Send + 'a>> {
+        self.limited
+            .reauthenticate_from(auth_method, auth_data, client_id, user_id, client_addr)
+    }
+
     fn cleanup_session<'a>(
         &'a self,
         user_id: &'a str,
@@ -301,10 +333,8 @@ pub fn enhanced_auth_with_fallback(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use mqtt5::broker::acl::FederatedRoleEntry;
     use mqtt5::broker::auth::{AllowAllAuthProvider, ComprehensiveAuthProvider};
     use mqtt5::broker::auth_mechanisms::FederatedJwtAuthProvider;
-    use mqtt5::broker::config::FederatedAuthMode;
     use mqtt5::broker::{AclManager, PasswordAuthProvider};
     use mqtt5::protocol::v5::reason_codes::ReasonCode;
 
@@ -373,17 +403,7 @@ mod tests {
         let federated_acl = AclManager::from_file(&acl_path)
             .await
             .expect("load federated acl");
-        federated_acl
-            .set_federated_roles(
-                "idp:alice",
-                FederatedRoleEntry::new(
-                    HashSet::from(["writer".to_string()]),
-                    "idp".to_string(),
-                    FederatedAuthMode::TrustedRoles,
-                    true,
-                ),
-            )
-            .await;
+        let writer = ["writer".to_string()];
         let federated = FederatedJwtAuthProvider::new(Vec::new())
             .expect("federated provider")
             .with_acl_manager(Arc::new(tokio::sync::RwLock::new(federated_acl)));
@@ -398,12 +418,15 @@ mod tests {
 
         assert!(
             provider
-                .authorize_publish("c1", Some("idp:alice"), "sensors/t1")
+                .authorize_publish(
+                    Identity::new("c1", Some("idp:alice")).with_roles(&writer),
+                    "sensors/t1"
+                )
                 .await
         );
         assert!(
             !provider
-                .authorize_publish("c2", Some("idp:bob"), "sensors/t1")
+                .authorize_publish(Identity::new("c2", Some("idp:bob")), "sensors/t1")
                 .await
         );
     }
@@ -431,22 +454,22 @@ mod tests {
 
         assert!(
             !provider
-                .authorize_publish("c1", Some("mallory"), "$DB/sale/create")
+                .authorize_publish(Identity::new("c1", Some("mallory")), "$DB/sale/create")
                 .await
         );
         assert!(
             !provider
-                .authorize_subscribe("c1", Some("mallory"), "secret/plans")
+                .authorize_subscribe(Identity::new("c1", Some("mallory")), "secret/plans")
                 .await
         );
         assert!(
             provider
-                .authorize_publish("c1", Some("mallory"), "$DB/sale/list")
+                .authorize_publish(Identity::new("c1", Some("mallory")), "$DB/sale/list")
                 .await
         );
         assert!(
             provider
-                .authorize_publish("c2", Some("paysvc"), "$DB/sale/create")
+                .authorize_publish(Identity::new("c2", Some("paysvc")), "$DB/sale/create")
                 .await
         );
     }
