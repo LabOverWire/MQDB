@@ -22,14 +22,14 @@ pub use change_event::{ChangeEventDelivery, ChangeEventMark, ChangeEventRecord, 
 pub use db_messages::{JsonDbRequest, JsonDbResponse};
 pub use fk::{FkCheckRequest, FkCheckResponse, FkReverseLookupRequest, FkReverseLookupResponse};
 pub use heartbeat::Heartbeat;
-pub use publish::{ForwardTarget, ForwardedPublish};
+pub use publish::{ForwardTarget, ForwardedPublish, PublishProperties};
 pub use query::{BatchReadRequest, BatchReadResponse, QueryRequest, QueryResponse};
 pub use replication::{CatchupRequest, CatchupResponse, ReplicationAck, ReplicationWrite};
 pub use subscription_resync::{
     ListingDigest, ResyncRequest, ResyncedClient, ResyncedPattern, ResyncedTopic,
     SubscriptionResync,
 };
-pub use types::{AckStatus, JsonDbOp, MessageType, Operation, QueryStatus};
+pub use types::{AckStatus, JsonDbOp, Operation, QueryStatus};
 pub use unique::{
     UniqueCommitRequest, UniqueCommitResponse, UniqueReassertRequest, UniqueReleaseRequest,
     UniqueReleaseResponse, UniqueReplicateAck, UniqueReserveRequest, UniqueReserveResponse,

@@ -38,7 +38,6 @@ use super::raft::{
 };
 use super::raft_task::RaftEvent;
 use super::replication::{ReplicaRole, ReplicaState};
-use super::retained_store::RetainedMessage;
 use super::store_manager::StoreManager;
 use super::transport::{
     ClusterMessage, ClusterTransport, InboundMessage, RoutedPublish, TransportConfig,
@@ -50,7 +49,7 @@ use mqdb_core::storage::StorageBackend;
 use mqdb_core::types::{MAX_LIST_RESULTS, OwnershipConfig, ScopeConfig};
 use mqdb_vault::VaultKeyStore;
 pub use pending_update::PendingUpdate;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use tokio::sync::oneshot;
@@ -68,6 +67,8 @@ static WRITE_RECEIVED: AtomicU64 = AtomicU64::new(0);
 
 const FORWARD_DEDUP_CAPACITY: usize = 1000;
 const HELD_WRITE_CAPACITY: usize = 1024;
+pub(crate) const RETAINED_QUERY_TIMEOUT_MS: u32 = 5_000;
+const FIRST_RETAINED_QUERY_ID: u64 = 1 << 63;
 const HELD_WRITE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
 pub(super) struct HeldWrite {
@@ -488,7 +489,8 @@ pub struct NodeController<T: ClusterTransport> {
     pub(super) snapshot_clock_ms: u64,
     pub(super) draining: bool,
     pub(super) query_coordinator: QueryCoordinator,
-    pub(super) pending_retained_queries: HashMap<u64, oneshot::Sender<Vec<RetainedMessage>>>,
+    pub(super) pending_retained_queries: BTreeMap<u64, retained::PendingRetainedQuery>,
+    pub(super) next_retained_query_id: u64,
     pub(super) pending_scatter_requests: HashMap<u64, PendingScatterRequest>,
     pub(super) pending_vault_decrypts: HashMap<u64, PendingVaultDecrypt>,
     pub(super) pending_constraints: Arc<pending::PendingConstraintState>,
@@ -579,7 +581,8 @@ impl<T: ClusterTransport> NodeController<T> {
             snapshot_clock_ms: 0,
             draining: false,
             query_coordinator: QueryCoordinator::new(node_id),
-            pending_retained_queries: HashMap::new(),
+            pending_retained_queries: BTreeMap::new(),
+            next_retained_query_id: FIRST_RETAINED_QUERY_ID,
             pending_scatter_requests: HashMap::new(),
             pending_vault_decrypts: HashMap::new(),
             pending_constraints: Arc::new(pending::PendingConstraintState::new()),
@@ -822,14 +825,20 @@ impl<T: ClusterTransport> NodeController<T> {
     }
 
     pub async fn send_tick_output(&self, output: TickOutput) {
-        if let Some(hb) = output.heartbeat {
-            let _ = self.transport.broadcast(hb).await;
+        if let Some(hb) = output.heartbeat
+            && let Err(error) = self.transport.broadcast(hb).await
+        {
+            tracing::debug!(%error, "heartbeat broadcast failed");
         }
         for (target, msg) in output.catchup_requests {
-            let _ = self.transport.send(target, msg).await;
+            if let Err(error) = self.transport.send(target, msg).await {
+                tracing::debug!(?target, %error, "catchup request send failed");
+            }
         }
         for (target, msg) in output.seal_requests {
-            let _ = self.transport.send(target, msg).await;
+            if let Err(error) = self.transport.send(target, msg).await {
+                tracing::debug!(?target, %error, "seal request send failed");
+            }
         }
         for (topic, payload, correlation_data) in output.local_publishes {
             self.transport
@@ -1128,9 +1137,12 @@ impl<T: ClusterTransport> NodeController<T> {
             }
             ClusterMessage::DrainNotification { node_id } => {
                 tracing::info!(?node_id, "received drain notification");
-                let _ = self
+                if let Err(error) = self
                     .tx_raft_events
-                    .send(RaftEvent::DrainNotification(node_id));
+                    .send(RaftEvent::DrainNotification(node_id))
+                {
+                    tracing::warn!(?node_id, %error, "raft event channel closed");
+                }
                 None
             }
             ClusterMessage::CatchupRequest(req) => {
@@ -1179,13 +1191,17 @@ impl<T: ClusterTransport> NodeController<T> {
     ) {
         let response = self.handle_query_request(partition, request);
         let response_msg = ClusterMessage::QueryResponse(response);
-        let _ = self.transport.send(from, response_msg).await;
+        if let Err(error) = self.transport.send(from, response_msg).await {
+            tracing::debug!(?from, %error, "query response send failed");
+        }
     }
 
     async fn handle_batch_read_and_respond(&mut self, from: NodeId, request: &BatchReadRequest) {
         let response = self.handle_batch_read_request(request);
         let response_msg = ClusterMessage::BatchReadResponse(response);
-        let _ = self.transport.send(from, response_msg).await;
+        if let Err(error) = self.transport.send(from, response_msg).await {
+            tracing::debug!(?from, %error, "batch read response send failed");
+        }
     }
 
     async fn handle_forwarded_publish_no_dedup(&mut self, from: NodeId, fwd: &ForwardedPublish) {
@@ -1226,9 +1242,12 @@ impl<T: ClusterTransport> NodeController<T> {
             }
             ClusterMessage::DrainNotification { node_id } => {
                 tracing::info!(?node_id, "received drain notification");
-                let _ = self
+                if let Err(error) = self
                     .tx_raft_events
-                    .try_send(RaftEvent::DrainNotification(node_id));
+                    .try_send(RaftEvent::DrainNotification(node_id))
+                {
+                    tracing::warn!(?node_id, %error, "drain notification not forwarded to raft");
+                }
             }
             ClusterMessage::RequestVote(req) => {
                 self.forward_raft_vote(msg.from, req);
@@ -1243,12 +1262,10 @@ impl<T: ClusterTransport> NodeController<T> {
                 self.forward_raft_append_response(msg.from, resp);
             }
             ClusterMessage::InstallSnapshot(request) => {
-                let _ = self
-                    .tx_raft_messages
-                    .try_send(RaftMessage::InstallSnapshot {
-                        from: msg.from,
-                        request,
-                    });
+                self.forward_raft_message(RaftMessage::InstallSnapshot {
+                    from: msg.from,
+                    request,
+                });
             }
             ClusterMessage::CatchupRequest(req) => {
                 self.handle_catchup_request(
@@ -1272,21 +1289,15 @@ impl<T: ClusterTransport> NodeController<T> {
     }
 
     fn forward_raft_vote(&self, from: NodeId, request: super::raft::RequestVoteRequest) {
-        let _ = self
-            .tx_raft_messages
-            .try_send(RaftMessage::RequestVote { from, request });
+        self.forward_raft_message(RaftMessage::RequestVote { from, request });
     }
 
     fn forward_raft_vote_response(&self, from: NodeId, response: super::raft::RequestVoteResponse) {
-        let _ = self
-            .tx_raft_messages
-            .try_send(RaftMessage::RequestVoteResponse { from, response });
+        self.forward_raft_message(RaftMessage::RequestVoteResponse { from, response });
     }
 
     fn forward_raft_append(&self, from: NodeId, request: super::raft::AppendEntriesRequest) {
-        let _ = self
-            .tx_raft_messages
-            .try_send(RaftMessage::AppendEntries { from, request });
+        self.forward_raft_message(RaftMessage::AppendEntries { from, request });
     }
 
     fn forward_raft_append_response(
@@ -1294,9 +1305,13 @@ impl<T: ClusterTransport> NodeController<T> {
         from: NodeId,
         response: super::raft::AppendEntriesResponse,
     ) {
-        let _ = self
-            .tx_raft_messages
-            .try_send(RaftMessage::AppendEntriesResponse { from, response });
+        self.forward_raft_message(RaftMessage::AppendEntriesResponse { from, response });
+    }
+
+    fn forward_raft_message(&self, message: RaftMessage) {
+        if let Err(error) = self.tx_raft_messages.try_send(message) {
+            tracing::debug!(%error, "raft message not forwarded");
+        }
     }
 
     async fn dispatch_data_plane_message(
@@ -1560,7 +1575,9 @@ impl<T: ClusterTransport> NodeController<T> {
             let msg = ClusterMessage::DrainNotification {
                 node_id: self.node_id,
             };
-            let _ = self.transport.broadcast(msg).await;
+            if let Err(error) = self.transport.broadcast(msg).await {
+                tracing::warn!(%error, "drain notification broadcast failed");
+            }
         } else {
             tracing::info!(node_id = self.node_id.get(), "node exiting draining mode");
         }
@@ -1813,6 +1830,7 @@ fn routed_from_forwarded(fwd: &ForwardedPublish) -> RoutedPublish {
         qos: fwd.qos,
         user_properties: fwd.user_properties.clone(),
         order_key: fwd.order_key.clone(),
-        share_groups: fwd.share_groups.clone(),
+        share_groups: fwd.share_groups().map(<[String]>::to_vec),
+        properties: fwd.properties().cloned().unwrap_or_default(),
     }
 }

@@ -16,7 +16,7 @@ use mqtt5::broker::router::MessageRouter;
 use mqtt5::time::Duration;
 use std::sync::Arc;
 use tokio::time::interval;
-use tracing::{debug, info, warn};
+use tracing::{debug, info, trace, warn};
 
 use super::{
     CLEANUP_INTERVAL_SECS, RETAINED_ECHO_MAX_AGE_SECS, RETAINED_SYNC_CLEANUP_INTERVAL_SECS,
@@ -217,7 +217,9 @@ impl ClusteredAgent {
 
     async fn handle_tick(&self, tx_tick: &flume::Sender<u64>) {
         let now = current_time_ms();
-        let _ = tx_tick.try_send(now);
+        if tx_tick.try_send(now).is_err() {
+            trace!(now, "tick channel full, skipping tick");
+        }
 
         let raft_partition_map = self.rx_partition_map.borrow().clone();
 
@@ -471,9 +473,13 @@ impl ClusteredAgent {
     }
 
     async fn handle_ttl_cleanup(&self) {
-        let now_secs = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs());
+        let now_secs = match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+            Ok(duration) => duration.as_secs(),
+            Err(e) => {
+                warn!("TTL cleanup: failed to get system time: {e}");
+                return;
+            }
+        };
         let mut ctrl = self.controller.write().await;
         let reaped = ctrl.reap_expired_ttl(now_secs).await;
         if reaped > 0 {
@@ -634,7 +640,9 @@ impl ClusteredAgent {
             && mqdb_core::license::LicenseInfo::check_runtime_expiry(expires_at)
         {
             tracing::error!("license has expired — shutting down");
-            let _ = self.shutdown_tx.send(());
+            if self.shutdown_tx.send(()).is_err() {
+                warn!("no shutdown listener left for the license expiry");
+            }
         }
     }
 
@@ -720,9 +728,12 @@ impl ClusteredAgent {
                     user_properties: entry.user_properties.clone(),
                     order_key: None,
                     share_groups: None,
+                    properties: crate::cluster::PublishProperties::default(),
                 })
                 .await;
-                let _ = outbox.mark_delivered(&entry.operation_id);
+                if let Err(e) = outbox.mark_delivered(&entry.operation_id) {
+                    warn!(operation_id = %entry.operation_id, error = %e, "failed to mark outbox entry delivered");
+                }
             }
         }
 
@@ -871,13 +882,19 @@ pub(super) async fn clear_expired_session_subscriptions<T: ClusterTransport>(
                 if result.is_ok() {
                     let broadcast = WildcardBroadcast::unsubscribe(topic, client_id);
                     let msg = ClusterMessage::WildcardBroadcast(broadcast);
-                    let _ = ctrl.transport().broadcast(msg).await;
+                    if let Err(e) = ctrl.transport().broadcast(msg).await {
+                        warn!(topic, error = %e, "failed to broadcast wildcard unsubscription");
+                    }
                 }
             } else {
-                let _ = ctrl.stores_mut().topics.unsubscribe(topic, client_id);
+                if let Err(e) = ctrl.stores().topics.unsubscribe(topic, client_id) {
+                    debug!(topic, client_id, error = %e, "topic subscription already gone");
+                }
                 let broadcast = TopicSubscriptionBroadcast::unsubscribe(topic, client_id);
                 let msg = ClusterMessage::TopicSubscriptionBroadcast(broadcast);
-                let _ = ctrl.transport().broadcast(msg).await;
+                if let Err(e) = ctrl.transport().broadcast(msg).await {
+                    warn!(topic, error = %e, "failed to broadcast topic unsubscription");
+                }
             }
 
             let result = ctrl
@@ -912,14 +929,14 @@ fn local_publish_options(req: &LocalPublishRequest) -> mqtt5::PublishOptions {
     options
         .properties
         .correlation_data
-        .clone_from(&req.correlation_data);
+        .clone_from(&req.properties.correlation_data);
     options
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::cluster::{RetainedEchoes, RetainedStore, subscribe_test_client};
+    use crate::cluster::{PublishProperties, RetainedEchoes, RetainedStore, subscribe_test_client};
 
     fn retained_request(topic: &str, payload: &[u8]) -> LocalPublishRequest {
         LocalPublishRequest {
@@ -928,7 +945,7 @@ mod tests {
             qos: 1,
             kind: LocalPublishKind::Retained,
             user_properties: Vec::new(),
-            correlation_data: None,
+            properties: PublishProperties::default(),
             order_key: None,
             share_groups: None,
         }
@@ -941,7 +958,7 @@ mod tests {
             qos: 1,
             kind: LocalPublishKind::Routed,
             user_properties: Vec::new(),
-            correlation_data: None,
+            properties: PublishProperties::default(),
             order_key: None,
             share_groups: None,
         }
@@ -1048,21 +1065,24 @@ mod tests {
     }
 
     async fn start_broker_with_max_packet_size(max_packet_size: usize) -> String {
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
+        let storage = mqtt5::broker::config::StorageConfig {
+            backend: mqtt5::broker::config::StorageBackend::Memory,
+            ..Default::default()
+        };
         let config = mqtt5::broker::BrokerConfig::default()
-            .with_bind_address(std::net::SocketAddr::from(([127, 0, 0, 1], port)))
-            .with_max_packet_size(max_packet_size);
+            .with_bind_address(std::net::SocketAddr::from(([127, 0, 0, 1], 0)))
+            .with_max_packet_size(max_packet_size)
+            .with_storage(storage);
         let mut broker = mqtt5::broker::MqttBroker::with_config(config)
             .await
             .unwrap();
+        let address = broker
+            .local_addr()
+            .expect("the broker reports the address it bound");
         let mut ready = broker.ready_receiver();
         tokio::spawn(async move { broker.run().await });
         ready.changed().await.unwrap();
-        format!("127.0.0.1:{port}")
+        address.to_string()
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1075,7 +1095,9 @@ mod tests {
         let (tx, rx) = flume::bounded::<Vec<u8>>(1);
         client
             .subscribe("resp/t", move |message| {
-                let _ = tx.try_send(message.payload.clone());
+                if tx.try_send(message.payload.clone()).is_err() {
+                    tracing::debug!("reply channel already holds a reply");
+                }
             })
             .await
             .unwrap();
@@ -1093,7 +1115,7 @@ mod tests {
                 qos: 1,
                 kind: LocalPublishKind::Response,
                 user_properties: Vec::new(),
-                correlation_data: None,
+                properties: PublishProperties::default(),
                 order_key: None,
                 share_groups: None,
             },
@@ -1123,7 +1145,10 @@ mod tests {
             qos: 1,
             kind: LocalPublishKind::Plain,
             user_properties: vec![("k".to_string(), "v".to_string())],
-            correlation_data: Some(b"corr".to_vec()),
+            properties: PublishProperties {
+                correlation_data: Some(b"corr".to_vec()),
+                ..PublishProperties::default()
+            },
             order_key: None,
             share_groups: None,
         };

@@ -71,12 +71,15 @@ pub(crate) enum BenchAction {
         field_size: usize,
         #[arg(long, help = "Warmup operations before measuring")]
         warmup: Option<u64>,
-        #[arg(long, help = "Clean up test entity after benchmark")]
+        #[arg(
+            long,
+            help = "Delete the records left by the run after the benchmark (refused by --async, changefeed, unique and cascade)"
+        )]
         cleanup: bool,
         #[arg(
             long,
             default_value = "0",
-            help = "Seed records before benchmark (for get/update/delete ops)"
+            help = "Seed records before the benchmark; required for get, update and delete"
         )]
         seed: u64,
         #[arg(

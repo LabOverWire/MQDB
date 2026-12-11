@@ -498,7 +498,16 @@ mqdb dev test --all --base-port 33601
 
 `dev bench` benchmarks the broker on `--port` (default 1883) and starts an agent there first
 if nothing is listening on that port. Parent options (`--output`, `--baseline`, `--db`,
-`--port`) go before the subcommand:
+`--port`) go before the subcommand.
+
+The benchmark clients log in as `admin`/`admin`, so a broker already listening on `--port`
+must accept those credentials. An agent that `dev bench` starts runs with
+`--passwd <db>-passwd --admin-users admin`, where `<db>-passwd` sits beside `--db` and holds
+only `admin`/`admin`. `dev bench` refuses to start the agent when that file holds other users
+or another password, or when another mqdb process uses it; pass a different `--db` instead.
+The agent runs without the caller's `MQDB_*` environment. If the benchmark fails, `dev bench`
+stops the agent it started; after a successful run the agent keeps running and its PID is
+printed.
 
 ```bash
 # Pub/sub benchmark
@@ -511,6 +520,24 @@ mqdb dev bench db --operations 10000 --concurrency 4 --op mixed
 mqdb dev bench --output results.json --baseline baseline.json db
 ```
 
+`dev bench db --op` takes `insert`, `get`, `update`, `delete`, `list` or `mixed` (the default),
+in any case; any other value is refused before an agent starts, as are `--operations` and
+`--concurrency` below 1. `changefeed`, `unique` and `cascade` run only under `dev profile`,
+which hands them to `mqdb bench db`; there `get`, `update` and `delete` pass `--seed` so their
+records exist. Records go to the `dev_bench_entity` entity with client-provided ids. `get`,
+`update` and `delete` first create the records they touch, outside the timed run. `mixed`
+repeats insert, get, update, list, delete on a fresh record. An error reply or a reply missing
+after 5 s counts as an error; the result shows completed and failed operations and the first
+error. A run where no operation succeeds exits non-zero. `dev bench pubsub --qos` takes 0, 1
+or 2 for both publishes and subscriptions, and a `--size` under 8 bytes is refused before an
+agent starts, as is `--publishers 0`. A pub/sub run connects every publisher and subscriber,
+and subscribes the subscribers, before its timed window starts, so the duration and throughput
+cover only publishing; pub/sub baselines saved before this change included the publisher
+connect and a fixed 200 ms stop wait, so save them again before comparing. Publishers or
+subscribers that cannot connect or subscribe and failed publishes count as errors, with the
+first one shown; the run fails with `no publisher connected` when no publisher connected, and
+exits non-zero when nothing was published.
+
 > **Note:** `dev bench` uses higher defaults than standalone `bench`:
 > pub/sub defaults to 4 publishers/subscribers (vs 1), db defaults to 10000 operations
 > with concurrency 4 (vs 1000 operations, concurrency 1).
@@ -521,13 +548,16 @@ Profile the broker using `samply`, `flamegraph` or `sample`. Parent options (`--
 The profiled agent binds `--port` (default 1883), which must be free, and uses `--db`, which no
 other mqdb process may be using: `dev profile` refuses to start rather than stop another agent.
 It checks the port and the db again after the profiling build, just before it starts the agent.
+The profiling build goes to `$CARGO_TARGET_DIR/profiling` (or `target/profiling` when unset).
+The profiled agent and its benchmark use the same `admin`/`admin` login and `<db>-passwd`
+file as `dev bench`, with the same refusals.
 At the end it stops only what it started: with `samply` or `flamegraph` it sends SIGINT to the
 mqdb agent, found below the profiler or, if the profiler already exited, by its `--db`. If no
 agent is found, a signal cannot be delivered, or the profiler does not exit within 30 s, it kills
 the profiler's process tree and the agent and exits with an error instead of reporting a saved
 profile; with `sample` it kills the agent and benchmark it spawned. Like `dev clean`, `dev bench` and `dev profile` refuse to start an agent when any
 mqdb process on the machine has a relative `--db` or `--passwd` whose directory cannot be
-resolved, because they cannot tell whether it uses the same `--db`.
+resolved, because they cannot tell whether it uses the same `--db` or `<db>-passwd`.
 
 ```bash
 # Profile pub/sub with samply (default tool, 30s)
@@ -542,17 +572,20 @@ mqdb dev profile --output profile.svg pubsub
 
 ### Dev Baseline (Benchmark Comparison)
 
-Save and compare benchmark baselines:
+`dev baseline save` and `dev baseline compare` print the `dev bench` command that writes or
+compares a baseline file under `.claude/benchmarks/baselines`, with the scenario's options; they
+run no benchmark themselves and refuse a scenario `dev bench` would refuse, or a name with a
+path separator:
 
 ```bash
-# Save a baseline
+# Print the command that saves a baseline
 mqdb dev baseline save v1.0 pubsub
 mqdb dev baseline save v1.0 db
 
 # List saved baselines
 mqdb dev baseline list
 
-# Compare current performance against a baseline
+# Print the command that compares against a baseline
 mqdb dev baseline compare v1.0 pubsub
 mqdb dev baseline compare v1.0 db
 ```

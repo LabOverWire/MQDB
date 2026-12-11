@@ -5,7 +5,7 @@ use super::{AdminRequest, ClusteredAgent};
 use crate::cluster::{NUM_PARTITIONS, NodeId, PartitionId};
 use mqdb_agent::database::is_valid_backup_name;
 use mqdb_agent::response_limit::{ReplyKind, publish_reply};
-use mqdb_core::protocol::parse_admin_topic;
+use mqdb_core::protocol::{AdminOperation, parse_admin_topic};
 use mqdb_core::transport::{ErrorCode, Response};
 use mqtt5::broker::auth::ComprehensiveAuthProvider;
 use mqtt5::broker::{AclRule, Permission};
@@ -26,10 +26,22 @@ impl ClusteredAgent {
 
         let response = if req.topic == "$DB/_health" {
             self.build_health_response().await
-        } else if req.topic.ends_with("/status") {
+        } else if req.topic == "$SYS/mqdb/cluster/status" {
             self.build_status_response().await
-        } else if req.topic.ends_with("/rebalance") {
+        } else if req.topic == "$SYS/mqdb/cluster/rebalance" {
             self.handle_rebalance_request().await
+        } else if matches!(
+            parse_admin_topic(&req.topic),
+            Some(
+                AdminOperation::Subscribe
+                    | AdminOperation::Heartbeat { .. }
+                    | AdminOperation::Unsubscribe { .. }
+            )
+        ) {
+            Response::error(
+                ErrorCode::Forbidden,
+                "subscription endpoints not supported in cluster mode",
+            )
         } else if let Some(entity) = req.topic.strip_prefix("$DB/_admin/schema/") {
             if let Some(entity) = entity.strip_suffix("/set") {
                 self.handle_schema_set(entity, &req.payload).await
@@ -356,18 +368,83 @@ impl ClusteredAgent {
         }
     }
 
-    async fn set_null_schema_conflict(&self, entity: &str, field: &str) -> Option<String> {
+    async fn stored_schema(&self, entity: &str) -> Option<mqdb_core::schema::Schema> {
         let cluster_schema = self.controller.read().await.schema_get(entity)?;
-        let schema: mqdb_core::schema::Schema =
-            serde_json::from_slice(&cluster_schema.data).ok()?;
+        serde_json::from_slice(&cluster_schema.data).ok()
+    }
+
+    async fn missing_schema_field(
+        &self,
+        entity: &str,
+        field: &str,
+        context: &str,
+    ) -> Option<String> {
+        let schema = self.stored_schema(entity).await?;
+        if field == "id" || schema.fields.contains_key(field) {
+            return None;
+        }
+        Some(
+            mqdb_core::Error::SchemaViolation {
+                entity: entity.to_string(),
+                field: field.to_string(),
+                reason: format!("{context} field does not exist in schema"),
+            }
+            .to_string(),
+        )
+    }
+
+    async fn foreign_key_schema_conflict(
+        &self,
+        entity: &str,
+        field: &str,
+        target_entity: &str,
+        target_field: &str,
+        on_delete: crate::cluster::db::OnDeleteAction,
+    ) -> Option<String> {
+        if let Some(msg) = self
+            .missing_schema_field(entity, field, "foreign key")
+            .await
+        {
+            return Some(msg);
+        }
+        if let Some(msg) = self
+            .missing_schema_field(target_entity, target_field, "foreign key")
+            .await
+        {
+            return Some(msg);
+        }
+        if on_delete == crate::cluster::db::OnDeleteAction::SetNull {
+            return self.set_null_schema_conflict(entity, field).await;
+        }
+        None
+    }
+
+    async fn set_null_schema_conflict(&self, entity: &str, field: &str) -> Option<String> {
+        let schema = self.stored_schema(entity).await?;
         let field_def = schema.fields.get(field)?;
         if field_def.field_type == mqdb_core::schema::FieldType::Null {
             return None;
         }
-        Some(format!(
-            "on_delete=set_null requires a nullable (null-typed) field; '{field}' is typed {:?}",
-            field_def.field_type
-        ))
+        Some(
+            mqdb_core::Error::SchemaViolation {
+                entity: entity.to_string(),
+                field: field.to_string(),
+                reason: format!(
+                    "on_delete=set_null requires a nullable (null-typed) field; '{field}' is typed {:?}",
+                    field_def.field_type
+                ),
+            }
+            .to_string(),
+        )
+    }
+
+    async fn constraint_exists(&self, entity: &str, name: &str) -> bool {
+        self.controller
+            .read()
+            .await
+            .constraint_list(entity)
+            .iter()
+            .any(|constraint| constraint.name_str() == name)
     }
 
     fn constraint_too_large() -> Response {
@@ -436,6 +513,12 @@ impl ClusteredAgent {
                 else {
                     return Self::constraint_too_large();
                 };
+                if self.constraint_exists(entity, name).await {
+                    return Response::error(ErrorCode::Conflict, "constraint already exists");
+                }
+                if let Some(msg) = self.missing_schema_field(entity, field, "index").await {
+                    return Response::error(ErrorCode::BadRequest, msg);
+                }
                 let mut ctrl = self.controller.write().await;
                 Self::constraint_add_response(
                     ctrl.constraint_add(&constraint).await,
@@ -471,8 +554,15 @@ impl ClusteredAgent {
                     );
                 };
 
-                if on_delete == crate::cluster::db::OnDeleteAction::SetNull
-                    && let Some(msg) = self.set_null_schema_conflict(entity, field).await
+                if let Some(msg) = self
+                    .foreign_key_schema_conflict(
+                        entity,
+                        field,
+                        target_entity,
+                        target_field,
+                        on_delete,
+                    )
+                    .await
                 {
                     return Response::error(ErrorCode::BadRequest, msg);
                 }
@@ -958,7 +1048,132 @@ async fn handle_acl_assignment_list(
 
 #[cfg(test)]
 mod tests {
-    use serde_json::json;
+    use super::super::broker::subscribe_admin_topics;
+    use super::super::{AdminRequest, ClusterConfig, ClusteredAgent};
+    use serde_json::{Value, json};
+    use std::time::Duration;
+
+    async fn start_broker() -> String {
+        let storage = mqtt5::broker::config::StorageConfig {
+            backend: mqtt5::broker::config::StorageBackend::Memory,
+            ..Default::default()
+        };
+        let config = mqtt5::broker::BrokerConfig::default()
+            .with_bind_address(std::net::SocketAddr::from(([127, 0, 0, 1], 0)))
+            .with_storage(storage);
+        let mut broker = mqtt5::broker::MqttBroker::with_config(config)
+            .await
+            .unwrap();
+        let port = broker.local_addr().unwrap().port();
+        let mut ready = broker.ready_receiver();
+        tokio::spawn(async move { broker.run().await });
+        ready.changed().await.unwrap();
+        format!("127.0.0.1:{port}")
+    }
+
+    struct AdminHarness {
+        agent: ClusteredAgent,
+        admin_client: mqtt5::MqttClient,
+        requests: flume::Receiver<AdminRequest>,
+        requester: mqtt5::MqttClient,
+        replies: flume::Receiver<Vec<u8>>,
+    }
+
+    impl AdminHarness {
+        async fn stop(self) {
+            tokio::task::spawn_blocking(move || drop(self))
+                .await
+                .unwrap();
+        }
+
+        async fn start(data_dir: &std::path::Path) -> Self {
+            let address = start_broker().await;
+            let agent =
+                ClusteredAgent::new(ClusterConfig::new(1, data_dir.to_path_buf(), vec![])).unwrap();
+            let admin_client = mqtt5::MqttClient::new("mqdb-admin-1");
+            admin_client.connect(&address).await.unwrap();
+            let (tx, requests) = flume::bounded(4);
+            subscribe_admin_topics(&admin_client, &tx).await.unwrap();
+            let requester = mqtt5::MqttClient::new("requester");
+            requester.connect(&address).await.unwrap();
+            let (reply_tx, replies) = flume::bounded(4);
+            requester
+                .subscribe("resp/t", move |message| {
+                    if reply_tx.try_send(message.payload.clone()).is_err() {
+                        tracing::debug!("reply channel is full");
+                    }
+                })
+                .await
+                .unwrap();
+            Self {
+                agent,
+                admin_client,
+                requests,
+                requester,
+                replies,
+            }
+        }
+
+        async fn request(&self, topic: &str) -> Value {
+            let options = mqtt5::PublishOptions {
+                qos: mqtt5::QoS::AtLeastOnce,
+                properties: mqtt5::types::PublishProperties {
+                    response_topic: Some("resp/t".to_string()),
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            self.requester
+                .publish_with_options(topic, b"{}".to_vec(), options)
+                .await
+                .unwrap();
+            let request = tokio::time::timeout(Duration::from_secs(5), self.requests.recv_async())
+                .await
+                .unwrap_or_else(|_| panic!("the cluster admin client never received {topic}"))
+                .unwrap();
+            self.agent
+                .handle_admin_request(&self.admin_client, request)
+                .await;
+            let reply = tokio::time::timeout(Duration::from_secs(5), self.replies.recv_async())
+                .await
+                .unwrap_or_else(|_| panic!("no reply to {topic}"))
+                .unwrap();
+            serde_json::from_slice(&reply).unwrap()
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn subscription_requests_are_refused_with_a_reply_in_cluster_mode() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let harness = AdminHarness::start(data_dir.path()).await;
+        for topic in [
+            "$DB/_sub/subscribe",
+            "$DB/_sub/abc/heartbeat",
+            "$DB/_sub/abc/unsubscribe",
+        ] {
+            let reply = harness.request(topic).await;
+            assert_eq!(reply["status"], "error", "{topic}: {reply}");
+            assert_eq!(reply["code"], 403, "{topic}: {reply}");
+            assert_eq!(
+                reply["message"], "subscription endpoints not supported in cluster mode",
+                "{topic}: {reply}"
+            );
+        }
+        harness.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_admin_topic_ending_in_status_is_not_answered_with_the_cluster_status() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let harness = AdminHarness::start(data_dir.path()).await;
+        let reply = harness.request("$DB/_admin/consumer-groups/status").await;
+        assert_eq!(reply["code"], 404, "{reply}");
+        assert_eq!(
+            reply["message"], "consumer group not found: status",
+            "{reply}"
+        );
+        harness.stop().await;
+    }
 
     #[tokio::test]
     async fn a_role_with_a_malformed_rule_is_refused_and_not_created() {
@@ -991,6 +1206,232 @@ mod tests {
             mqdb_core::transport::Response::Error { code: 404, .. }
         ));
     }
+
+    struct ConstraintHarness {
+        agent: ClusteredAgent,
+    }
+
+    impl ConstraintHarness {
+        fn start(data_dir: &std::path::Path) -> Self {
+            let agent =
+                ClusteredAgent::new(ClusterConfig::new(1, data_dir.to_path_buf(), vec![])).unwrap();
+            Self { agent }
+        }
+
+        async fn set_schema(&self, entity: &str, fields: &Value) {
+            let schema = json!({"entity": entity, "fields": fields});
+            let reply = self
+                .agent
+                .handle_schema_set(entity, &serde_json::to_vec(&schema).unwrap())
+                .await;
+            assert!(
+                matches!(reply, mqdb_core::transport::Response::Ok { .. }),
+                "{reply:?}"
+            );
+        }
+
+        async fn add(&self, entity: &str, constraint: &Value) -> mqdb_core::transport::Response {
+            self.agent
+                .handle_constraint_add(entity, &serde_json::to_vec(constraint).unwrap())
+                .await
+        }
+
+        async fn names(&self, entity: &str) -> Vec<String> {
+            self.agent
+                .controller
+                .read()
+                .await
+                .constraint_list(entity)
+                .iter()
+                .map(|c| c.name_str().to_string())
+                .collect()
+        }
+
+        async fn stop(self) {
+            tokio::task::spawn_blocking(move || drop(self))
+                .await
+                .unwrap();
+        }
+    }
+
+    fn assert_refused(reply: &mqdb_core::transport::Response, message: &str) {
+        match reply {
+            mqdb_core::transport::Response::Error { code, message: got } => {
+                assert_eq!(*code, 400, "{got}");
+                assert_eq!(got, message);
+            }
+            mqdb_core::transport::Response::Ok { data } => {
+                panic!("expected a 400 refusal, got ok: {data}")
+            }
+        }
+    }
+
+    fn assert_ok(reply: &mqdb_core::transport::Response) {
+        assert!(
+            matches!(reply, mqdb_core::transport::Response::Ok { .. }),
+            "{reply:?}"
+        );
+    }
+
+    fn foreign_key(name: &str, field: &str, target: &str, target_field: &str) -> Value {
+        json!({
+            "type": "foreign_key",
+            "name": name,
+            "field": field,
+            "target_entity": target,
+            "target_field": target_field,
+        })
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_unique_constraint_on_a_field_missing_from_the_schema_is_refused_with_400() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let harness = ConstraintHarness::start(data_dir.path());
+        harness
+            .set_schema("items", &json!({"code": {"field_type": "String"}}))
+            .await;
+
+        let refused = harness
+            .add(
+                "items",
+                &json!({"type": "unique", "name": "uniq_absent", "fields": ["absent"]}),
+            )
+            .await;
+        assert_refused(
+            &refused,
+            "schema validation failed: items.absent - index field does not exist in schema",
+        );
+
+        let accepted = harness
+            .add(
+                "items",
+                &json!({"type": "unique", "name": "uniq_code", "fields": ["code"]}),
+            )
+            .await;
+        assert_ok(&accepted);
+        assert_eq!(harness.names("items").await, vec!["uniq_code".to_string()]);
+        harness.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_existing_unique_constraint_is_reported_before_a_missing_field() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let harness = ConstraintHarness::start(data_dir.path());
+        let unique = json!({"type": "unique", "name": "uniq_absent", "fields": ["absent"]});
+        assert_ok(&harness.add("items", &unique).await);
+        harness
+            .set_schema("items", &json!({"code": {"field_type": "String"}}))
+            .await;
+
+        match harness.add("items", &unique).await {
+            mqdb_core::transport::Response::Error { code, message } => {
+                assert_eq!(code, 409, "{message}");
+                assert_eq!(message, "constraint already exists");
+            }
+            mqdb_core::transport::Response::Ok { data } => {
+                panic!("expected a 409 conflict, got ok: {data}")
+            }
+        }
+        harness.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_set_null_foreign_key_on_a_typed_field_is_refused_as_a_schema_violation() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let harness = ConstraintHarness::start(data_dir.path());
+        harness
+            .set_schema("authors", &json!({"handle": {"field_type": "String"}}))
+            .await;
+        harness
+            .set_schema("posts", &json!({"author_id": {"field_type": "String"}}))
+            .await;
+
+        let mut fk = foreign_key("fk_author", "author_id", "authors", "id");
+        fk["on_delete"] = json!("set_null");
+        let refused = harness.add("posts", &fk).await;
+        assert_refused(
+            &refused,
+            "schema validation failed: posts.author_id - on_delete=set_null requires a nullable (null-typed) field; 'author_id' is typed String",
+        );
+        harness.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_foreign_key_on_a_field_missing_from_either_schema_is_refused_with_400() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let harness = ConstraintHarness::start(data_dir.path());
+        harness
+            .set_schema("posts", &json!({"author_id": {"field_type": "String"}}))
+            .await;
+        harness
+            .set_schema("authors", &json!({"handle": {"field_type": "String"}}))
+            .await;
+
+        let missing_source = harness
+            .add(
+                "posts",
+                &foreign_key("fk_absent", "absent", "authors", "id"),
+            )
+            .await;
+        assert_refused(
+            &missing_source,
+            "schema validation failed: posts.absent - foreign key field does not exist in schema",
+        );
+
+        let missing_target = harness
+            .add(
+                "posts",
+                &foreign_key("fk_target", "author_id", "authors", "absent"),
+            )
+            .await;
+        assert_refused(
+            &missing_target,
+            "schema validation failed: authors.absent - foreign key field does not exist in schema",
+        );
+
+        let by_id = harness
+            .add("posts", &foreign_key("fk_id", "author_id", "authors", "id"))
+            .await;
+        assert_ok(&by_id);
+        let by_handle = harness
+            .add(
+                "posts",
+                &foreign_key("fk_handle", "author_id", "authors", "handle"),
+            )
+            .await;
+        assert_ok(&by_handle);
+
+        let mut names = harness.names("posts").await;
+        names.sort();
+        assert_eq!(names, vec!["fk_handle".to_string(), "fk_id".to_string()]);
+        harness.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn constraints_on_entities_without_a_schema_are_accepted_on_any_field() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let harness = ConstraintHarness::start(data_dir.path());
+
+        let unique = harness
+            .add(
+                "items",
+                &json!({"type": "unique", "name": "uniq_any", "fields": ["anything"]}),
+            )
+            .await;
+        assert_ok(&unique);
+        let fk = harness
+            .add(
+                "posts",
+                &foreign_key("fk_any", "anything", "authors", "other"),
+            )
+            .await;
+        assert_ok(&fk);
+
+        assert_eq!(harness.names("items").await, vec!["uniq_any".to_string()]);
+        assert_eq!(harness.names("posts").await, vec!["fk_any".to_string()]);
+        harness.stop().await;
+    }
+
     #[test]
     fn a_constraint_the_node_cannot_store_answers_500() {
         let response = super::ClusteredAgent::constraint_add_response(

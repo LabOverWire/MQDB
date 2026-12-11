@@ -81,10 +81,12 @@ impl<T: ClusterTransport> NodeController<T> {
                 from = from.get(),
                 "not a replica for partition, rejecting write"
             );
-            ReplicationAck::not_replica(partition, self.node_id)
+            ReplicationAck::not_replica(partition, write.sequence, self.node_id)
         };
 
-        let _ = self.transport.send(from, ClusterMessage::Ack(ack)).await;
+        if let Err(error) = self.transport.send(from, ClusterMessage::Ack(ack)).await {
+            tracing::debug!(?partition, to = from.get(), %error, "replication ack not sent");
+        }
     }
 
     pub(crate) async fn handle_write_request(&mut self, from: NodeId, write: ReplicationWrite) {
@@ -375,10 +377,13 @@ impl<T: ClusterTransport> NodeController<T> {
         }
 
         for &replica in replicas {
-            let _ = self
+            if let Err(error) = self
                 .transport
                 .send(replica, ClusterMessage::Write(write_msg.clone()))
-                .await;
+                .await
+            {
+                tracing::debug!(to = replica.get(), %error, "replication write not sent");
+            }
         }
 
         Ok(sequence)

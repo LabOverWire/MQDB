@@ -3,44 +3,6 @@
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
-pub enum MessageType {
-    Heartbeat = 0,
-    DetailedHeartbeat = 1,
-    DeathNotice = 2,
-    ReplicationWrite = 10,
-    ReplicationAck = 11,
-    CatchupRequest = 12,
-    CatchupResponse = 13,
-    WriteRequest = 20,
-    ForwardedPublish = 30,
-    SnapshotRequest = 40,
-    SnapshotChunk = 41,
-    SnapshotComplete = 42,
-    QueryRequest = 50,
-    QueryResponse = 51,
-    BatchReadRequest = 52,
-    BatchReadResponse = 53,
-    JsonDbRequest = 54,
-    JsonDbResponse = 55,
-    UniqueReserveRequest = 80,
-    UniqueReserveResponse = 81,
-    UniqueCommitRequest = 82,
-    UniqueCommitResponse = 83,
-    UniqueReleaseRequest = 84,
-    UniqueReleaseResponse = 85,
-    UniqueReassertRequest = 86,
-    UniqueReplicate = 87,
-    UniqueReplicateAck = 88,
-    UniqueSealRequest = 89,
-    FkCheckRequest = 90,
-    FkCheckResponse = 91,
-    FkReverseLookupRequest = 92,
-    FkReverseLookupResponse = 93,
-    UniqueSealResponse = 94,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(u8)]
 pub enum Operation {
     Insert = 0,
     Update = 1,

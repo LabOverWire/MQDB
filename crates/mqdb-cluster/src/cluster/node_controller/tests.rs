@@ -278,6 +278,7 @@ async fn a_forwarded_publish_is_queued_for_delivery_not_republished_as_a_client(
             user_properties: vec![("x-origin-client-id".to_string(), "sensor-7".to_string())],
             order_key: Some("plant/temp/sensor-7".to_string()),
             share_groups: None,
+            properties: crate::cluster::PublishProperties::default(),
         })]
     );
 }
@@ -304,6 +305,7 @@ async fn a_forwarded_publish_from_the_message_processor_is_queued_for_delivery()
             user_properties: vec![("x-origin-client-id".to_string(), "sensor-7".to_string())],
             order_key: Some("plant/temp/sensor-7".to_string()),
             share_groups: None,
+            properties: crate::cluster::PublishProperties::default(),
         })]
     );
 }
@@ -3276,13 +3278,18 @@ mod partition_map;
 mod pending_update;
 mod primary_role_wait;
 mod promoted_transfer;
+mod refusal_ack;
 mod remote_fk_unique;
 mod replicate_write_store_failure;
 mod reply_correlation;
+mod retained_query;
+mod retained_query_load;
+mod retained_query_sweep;
 mod snapshot;
 mod snapshot_replace;
 mod stale_log;
 mod store_failure;
+mod topic_broadcast;
 mod unique_release;
 
 #[tokio::test]

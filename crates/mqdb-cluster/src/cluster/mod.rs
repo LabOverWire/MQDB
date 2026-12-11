@@ -95,8 +95,8 @@ pub use offset_store::{ConsumerOffset, OffsetStore, OffsetStoreError, offset_key
 pub use partition_storage::PartitionStorage;
 pub use protocol::{
     AckStatus, BatchReadRequest, BatchReadResponse, CatchupRequest, CatchupResponse, ForwardTarget,
-    ForwardedPublish, Heartbeat, JsonDbOp, JsonDbRequest, JsonDbResponse, MessageType, Operation,
-    QueryRequest, QueryResponse, QueryStatus, ReplicationAck, ReplicationWrite,
+    ForwardedPublish, Heartbeat, JsonDbOp, JsonDbRequest, JsonDbResponse, Operation,
+    PublishProperties, QueryRequest, QueryResponse, QueryStatus, ReplicationAck, ReplicationWrite,
     TopicSubscriptionBroadcast, UniqueCommitRequest, UniqueCommitResponse, UniqueReassertRequest,
     UniqueReleaseRequest, UniqueReleaseResponse, UniqueReplicateAck, UniqueReserveRequest,
     UniqueReserveResponse, UniqueReserveStatus, UniqueSealRequest, UniqueSealResponse,

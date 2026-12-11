@@ -149,12 +149,14 @@ fn replication_ack_statuses() {
     assert!(ok.is_ok());
     assert_eq!(ok.status(), Some(AckStatus::Ok));
 
-    let stale = ReplicationAck::stale_epoch(partition, epoch, node);
+    let stale = ReplicationAck::stale_epoch(partition, epoch, 7, node);
     assert!(!stale.is_ok());
     assert_eq!(stale.status(), Some(AckStatus::StaleEpoch));
+    assert_eq!(stale.sequence(), 7);
 
-    let not_replica = ReplicationAck::not_replica(partition, node);
+    let not_replica = ReplicationAck::not_replica(partition, 8, node);
     assert_eq!(not_replica.status(), Some(AckStatus::NotReplica));
+    assert_eq!(not_replica.sequence(), 8);
 
     let gap = ReplicationAck::sequence_gap(partition, epoch, 50, node);
     assert_eq!(gap.status(), Some(AckStatus::SequenceGap));
@@ -346,8 +348,8 @@ fn forwarded_publish_carries_its_assigned_share_groups() {
     let decoded = ForwardedPublish::from_bytes(&fwd.to_bytes()).unwrap();
 
     assert_eq!(
-        decoded.share_groups,
-        Some(vec!["g".to_string(), "h".to_string()])
+        decoded.share_groups(),
+        Some(&["g".to_string(), "h".to_string()][..])
     );
     assert_eq!(
         decoded.user_properties,
@@ -364,7 +366,7 @@ fn forwarded_publish_with_no_assigned_groups_is_told_to_serve_none() {
 
     let decoded = ForwardedPublish::from_bytes(&fwd.to_bytes()).unwrap();
 
-    assert_eq!(decoded.share_groups, Some(Vec::new()));
+    assert_eq!(decoded.share_groups(), Some(&[][..]));
 }
 
 #[test]
@@ -375,7 +377,7 @@ fn forwarded_publish_from_a_node_without_share_groups_serves_every_group() {
 
     let decoded = ForwardedPublish::from_bytes(&fwd.to_bytes()).unwrap();
 
-    assert_eq!(decoded.share_groups, None);
+    assert_eq!(decoded.share_groups(), None);
     assert_eq!(
         decoded.user_properties,
         vec![("trace".to_string(), "1".to_string())]
@@ -392,7 +394,7 @@ fn forwarded_publish_with_an_unreadable_share_trailer_still_decodes() {
 
     let decoded = ForwardedPublish::from_bytes(&bytes).unwrap();
 
-    assert_eq!(decoded.share_groups, None);
+    assert_eq!(decoded.share_groups(), None);
     assert_eq!(decoded.payload, b"m");
 }
 
@@ -422,6 +424,95 @@ fn forwarded_publish_with_more_targets_than_fit_keeps_its_properties() {
         decoded.user_properties,
         vec![("x-origin-client-id".to_string(), "editor-1".to_string())]
     );
+}
+
+#[test]
+fn forwarded_publish_carries_its_publish_properties() {
+    let origin = NodeId::validated(2).unwrap();
+    let properties = PublishProperties {
+        payload_format_indicator: Some(false),
+        message_expiry_interval: Some(120),
+        content_type: Some("text/x-will".to_string()),
+        response_topic: Some("replies/holder".to_string()),
+        correlation_data: Some(b"corr-1".to_vec()),
+    };
+    let fwd = ForwardedPublish::new(
+        origin,
+        "status/holder".to_string(),
+        1,
+        false,
+        b"gone".to_vec(),
+        vec![],
+    )
+    .with_user_properties(vec![("origin".to_string(), "will-test".to_string())])
+    .with_share(vec!["g".to_string()], properties.clone());
+
+    let decoded = ForwardedPublish::from_bytes(&fwd.to_bytes()).unwrap();
+
+    assert_eq!(decoded.properties(), Some(&properties));
+    assert_eq!(decoded.share_groups(), Some(&["g".to_string()][..]));
+    assert_eq!(
+        decoded.user_properties,
+        vec![("origin".to_string(), "will-test".to_string())]
+    );
+}
+
+#[test]
+fn forwarded_publish_with_truncated_publish_properties_keeps_its_share_groups() {
+    let origin = NodeId::validated(2).unwrap();
+    let fwd = ForwardedPublish::new(
+        origin,
+        "status/holder".to_string(),
+        1,
+        false,
+        b"gone".to_vec(),
+        vec![],
+    )
+    .with_share(
+        vec!["g".to_string()],
+        PublishProperties {
+            content_type: Some("text/x-will".to_string()),
+            ..PublishProperties::default()
+        },
+    );
+    let bytes = fwd.to_bytes();
+
+    let decoded = ForwardedPublish::from_bytes(&bytes[..bytes.len() - 3]).unwrap();
+
+    assert_eq!(decoded.properties(), Some(&PublishProperties::default()));
+    assert_eq!(decoded.share_groups(), Some(&["g".to_string()][..]));
+}
+
+#[test]
+fn publish_properties_follow_the_share_groups_a_node_on_main_reads() {
+    let origin = NodeId::validated(2).unwrap();
+    let plain = ForwardedPublish::new(
+        origin,
+        "status/holder".to_string(),
+        1,
+        false,
+        b"gone".to_vec(),
+        vec![ForwardTarget::new("watcher".to_string(), 1)],
+    )
+    .with_user_properties(vec![("origin".to_string(), "will-test".to_string())]);
+    let without_properties = plain
+        .clone()
+        .with_share_groups(vec!["g".to_string()])
+        .to_bytes();
+    let with_properties = plain
+        .with_share(
+            vec!["g".to_string()],
+            PublishProperties {
+                content_type: Some("text/x-will".to_string()),
+                ..PublishProperties::default()
+            },
+        )
+        .to_bytes();
+
+    assert!(with_properties.len() > without_properties.len());
+    assert!(with_properties.starts_with(&without_properties));
+    let read_by_main = ForwardedPublish::from_bytes(&without_properties).unwrap();
+    assert_eq!(read_by_main.share_groups(), Some(&["g".to_string()][..]));
 }
 
 #[test]

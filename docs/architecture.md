@@ -302,8 +302,19 @@ let schema = Schema::new("users")
 **1. Unique Constraints**
 - Prevent duplicate values across entities
 - Single-field: `email` must be unique
-- Composite: `(user_id, slug)` pair must be unique
-- Implementation: Validated via index prefix scans
+- Composite: `(user_id, slug)` pair must be unique; records sharing only one of the values are accepted
+- Implementation: Validated via index prefix scans (a composite holder must match every field), and
+  reserved atomically by one guard key per record per constraint. A single-field constraint keys its
+  guard `uniq/{entity}/{field}/{value}`; a composite constraint keys one guard for the whole tuple as
+  `uniqc/` + the length-prefixed entity + the SHA-256 of the length-prefixed entity, field names and
+  values, so the key stays a fixed size however large the values are and never collides with a
+  single-field guard or another constraint's guard. A record missing any of the fields reserves nothing
+- Databases written before composite guards held one guard per field for a composite constraint; the
+  first open replaces them with tuple guards and removes the per-field ones that no single-field
+  constraint uses (once, recorded under `meta/composite_unique_guards`). A record whose old guards are
+  ambiguous (two guards on one field, or a key that could belong to another constrained field) gets no
+  tuple guard; the index check still refuses its pair
+- Cluster mode accepts single-field unique constraints only (multi-field is refused with `400`)
 - Automatically creates indexes for performance
 
 **2. Not-Null Constraints**
@@ -1111,7 +1122,7 @@ Response via response_topic (MQTT 5.0)
 - `$DB/_admin/consumer-groups` - List consumer groups
 - `$DB/_admin/consumer-groups/{name}` - Show consumer group details
 
-**Subscription Management Topics:**
+**Subscription Management Topics (agent mode only; a cluster answers them with a 403 error):**
 - `$DB/_sub/subscribe` - Create subscription (supports shared subscriptions)
 - `$DB/_sub/{id}/heartbeat` - Send heartbeat for shared subscription
 - `$DB/_sub/{id}/unsubscribe` - Remove subscription

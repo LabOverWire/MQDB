@@ -18,6 +18,7 @@ use mqdb_agent::vault_backend::{
 };
 use mqdb_core::protocol::DbOp;
 use mqdb_core::transport::{Request, Response, VaultConstraintData};
+use mqdb_core::ttl::resolve_ttl_expiry;
 use mqdb_core::types::{OwnershipConfig, OwnershipDecision, owner_change_refusal};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -189,8 +190,11 @@ impl VaultBackend for VaultBackendImpl {
             let skip = build_vault_skip_fields(entity, ownership);
             match request {
                 Request::Create { entity: ent, data } => {
-                    let mut data = Database::resolve_ttl_expiry(data)
-                        .map_err(|e| VaultError::Internal(e.to_string()))?;
+                    let mut data =
+                        resolve_ttl_expiry(data, std::time::SystemTime::now()).map_err(|e| {
+                            tracing::error!(error = %e, "internal error in client request");
+                            VaultError::Internal("internal error".to_string())
+                        })?;
                     let id = ensure_id(&mut data);
                     let constraint_clone = data.clone();
                     vault_encrypt_fields(&crypto, &ent, &id, &mut data, &skip);

@@ -294,7 +294,9 @@ db.add_unique_constraint("posts".into(), vec!["user_id".into(), "slug".into()]).
 
 Unique enforcement is atomic and never oversells (two records sharing one unique value), even under
 concurrency and failover. In agent mode the reservation and record write are one compare-and-swap over
-an `expect_absent` guard key. In cluster mode the claim is epoch-fenced and quorum-durable: a reserve
+an `expect_absent` guard key; a composite constraint reserves one guard per record for the tuple of its
+values, so only the full tuple must be unique. Cluster mode accepts single-field unique constraints
+only; there the claim is epoch-fenced and quorum-durable: a reserve
 succeeds only once a majority of the value's quorum group holds it, a newly promoted primary seals the
 partition (promising its epoch at a majority and learning any reservation it missed) before serving,
 and a record-driven reconciler repairs claims lost to failover. The design is verified in TLA+
@@ -460,6 +462,8 @@ The check runs when a client subscribes and when a persistent session resumes. A
 | `$DB/_sub/subscribe` | Create subscription (supports shared subscriptions) |
 | `$DB/_sub/{id}/heartbeat` | Send heartbeat for shared subscription |
 | `$DB/_sub/{id}/unsubscribe` | Remove subscription |
+
+These topics are agent mode only. A cluster answers them with a 403 `subscription endpoints not supported in cluster mode` error.
 
 ### ACL Configuration
 

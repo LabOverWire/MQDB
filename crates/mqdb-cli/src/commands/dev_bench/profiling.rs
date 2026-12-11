@@ -6,8 +6,9 @@ use std::process::{Child, Command, ExitStatus};
 use std::time::{Duration, Instant};
 
 use super::helpers::{
-    agent_args, broker_listening, chrono_timestamp, kill_processes_below, mqdb_agents_below,
-    only_mqdb_binaries, signal_pids, wait_until_gone,
+    agent_args, bench_credentials, bench_passwd, broker_listening, chrono_timestamp,
+    kill_processes_below, mqdb_agents_below, only_mqdb_binaries, signal_pids, wait_until_gone,
+    without_mqdb_env,
 };
 use super::runners::build_bench_args;
 use crate::cli_types::DevBenchScenario;
@@ -42,6 +43,7 @@ impl ProfileTool {
 struct ProfileTarget<'a> {
     db: &'a str,
     port: u16,
+    passwd: String,
     output_path: PathBuf,
     bench_args: Vec<String>,
 }
@@ -53,26 +55,35 @@ pub(crate) fn cmd_dev_profile(
     let tool = ProfileTool::parse(run.tool)?;
     let port = run.port;
     refuse_busy_target(run.db, port)?;
+    let passwd = bench_passwd(run.db)?;
     std::fs::create_dir_all(run.db)?;
 
     let timestamp = chrono_timestamp();
-    let output_path = run.output.clone().unwrap_or_else(|| {
-        let dir = PathBuf::from(".claude/profiles");
-        let _ = std::fs::create_dir_all(&dir);
-        match tool {
-            ProfileTool::Flamegraph => dir.join(format!("profile_{timestamp}.svg")),
-            ProfileTool::Samply | ProfileTool::Sample => dir.join(format!("profile_{timestamp}")),
+    let output_path = match run.output.clone() {
+        Some(path) => path,
+        None => {
+            let dir = PathBuf::from(".claude/profiles");
+            std::fs::create_dir_all(&dir)
+                .map_err(|e| format!("create profile directory {}: {e}", dir.display()))?;
+            match tool {
+                ProfileTool::Flamegraph => dir.join(format!("profile_{timestamp}.svg")),
+                ProfileTool::Samply | ProfileTool::Sample => {
+                    dir.join(format!("profile_{timestamp}"))
+                }
+            }
         }
-    });
+    };
 
     println!("Profiling with {}...", run.tool);
     println!("Output will be saved to: {}", output_path.display());
 
     let mut bench_args = build_bench_args(scenario);
     bench_args.extend(["--broker".to_string(), format!("127.0.0.1:{port}")]);
+    bench_args.extend(bench_credentials());
     let target = ProfileTarget {
         db: run.db,
         port,
+        passwd,
         output_path,
         bench_args,
     };
@@ -109,9 +120,22 @@ fn build_profiling() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+fn profiling_dir(target_dir: Option<std::ffi::OsString>, cwd: &Path) -> PathBuf {
+    target_dir
+        .map_or_else(|| cwd.join("target"), |dir| cwd.join(dir))
+        .join("profiling")
+}
+
+fn current_profiling_dir() -> std::io::Result<PathBuf> {
+    Ok(profiling_dir(
+        std::env::var_os("CARGO_TARGET_DIR"),
+        &std::env::current_dir()?,
+    ))
+}
+
 fn build_profiling_binary() -> Result<PathBuf, Box<dyn std::error::Error>> {
     build_profiling()?;
-    let profiling_exe = std::env::current_dir()?.join("target/profiling/mqdb");
+    let profiling_exe = current_profiling_dir()?.join("mqdb");
     if !profiling_exe.is_file() {
         return Err(format!(
             "profiling build has no {}; run dev profile from the workspace root",
@@ -318,24 +342,26 @@ fn run_bench(profiling_exe: &Path, target: &ProfileTarget) -> Result<(), String>
 fn profile_with_samply(target: &ProfileTarget) -> Result<(), Box<dyn std::error::Error>> {
     let profiling_exe = build_profiling_binary()?;
     refuse_busy_target(target.db, target.port)?;
-    let symbol_dir = std::env::current_dir()?.join("target/profiling");
+    let symbol_dir = current_profiling_dir()?;
     println!("Starting agent under samply profiler...");
 
     let samply = Profiler {
-        child: Command::new("samply")
-            .args([
-                "record",
-                "--save-only",
-                "--unstable-presymbolicate",
-                "--symbol-dir",
-            ])
-            .arg(&symbol_dir)
-            .arg("-o")
-            .arg(&target.output_path)
-            .arg("--")
-            .arg(&profiling_exe)
-            .args(agent_args(target.db, target.port))
-            .spawn()?,
+        child: without_mqdb_env(
+            Command::new("samply")
+                .args([
+                    "record",
+                    "--save-only",
+                    "--unstable-presymbolicate",
+                    "--symbol-dir",
+                ])
+                .arg(&symbol_dir)
+                .arg("-o")
+                .arg(&target.output_path)
+                .arg("--")
+                .arg(&profiling_exe)
+                .args(agent_args(target.db, target.port, &target.passwd)),
+        )
+        .spawn()?,
         name: "Samply",
         db: target.db.to_string(),
         stopped: false,
@@ -358,12 +384,14 @@ fn profile_with_flamegraph(target: &ProfileTarget) -> Result<(), Box<dyn std::er
     println!("Starting agent under flamegraph profiler...\n");
 
     let flamegraph = Profiler {
-        child: Command::new("cargo")
-            .args(["flamegraph", "--profile=profiling", "-o"])
-            .arg(&target.output_path)
-            .arg("--")
-            .args(agent_args(target.db, target.port))
-            .spawn()?,
+        child: without_mqdb_env(
+            Command::new("cargo")
+                .args(["flamegraph", "--profile=profiling", "-o"])
+                .arg(&target.output_path)
+                .arg("--")
+                .args(agent_args(target.db, target.port, &target.passwd)),
+        )
+        .spawn()?,
         name: "Flamegraph",
         db: target.db.to_string(),
         stopped: false,
@@ -386,11 +414,14 @@ fn profile_with_sample(
 
     println!("Starting agent...");
     let agent = OwnedChild {
-        child: Command::new(&profiling_exe)
-            .args(agent_args(target.db, target.port))
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()?,
+        child: without_mqdb_env(Command::new(&profiling_exe).args(agent_args(
+            target.db,
+            target.port,
+            &target.passwd,
+        )))
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()?,
         name: "agent",
     };
 
@@ -673,5 +704,28 @@ mod profile_analysis {
             "\n================================================================================"
         );
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::profiling_dir;
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn the_profiling_binary_is_looked_up_in_the_cargo_target_dir() {
+        let cwd = Path::new("/work/mqdb");
+        assert_eq!(
+            profiling_dir(None, cwd),
+            PathBuf::from("/work/mqdb/target/profiling")
+        );
+        assert_eq!(
+            profiling_dir(Some("/builds/mqdb".into()), cwd),
+            PathBuf::from("/builds/mqdb/profiling")
+        );
+        assert_eq!(
+            profiling_dir(Some("out".into()), cwd),
+            PathBuf::from("/work/mqdb/out/profiling")
+        );
     }
 }

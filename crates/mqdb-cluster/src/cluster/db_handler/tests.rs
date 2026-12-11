@@ -43,7 +43,7 @@ type PresenceHarness = (
 pub(crate) struct MockTransport {
     node_id: NodeId,
     inbox: Arc<Mutex<VecDeque<InboundMessage>>>,
-    outbox: Arc<Mutex<Vec<(NodeId, ClusterMessage)>>>,
+    pub(crate) outbox: Arc<Mutex<Vec<(NodeId, ClusterMessage)>>>,
     retained_publishes: RetainedPublishes,
     retained_refreshes: RetainedRefreshes,
     pub(crate) local_responses: LocalResponses,
@@ -3815,7 +3815,7 @@ async fn a_forwarded_publish_reaches_local_subscribers_without_being_forwarded_a
             qos: 1,
             kind: crate::cluster::LocalPublishKind::Routed,
             user_properties: Vec::new(),
-            correlation_data: None,
+            properties: crate::cluster::PublishProperties::default(),
             order_key: None,
             share_groups: None,
         })

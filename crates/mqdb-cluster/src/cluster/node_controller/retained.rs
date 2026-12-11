@@ -4,14 +4,31 @@
 use super::super::PartitionId;
 use super::super::entity;
 use super::super::protocol::{QueryRequest, QueryResponse, ReplicationWrite};
-use super::super::query_coordinator::QueryCoordinator;
 use super::super::retained_store::RetainedMessage;
 use super::super::transport::{ClusterMessage, ClusterTransport};
-use super::NodeController;
+use super::{NodeController, RETAINED_QUERY_TIMEOUT_MS};
 use bebytes::BeBytes;
 use tokio::sync::oneshot;
 
+pub(crate) struct PendingRetainedQuery {
+    sender: oneshot::Sender<Vec<RetainedMessage>>,
+}
+
 impl<T: ClusterTransport> NodeController<T> {
+    fn register_retained_query(&mut self) -> (u64, oneshot::Receiver<Vec<RetainedMessage>>) {
+        let query_id = self.next_retained_query_id;
+        self.next_retained_query_id += 1;
+        let (sender, receiver) = oneshot::channel();
+        self.pending_retained_queries
+            .insert(query_id, PendingRetainedQuery { sender });
+        (query_id, receiver)
+    }
+
+    pub fn sweep_retained_queries(&mut self) {
+        self.pending_retained_queries
+            .retain(|_, query| !query.sender.is_closed());
+    }
+
     #[must_use]
     pub fn query_local_retained_exact(&self, topic: &str) -> Option<RetainedMessage> {
         self.stores.retained.get(topic)
@@ -20,52 +37,6 @@ impl<T: ClusterTransport> NodeController<T> {
     #[must_use]
     pub fn query_local_retained_pattern(&self, pattern: &str) -> Vec<RetainedMessage> {
         self.stores.retained.query_matching_pattern(pattern)
-    }
-
-    pub fn start_retained_query(
-        &mut self,
-        topic_filter: &str,
-        timeout_ms: u32,
-        now: u64,
-    ) -> (u64, Vec<(PartitionId, QueryRequest)>) {
-        let is_wildcard = topic_filter.contains('+') || topic_filter.contains('#');
-
-        let partitions = if is_wildcard {
-            QueryCoordinator::all_partitions()
-        } else {
-            vec![super::topic_partition(topic_filter)]
-        };
-
-        let filter = if is_wildcard {
-            None
-        } else {
-            Some(format!("topic={topic_filter}"))
-        };
-
-        let query_params = super::super::query_coordinator::ScatterQueryParams {
-            entity: "retained",
-            filter: filter.as_deref(),
-            limit: 1000,
-            cursor: None,
-            timeout_ms: Some(timeout_ms),
-        };
-        let (query_id, requests) =
-            self.query_coordinator
-                .start_query(&query_params, partitions.clone(), now);
-
-        let requests_with_partitions: Vec<_> = partitions.into_iter().zip(requests).collect();
-
-        (query_id, requests_with_partitions)
-    }
-
-    pub async fn send_retained_query(&self, partition: PartitionId, request: QueryRequest) {
-        if let Some(primary) = self.partition_map.primary(partition) {
-            if primary == self.node_id {
-                return;
-            }
-            let msg = ClusterMessage::QueryRequest { partition, request };
-            let _ = self.transport.send(primary, msg).await;
-        }
     }
 
     #[must_use]
@@ -84,18 +55,16 @@ impl<T: ClusterTransport> NodeController<T> {
             return None;
         }
 
-        let query_id = self.current_time;
+        self.sweep_retained_queries();
+        let (query_id, rx) = self.register_retained_query();
         let request = QueryRequest::new(
             query_id,
-            5000,
+            RETAINED_QUERY_TIMEOUT_MS,
             entity::RETAINED.to_string(),
             Some(format!("topic={topic}")),
             10,
             None,
         );
-
-        let (tx, rx) = oneshot::channel();
-        self.pending_retained_queries.insert(query_id, tx);
 
         let msg = ClusterMessage::QueryRequest { partition, request };
         if self.transport.send(primary, msg).await.is_err() {
@@ -121,6 +90,7 @@ impl<T: ClusterTransport> NodeController<T> {
         let mut receivers = Vec::new();
         let filter = format!("pattern={pattern}");
         let mut queried_nodes = std::collections::HashSet::new();
+        self.sweep_retained_queries();
 
         for partition in PartitionId::all() {
             let Some(primary) = self.partition_map.primary(partition) else {
@@ -130,19 +100,15 @@ impl<T: ClusterTransport> NodeController<T> {
                 continue;
             }
 
-            self.current_time += 1;
-            let query_id = self.current_time;
+            let (query_id, rx) = self.register_retained_query();
             let request = QueryRequest::new(
                 query_id,
-                5000,
+                RETAINED_QUERY_TIMEOUT_MS,
                 entity::RETAINED.to_string(),
                 Some(filter.clone()),
                 10000,
                 None,
             );
-
-            let (tx, rx) = oneshot::channel();
-            self.pending_retained_queries.insert(query_id, tx);
 
             let msg = ClusterMessage::QueryRequest { partition, request };
             if self.transport.send(primary, msg).await.is_err() {
@@ -163,8 +129,10 @@ impl<T: ClusterTransport> NodeController<T> {
     }
 
     pub fn complete_retained_query(&mut self, query_id: u64, results: Vec<RetainedMessage>) {
-        if let Some(sender) = self.pending_retained_queries.remove(&query_id) {
-            let _ = sender.send(results);
+        if let Some(query) = self.pending_retained_queries.remove(&query_id)
+            && query.sender.send(results).is_err()
+        {
+            tracing::debug!(query_id, "retained query answered after its caller gave up");
         }
     }
 
