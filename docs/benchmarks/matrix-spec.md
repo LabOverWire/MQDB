@@ -196,7 +196,7 @@ mqdb bench db --broker 127.0.0.1:$PORT --op update --async --duration 60 --seed 
 
 **Async Delete (DD-1 through DD-10):**
 ```bash
-mqdb bench db --broker 127.0.0.1:$PORT --op delete --async --duration 60 --seed 10000 --cleanup
+mqdb bench db --broker 127.0.0.1:$PORT --op delete --async --duration 60 --seed 10000
 ```
 
 **~~Async List (DL-1 through DL-10):~~ EXCLUDED**
@@ -305,6 +305,7 @@ Results should be recorded with:
 - Duration
 - Published count (async only)
 - Successful count (async only)
+- Unanswered count and first error (async only)
 - Timeout/errors if any
 - Saturation point (async only)
 

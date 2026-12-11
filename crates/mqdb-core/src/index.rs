@@ -4,6 +4,7 @@
 use crate::entity::Entity;
 use crate::error::Result;
 use crate::keys;
+use crate::query::{IndexKeyIds, index_key_ids, nests_under};
 use crate::storage::{BatchWriter, Storage};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -15,7 +16,7 @@ pub struct IndexDefinition {
 }
 
 impl IndexDefinition {
-    #[allow(clippy::must_use_candidate)]
+    #[must_use]
     pub fn new(entity: String, fields: Vec<String>) -> Self {
         Self { entity, fields }
     }
@@ -26,7 +27,7 @@ pub struct IndexManager {
 }
 
 impl IndexManager {
-    #[allow(clippy::must_use_candidate)]
+    #[must_use]
     pub fn new() -> Self {
         Self {
             indexes: HashMap::new(),
@@ -53,7 +54,7 @@ impl IndexManager {
         }
     }
 
-    #[allow(clippy::must_use_candidate)]
+    #[must_use]
     pub fn get_indexed_fields(&self, entity: &str) -> Option<&Vec<String>> {
         self.indexes.get(entity).map(|idx| &idx.fields)
     }
@@ -121,13 +122,44 @@ impl IndexManager {
         field: &str,
         value: &[u8],
     ) -> Result<Vec<String>> {
-        let prefix = keys::encode_index_prefix(entity, field, Some(value));
-        let items = storage.prefix_scan(&prefix)?;
-
-        Ok(Self::extract_ids_from_keys(&items))
+        let indexed_fields = self
+            .get_indexed_fields(entity)
+            .map_or(&[][..], Vec::as_slice);
+        Self::ids_for_value(storage, entity, field, value, indexed_fields)
     }
 
-    #[allow(clippy::must_use_candidate)]
+    /// # Errors
+    /// Returns an error if the storage scan or a record read fails.
+    pub fn ids_for_value(
+        storage: &Storage,
+        entity: &str,
+        field: &str,
+        value: &[u8],
+        indexed_fields: &[String],
+    ) -> Result<Vec<String>> {
+        let field_prefix = Self::field_prefix(entity, field);
+        let mut prefix = field_prefix.clone();
+        prefix.extend_from_slice(value);
+        prefix.push(keys::SEPARATOR);
+        let items = storage.prefix_scan(&prefix)?;
+        Self::resolve_ids(
+            storage,
+            entity,
+            field,
+            &field_prefix,
+            Some(value),
+            Self::has_nested_field(field, indexed_fields),
+            &items,
+        )
+    }
+
+    fn has_nested_field(field: &str, indexed_fields: &[String]) -> bool {
+        indexed_fields
+            .iter()
+            .any(|other| nests_under(field, other) || nests_under(other, field))
+    }
+
+    #[must_use]
     pub fn is_field_indexed(&self, entity: &str, field: &str) -> bool {
         self.indexes
             .get(entity)
@@ -167,7 +199,7 @@ impl IndexManager {
         let prefix = b"meta/index/";
         let items = storage.prefix_scan(prefix)?;
 
-        for (_key, value) in items {
+        for (_, value) in items {
             let definition: IndexDefinition = serde_json::from_slice(&value)?;
             self.indexes.insert(definition.entity.clone(), definition);
         }
@@ -218,19 +250,72 @@ impl IndexManager {
         };
 
         let items = storage.range_scan(&start, &end)?;
-        Ok(Self::extract_ids_from_keys(&items))
+        let indexed_fields = self
+            .get_indexed_fields(entity)
+            .map_or(&[][..], Vec::as_slice);
+        Self::resolve_ids(
+            storage,
+            entity,
+            field,
+            &Self::field_prefix(entity, field),
+            None,
+            Self::has_nested_field(field, indexed_fields),
+            &items,
+        )
     }
 
-    fn extract_ids_from_keys(items: &[(Vec<u8>, Vec<u8>)]) -> Vec<String> {
+    fn field_prefix(entity: &str, field: &str) -> Vec<u8> {
+        let mut prefix = keys::encode_index_prefix(entity, field, None);
+        prefix.push(keys::SEPARATOR);
+        prefix
+    }
+
+    fn resolve_ids(
+        storage: &Storage,
+        entity: &str,
+        field: &str,
+        field_prefix: &[u8],
+        value: Option<&[u8]>,
+        verify_each: bool,
+        items: &[(Vec<u8>, Vec<u8>)],
+    ) -> Result<Vec<String>> {
         let mut ids = Vec::new();
         for (key, _) in items {
-            if let Some(id_start) = key.iter().rposition(|&b| b == b'/')
-                && let Ok(id) = String::from_utf8(key[id_start + 1..].to_vec())
-            {
-                ids.push(id);
+            let candidates = match index_key_ids(key, field_prefix, value) {
+                Some(IndexKeyIds::Exact(id)) if !verify_each => {
+                    ids.push(id);
+                    continue;
+                }
+                Some(IndexKeyIds::Exact(id)) => vec![id],
+                Some(IndexKeyIds::Ambiguous(candidates)) => candidates,
+                None => continue,
+            };
+            for id in candidates {
+                if Self::record_holds_key(storage, entity, field, &id, key)? {
+                    ids.push(id);
+                }
             }
         }
-        ids
+        Ok(ids)
+    }
+
+    /// # Errors
+    /// Returns an error if the record read or its deserialization fails.
+    pub fn record_holds_key(
+        storage: &Storage,
+        entity: &str,
+        field: &str,
+        id: &str,
+        key: &[u8],
+    ) -> Result<bool> {
+        let Some(data) = storage.get(&keys::encode_data_key(entity, id))? else {
+            return Ok(false);
+        };
+        let record = Entity::deserialize(entity.to_string(), id.to_string(), &data)?;
+        Ok(record
+            .extract_index_values(&[field.to_string()])
+            .iter()
+            .any(|(indexed, value)| keys::encode_index_key(entity, indexed, value, id) == key))
     }
 }
 
@@ -355,6 +440,191 @@ mod tests {
             &vec!["email".to_string(), "username".to_string()],
             "restart must reload every indexed field, not just the last"
         );
+    }
+
+    fn store_tagged(records: &[(&str, serde_json::Value)]) -> (Storage, IndexManager) {
+        let storage = Storage::memory();
+        let mut mgr = IndexManager::new();
+        mgr.add_index(IndexDefinition::new("items".into(), vec!["tag".into()]));
+        for (id, tag) in records {
+            let entity = Entity::new("items".into(), (*id).into(), json!({ "tag": tag }));
+            let mut batch = storage.batch();
+            batch.insert(entity.key(), entity.serialize().unwrap());
+            mgr.update_indexes(&mut batch, &entity, None);
+            batch.commit().unwrap();
+        }
+        (storage, mgr)
+    }
+
+    fn sorted(mut ids: Vec<String>) -> Vec<String> {
+        ids.sort();
+        ids
+    }
+
+    #[test]
+    fn field_lookup_keeps_a_slash_in_the_id() {
+        let (storage, mgr) =
+            store_tagged(&[("a/b", json!("x")), ("b", json!("x")), ("c", json!("x"))]);
+        let ids = mgr.lookup_by_field(&storage, "items", "tag", b"x").unwrap();
+        assert_eq!(sorted(ids), vec!["a/b", "b", "c"]);
+    }
+
+    #[test]
+    fn field_lookup_skips_values_that_only_share_a_prefix() {
+        let (storage, mgr) =
+            store_tagged(&[("a/b", json!("x")), ("b", json!("x2")), ("c", json!("x"))]);
+        let ids = mgr.lookup_by_field(&storage, "items", "tag", b"x").unwrap();
+        assert_eq!(sorted(ids), vec!["a/b", "c"]);
+    }
+
+    #[test]
+    fn field_lookup_tells_a_slash_in_the_value_from_a_slash_in_the_id() {
+        let (storage, mgr) =
+            store_tagged(&[("z", json!("x/y")), ("y/z", json!("x")), ("w", json!("x"))]);
+        assert_eq!(
+            sorted(mgr.lookup_by_field(&storage, "items", "tag", b"x").unwrap()),
+            vec!["w", "y/z"]
+        );
+        assert_eq!(
+            mgr.lookup_by_field(&storage, "items", "tag", b"x/y")
+                .unwrap(),
+            vec!["z"]
+        );
+    }
+
+    struct CountingBackend {
+        inner: crate::storage::MemoryBackend,
+        gets: std::sync::atomic::AtomicUsize,
+    }
+
+    impl crate::storage::StorageBackend for CountingBackend {
+        fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+            self.gets.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.get(key)
+        }
+        fn insert(&self, key: &[u8], value: &[u8]) -> Result<()> {
+            self.inner.insert(key, value)
+        }
+        fn remove(&self, key: &[u8]) -> Result<()> {
+            self.inner.remove(key)
+        }
+        fn prefix_scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+            self.inner.prefix_scan(prefix)
+        }
+        fn prefix_count(&self, prefix: &[u8]) -> Result<usize> {
+            self.inner.prefix_count(prefix)
+        }
+        fn prefix_scan_keys(&self, prefix: &[u8]) -> Result<Vec<Vec<u8>>> {
+            self.inner.prefix_scan_keys(prefix)
+        }
+        fn prefix_scan_batch(
+            &self,
+            prefix: &[u8],
+            batch_size: usize,
+            after_key: Option<&[u8]>,
+        ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+            self.inner.prefix_scan_batch(prefix, batch_size, after_key)
+        }
+        fn range_scan(&self, start: &[u8], end: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+            self.inner.range_scan(start, end)
+        }
+        fn batch(&self) -> Box<dyn crate::storage::BatchOperations> {
+            self.inner.batch()
+        }
+        fn flush(&self) -> Result<()> {
+            self.inner.flush()
+        }
+    }
+
+    #[test]
+    fn field_lookup_reads_no_record_for_a_slashed_value_with_a_plain_id() {
+        let backend = std::sync::Arc::new(CountingBackend {
+            inner: crate::storage::MemoryBackend::new(),
+            gets: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let storage = Storage::with_backend(backend.clone());
+        let mut mgr = IndexManager::new();
+        mgr.add_index(IndexDefinition::new("items".into(), vec!["mime".into()]));
+        for id in ["r1", "r2", "r3/s"] {
+            let entity = Entity::new("items".into(), id.into(), json!({ "mime": "text/plain" }));
+            let mut batch = storage.batch();
+            batch.insert(entity.key(), entity.serialize().unwrap());
+            mgr.update_indexes(&mut batch, &entity, None);
+            batch.commit().unwrap();
+        }
+        let value = keys::encode_value_for_index(&json!("text/plain")).unwrap();
+        backend.gets.store(0, std::sync::atomic::Ordering::SeqCst);
+
+        let ids = mgr
+            .lookup_by_field(&storage, "items", "mime", &value)
+            .unwrap();
+
+        assert_eq!(sorted(ids), vec!["r1", "r2", "r3/s"]);
+        assert_eq!(
+            backend.gets.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "only the id with a slash needs its record read"
+        );
+    }
+
+    #[test]
+    fn field_lookup_skips_a_key_of_a_field_nested_under_it() {
+        let storage = Storage::memory();
+        let mut mgr = IndexManager::new();
+        mgr.add_index(IndexDefinition::new(
+            "items".into(),
+            vec!["f".into(), "f/x".into()],
+        ));
+        for (id, data) in [
+            ("b", json!({ "f/x": "v", "f": "other" })),
+            ("c", json!({ "f": "x/v" })),
+        ] {
+            let entity = Entity::new("items".into(), id.into(), data);
+            let mut batch = storage.batch();
+            batch.insert(entity.key(), entity.serialize().unwrap());
+            mgr.update_indexes(&mut batch, &entity, None);
+            batch.commit().unwrap();
+        }
+        let value = keys::encode_value_for_index(&json!("x/v")).unwrap();
+
+        let ids = mgr.lookup_by_field(&storage, "items", "f", &value).unwrap();
+
+        assert_eq!(ids, vec!["c"]);
+    }
+
+    #[test]
+    fn field_lookup_skips_a_key_of_the_field_it_nests_under() {
+        let storage = Storage::memory();
+        let mut mgr = IndexManager::new();
+        mgr.add_index(IndexDefinition::new(
+            "items".into(),
+            vec!["f".into(), "f/x".into()],
+        ));
+        for (id, data) in [("b", json!({ "f": "x/v" })), ("c", json!({ "f/x": "v" }))] {
+            let entity = Entity::new("items".into(), id.into(), data);
+            let mut batch = storage.batch();
+            batch.insert(entity.key(), entity.serialize().unwrap());
+            mgr.update_indexes(&mut batch, &entity, None);
+            batch.commit().unwrap();
+        }
+        let value = keys::encode_value_for_index(&json!("v")).unwrap();
+
+        let ids = mgr
+            .lookup_by_field(&storage, "items", "f/x", &value)
+            .unwrap();
+
+        assert_eq!(ids, vec!["c"]);
+    }
+
+    #[test]
+    fn range_lookup_keeps_a_slash_in_the_id() {
+        let (storage, mgr) =
+            store_tagged(&[("a/b", json!(47)), ("b", json!(48)), ("c/d/e", json!(5))]);
+        let lower = keys::encode_value_for_index(&json!(0)).unwrap();
+        let ids = mgr
+            .lookup_by_range(&storage, "items", "tag", Some((&lower, true)), None)
+            .unwrap();
+        assert_eq!(sorted(ids), vec!["a/b", "b", "c/d/e"]);
     }
 
     fn setup_indexed_entities(ages: &[i64]) -> (Storage, IndexManager) {

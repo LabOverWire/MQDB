@@ -3,6 +3,7 @@
 
 use super::Database;
 use super::query::RowScope;
+use mqdb_core::constraint::StagedGuards;
 use mqdb_core::entity::Entity;
 use mqdb_core::error::{Error, Result};
 use mqdb_core::events::ChangeEvent;
@@ -19,20 +20,7 @@ use mqdb_core::types::{
 
 const MAX_WRITE_ATTEMPTS: u32 = 32;
 
-fn map_unique_guard_conflict(err: Error) -> Error {
-    if let Error::AbsentPreconditionViolated(ref key) = err
-        && let Some((entity, field, value_bytes)) = keys::decode_unique_guard_key(key)
-    {
-        return Error::UniqueViolation {
-            entity,
-            field,
-            value: String::from_utf8_lossy(&value_bytes).to_string(),
-        };
-    }
-    err
-}
-
-fn map_create_conflict(err: Error, entity: &Entity) -> Error {
+fn map_create_conflict(err: Error, entity: &Entity, guards: StagedGuards) -> Error {
     match err {
         Error::AbsentPreconditionViolated(ref key) if *key == entity.key() => {
             Error::AlreadyExists {
@@ -40,7 +28,7 @@ fn map_create_conflict(err: Error, entity: &Entity) -> Error {
                 id: entity.id.clone(),
             }
         }
-        other => map_unique_guard_conflict(other),
+        other => guards.conflict(other),
     }
 }
 
@@ -155,6 +143,15 @@ impl Database {
             .await
     }
 
+    async fn indexed_fields(&self, entity_name: &str) -> Vec<String> {
+        self.index_manager
+            .read()
+            .await
+            .get_indexed_fields(entity_name)
+            .cloned()
+            .unwrap_or_default()
+    }
+
     async fn insert_new_record(
         &self,
         entity_name: String,
@@ -207,8 +204,14 @@ impl Database {
             batch.expect_absent(entity.key());
         }
 
+        let indexed_fields = self.indexed_fields(&entity_name).await;
         let constraint_manager = self.constraint_manager.read().await;
-        constraint_manager.validate_create(&constraint_entity, &mut batch, &self.storage)?;
+        let guards = constraint_manager.validate_create(
+            &constraint_entity,
+            &indexed_fields,
+            &mut batch,
+            &self.storage,
+        )?;
         drop(constraint_manager);
 
         batch.insert(entity.key(), entity.serialize()?);
@@ -228,7 +231,7 @@ impl Database {
 
         batch
             .commit()
-            .map_err(|err| map_create_conflict(err, &entity))?;
+            .map_err(|err| map_create_conflict(err, &entity, guards))?;
 
         self.dispatcher.dispatch(event).await?;
         self.outbox.mark_delivered(&operation_id)?;
@@ -422,10 +425,12 @@ impl Database {
 
         let mut batch = self.storage.batch();
 
+        let indexed_fields = self.indexed_fields(entity_name).await;
         let constraint_manager = self.constraint_manager.read().await;
-        constraint_manager.validate_update(
+        let guards = constraint_manager.validate_update(
             &constraint_new,
             &constraint_old,
+            &indexed_fields,
             &mut batch,
             &self.storage,
         )?;
@@ -452,7 +457,7 @@ impl Database {
         let operation_id = uuid::Uuid::new_v4().to_string();
         self.outbox.enqueue_event(&mut batch, &operation_id, &event);
 
-        batch.commit().map_err(map_unique_guard_conflict)?;
+        batch.commit().map_err(|err| guards.conflict(err))?;
 
         self.dispatcher.dispatch(event).await?;
         self.outbox.mark_delivered(&operation_id)?;
@@ -606,15 +611,11 @@ impl Database {
 
                         let old_entity = entity.clone();
 
-                        if let Some(old_val) = old_entity.get_field(&set_null_op.field) {
-                            let value_bytes = mqdb_core::keys::encode_value_for_index(old_val)?;
-                            let guard = keys::encode_unique_guard_key(
-                                &set_null_op.entity,
-                                &set_null_op.field,
-                                &value_bytes,
-                            );
-                            batch.remove(guard);
-                        }
+                        constraint_manager.release_unique_guards_on_field(
+                            &old_entity,
+                            &set_null_op.field,
+                            &mut batch,
+                        )?;
 
                         if let Some(obj) = entity.data.as_object_mut() {
                             obj.insert(set_null_op.field.clone(), serde_json::Value::Null);
@@ -990,7 +991,7 @@ mod concurrency_tests {
     async fn a_schema_change_queued_during_create_cannot_assign_the_reserved_id() {
         use mqdb_core::schema::{FieldDefinition, FieldType, Schema};
 
-        let (_tmp, db) = test_db().await;
+        let (tmp, db) = test_db().await;
         let held = db.schema_registry.write().await;
 
         let creator = {
@@ -1032,6 +1033,7 @@ mod concurrency_tests {
                 .await
                 .is_err()
         );
+        drop(tmp);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
@@ -1041,7 +1043,7 @@ mod concurrency_tests {
         const ROUNDS: usize = 200;
         const WRITERS: usize = 8;
 
-        let (_tmp, db) = test_db().await;
+        let (tmp, db) = test_db().await;
         db.add_unique_constraint("hold".to_string(), vec!["seat_id".to_string()])
             .await
             .unwrap();
@@ -1079,7 +1081,8 @@ mod concurrency_tests {
             }
 
             let seat_bytes = keys::encode_value_for_index(&json!(seat)).unwrap();
-            let prefix = keys::encode_index_prefix("hold", "seat_id", Some(&seat_bytes));
+            let mut prefix = keys::encode_index_prefix("hold", "seat_id", Some(&seat_bytes));
+            prefix.push(keys::SEPARATOR);
             let committed = db.storage.prefix_scan(&prefix).unwrap().len();
             assert_eq!(
                 winners, 1,
@@ -1090,6 +1093,7 @@ mod concurrency_tests {
                 "round {round}: {committed} index rows for {seat}"
             );
         }
+        drop(tmp);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
@@ -1098,7 +1102,7 @@ mod concurrency_tests {
 
         const ROUNDS: usize = 200;
 
-        let (_tmp, db) = test_db().await;
+        let (tmp, db) = test_db().await;
         db.add_unique_constraint("hold".to_string(), vec!["seat_id".to_string()])
             .await
             .unwrap();
@@ -1152,7 +1156,8 @@ mod concurrency_tests {
             }
 
             let seat_bytes = keys::encode_value_for_index(&json!(target)).unwrap();
-            let prefix = keys::encode_index_prefix("hold", "seat_id", Some(&seat_bytes));
+            let mut prefix = keys::encode_index_prefix("hold", "seat_id", Some(&seat_bytes));
+            prefix.push(keys::SEPARATOR);
             let committed = db.storage.prefix_scan(&prefix).unwrap().len();
             assert_eq!(
                 winners, 1,
@@ -1163,11 +1168,12 @@ mod concurrency_tests {
                 "round {round}: {committed} records hold {target}"
             );
         }
+        drop(tmp);
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn delete_releases_unique_guard() {
-        let (_tmp, db) = test_db().await;
+        let (tmp, db) = test_db().await;
         db.add_unique_constraint("hold".to_string(), vec!["seat_id".to_string()])
             .await
             .unwrap();
@@ -1218,11 +1224,12 @@ mod concurrency_tests {
         )
         .await
         .expect("value must be reusable after the owner is deleted");
+        drop(tmp);
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn ttl_sweep_releases_unique_guard_and_reclaims_seat() {
-        let (_tmp, db) = test_db().await;
+        let (tmp, db) = test_db().await;
         db.add_unique_constraint("hold".to_string(), vec!["seat_id".to_string()])
             .await
             .unwrap();
@@ -1270,6 +1277,7 @@ mod concurrency_tests {
         )
         .await
         .expect("seat must be reclaimable after the TTL sweep reaps the expired hold");
+        drop(tmp);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -1305,6 +1313,28 @@ mod concurrency_tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn ttl_sweep_reaps_an_expired_id_with_a_slash() {
+        let (tmp, db) = test_db().await;
+        db.restore_record("hold".to_string(), json!({ "id": "a/b", "ttl_secs": 1 }))
+            .await
+            .unwrap();
+        let after_expiry = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 100;
+
+        assert_eq!(db.ttl_cleanup_pass_for_test(after_expiry).await, 1);
+        assert!(
+            db.storage
+                .get(&keys::encode_data_key("hold", "a/b"))
+                .unwrap()
+                .is_none()
+        );
+        drop(tmp);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn create_with_huge_ttl_secs_never_expires() {
         let (tmp_dir, db) = test_db().await;
         let scope = ScopeConfig::default();
@@ -1332,7 +1362,7 @@ mod concurrency_tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn ttl_reap_skips_row_renewed_after_scan() {
-        let (_tmp, db) = test_db().await;
+        let (tmp, db) = test_db().await;
         db.add_unique_constraint("hold".to_string(), vec!["seat_id".to_string()])
             .await
             .unwrap();
@@ -1385,11 +1415,12 @@ mod concurrency_tests {
             .is_err(),
             "the renewed hold must still hold the seat"
         );
+        drop(tmp);
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn update_and_delete_with_expected_version_are_terminal_cas() {
-        let (_tmp, db) = test_db().await;
+        let (tmp, db) = test_db().await;
         let scope = ScopeConfig::default();
         let caller = CallerContext {
             sender: None,
@@ -1482,11 +1513,12 @@ mod concurrency_tests {
         )
         .await
         .expect("delete with the matching version must succeed");
+        drop(tmp);
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn add_unique_constraint_rejects_existing_duplicates() {
-        let (_tmp, db) = test_db().await;
+        let (tmp, db) = test_db().await;
         let scope = ScopeConfig::default();
 
         for id in ["a", "b"] {
@@ -1509,12 +1541,13 @@ mod concurrency_tests {
             res.is_err(),
             "adding a unique constraint over existing duplicates must fail"
         );
+        drop(tmp);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn concurrent_updates_to_distinct_fields_all_converge() {
         const WRITERS: usize = 16;
-        let (_tmp, db) = test_db().await;
+        let (tmp, db) = test_db().await;
         let scope = ScopeConfig::default();
         db.create(
             "counter".to_string(),
@@ -1570,12 +1603,13 @@ mod concurrency_tests {
                 "field f{i} was lost across concurrent updates"
             );
         }
+        drop(tmp);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn concurrent_delete_and_update_leave_no_stale_index() {
         const ROUNDS: usize = 200;
-        let (_tmp, db) = test_db().await;
+        let (tmp, db) = test_db().await;
         let scope = ScopeConfig::default();
         db.add_index("item".to_string(), vec!["tag".to_string()])
             .await
@@ -1637,5 +1671,6 @@ mod concurrency_tests {
                 );
             }
         }
+        drop(tmp);
     }
 }

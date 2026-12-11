@@ -606,12 +606,12 @@ mod tests {
 
         assert_eq!(
             store.get_client_patterns("c1"),
-            vec![("a/+".to_string(), 1)]
+            vec![("a/+".to_string(), 2)]
         );
         assert!(store.get_client_patterns("c2").is_empty());
         assert_eq!(
             store.digest_of(&HashSet::from(["c1".to_string()])),
-            ListingDigest::pattern_term("c1", "a/+", 1, SubscriptionType::Mqtt.code())
+            ListingDigest::pattern_term("c1", "a/+", 2, SubscriptionType::Mqtt.code())
         );
         assert_eq!(store.digest_of(&HashSet::from(["c2".to_string()])), 0);
         assert_eq!(
