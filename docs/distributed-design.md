@@ -155,6 +155,10 @@ WildcardBroadcast::subscribe(...)
 
 The key distinction: exact topic subscriptions are lightweight (1 replicated write + 1 broadcast message), while wildcard subscriptions persist 256 entries locally to rebuild the trie on restart. In both cases, cluster propagation uses a single broadcast message rather than 256 individual `ReplicationWrite` operations through Raft. This design keeps the Raft log compact while ensuring every node has complete subscriber maps for publish routing.
 
+**Resync after a restart.** A broadcast is sent once, so a node that was down misses the subscribe and unsubscribe broadcasts of that time. When a node sees a peer come up (every peer at boot), it sends a `SubscriptionResyncRequest` (type 63), and the peer answers with a `SubscriptionResync` (type 64) listing each client it holds with that client's exact topics, wildcard filters and location claim. Response topics (`resp/...` or containing `/resp/`) are not listed. The asker records each listed claim, then applies each client's entries in one of three ways. If the asker's own claim is the newest live claim for the client and ranks above the sender's, the listing is ignored for that client. Otherwise, if the sender is the only node that claims the client and the part belongs to a round the asker is tracking and arrives in order, and an earlier part of that round did not already list the client (a client split across parts is applied once, when its last piece arrives), the listing replaces the asker's entries for that client, except its response topics. In every other case, including resume announcements, the listing only adds entries. Listings are split into parts of about 1 MiB. An unanswered request is sent again after 5 s, then 10 s, 20 s and so on, 6 sends in total; a peer that never answers, such as a node on an older version, is then skipped. Every 5 minutes each node asks again every peer that has answered before, sending a digest of what it holds, and a peer whose listing matches answers that nothing changed. A client that resumes a session with `clean_start=false` announces its subscriptions to peers, add-only.
+
+Each client location claim carries a connect order and a per-node connection id. Claims are ranked by (order, node id), the newest claim decides where `$share` and will routing go, and its node is the authority for the client's index entries.
+
 ---
 
 ## A3: Store Abstraction Layer
@@ -723,7 +727,8 @@ The `MessageProcessor` (`message_processor.rs`) offloads message classification 
 struct MessageProcessor {
     node_id: NodeId,
     heartbeat_manager: HeartbeatManager,
-    forward_dedup: HashSet<u64>,          // LRU dedup with 1000 capacity
+    forward_dedup: HashSet<u64>,          // dedup fingerprints, 1000 at most
+    forward_dedup_order: VecDeque<u64>,   // insertion order, oldest evicted first
     pending_heartbeat_updates: Vec<HeartbeatUpdate>,
     tx_raft_messages: flume::Sender<RaftMessage>,
     tx_raft_events: flume::Sender<RaftEvent>,
@@ -748,8 +753,8 @@ On each tick, the processor returns a batch containing:
 - `heartbeat_to_send`: Outgoing heartbeat if interval elapsed
 - `forwarded_publishes`: Deduplicated publishes to deliver
 
-**Deduplication** (`message_processor.rs:170-202`):
-ForwardedPublish messages are fingerprinted by hash of (origin_node, timestamp_ms, topic, payload). The dedup cache holds 1000 entries with LRU eviction.
+**Deduplication** (`MessageProcessor::check_forward_dedup` and `forward_fingerprint` in `message_processor.rs`):
+ForwardedPublish messages are fingerprinted by hash of (origin_node, timestamp_us, topic, payload). The dedup cache holds 1000 entries and evicts first in, first out: a hit does not refresh an entry, and a full cache drops the oldest fingerprint.
 
 ### A6.7 Dedicated Executor
 
@@ -1110,30 +1115,38 @@ data: [data_len bytes]
 
 ### 2.5 ForwardedPublish Message (variable)
 
-`crates/mqdb-cluster/src/cluster/protocol.rs:515-658`:
+`crates/mqdb-cluster/src/cluster/protocol/publish.rs`:
 
 ```rust
 struct ForwardedPublish {
-    origin_node: NodeId,         // Node that received original PUBLISH
+    origin_node: NodeId,
     topic: String,
     qos: u8,
     retain: bool,
     payload: Vec<u8>,
-    targets: Vec<ForwardTarget>, // Clients on destination node
-    timestamp_ms: u64,           // For deduplication (avoids dropping repeated messages)
+    targets: Vec<ForwardTarget>,
+    timestamp_us: u64,
+    user_properties: Vec<(String, String)>,
+    order_key: Option<String>,
+    share: Option<ShareForward>,
 }
 
 struct ForwardTarget {
     client_id: String,
     qos: u8,
 }
+
+struct ShareForward {
+    groups: Vec<String>,
+    properties: PublishProperties,
+}
 ```
 
-Wire format (VERSION 2):
+Wire format (VERSION 2). Strings marked `str16` are a u16 BE length followed by that many bytes:
 ```
 version: u8 (= 2)
 origin_node: u16 BE
-timestamp_ms: u64 BE
+timestamp_us: u64 BE
 topic_len: u16 BE
 topic: [topic_len bytes UTF-8]
 qos: u8
@@ -1145,7 +1158,25 @@ target_count: u8
   client_id_len: u8
   client_id: [client_id_len bytes UTF-8]
   target_qos: u8
+order_key: str16 (empty for none)
+user_property_count: u16 BE
+[for each user property]:
+  key: str16
+  value: str16
+[share block: written for client publishes and wills routed to another node, absent on change event forwards]:
+  group_count: u16 BE (0 when the publish has no share groups)
+  [for each group]: group: str16
+  [only when publish properties are set]:
+    flags: u8 (bit 0 payload format present, bit 1 payload is UTF-8,
+               bit 2 expiry, bit 3 content type, bit 4 response topic,
+               bit 5 correlation data)
+    message_expiry_interval: u32 BE (if bit 2)
+    content_type: str16 (if bit 3)
+    response_topic: str16 (if bit 4)
+    correlation_data: u16 BE length + bytes (if bit 5)
 ```
+
+Every block after the targets is optional on decode: a frame that ends after the targets has no order key or user properties, one that ends after the user properties has no share block, and one that ends after the groups has no publish properties. A will forwarded to other nodes carries its publish properties in the last block, and its sender in the `x-mqtt-sender` and `x-mqtt-client-id` user properties.
 
 ### 2.6 Raft Messages
 
@@ -1668,7 +1699,7 @@ BridgeConfig::new(format!("bridge-to-node-{}", peer_id), remote_addr)
 
 **Root Cause**: ForwardedPublish deduplication used (origin, topic, payload) fingerprint, causing legitimate repeated messages to be dropped.
 
-**Fix Applied**: Added `timestamp_ms` field to ForwardedPublish (VERSION 2) for proper deduplication.
+**Fix Applied**: Added a timestamp field to ForwardedPublish (VERSION 2; now `timestamp_us`) for proper deduplication.
 
 ### 11.10 Auto-Rebalance Race Condition
 
@@ -1935,7 +1966,7 @@ for (target_node, targets) in remote_nodes {
 
 ```rust
 fn handle_forwarded_publish(&mut self, from: NodeId, fwd: &ForwardedPublish) {
-    // Deduplication check (LRU cache, 1000 capacity)
+    // Deduplication check (first-in-first-out cache, 1000 capacity)
     let fingerprint = Self::forward_fingerprint(fwd);
     if self.forward_dedup.contains(&fingerprint) {
         return; // Discard duplicate
@@ -1947,7 +1978,7 @@ fn handle_forwarded_publish(&mut self, from: NodeId, fwd: &ForwardedPublish) {
 }
 ```
 
-**Deduplication fingerprint** = hash of (origin_node, timestamp_ms, topic, payload)
+**Deduplication fingerprint** = hash of (origin_node, timestamp_us, topic, payload)
 
 ### 13.6 Final Delivery
 
