@@ -455,13 +455,20 @@ mqdb constraint add hold --unique seat --broker 127.0.0.1:1883 --user admin --pa
 
 # 3. Create, then replay the same create on every node
 mqdb create hold --data '{"id": "h1", "seat": "S1"}' --broker 127.0.0.1:1883 --user admin --pass admin
-mqdb create hold --data '{"id": "h1", "seat": "S1"}' --broker 127.0.0.1:1884 --user admin --pass admin
+for port in 1883 1884 1885; do
+  mqdb create hold --data '{"id": "h1", "seat": "S1"}' --broker 127.0.0.1:$port --user admin --pass admin
+done
 
 # 4. Create a new id with the taken value
 mqdb create hold --data '{"id": "h2", "seat": "S1"}' --broker 127.0.0.1:1885 --user admin --pass admin
+
+# 5. Read h1, delete it, then reuse its value
+mqdb read hold h1 --broker 127.0.0.1:1883 --user admin --pass admin
+mqdb delete hold h1 --broker 127.0.0.1:1883 --user admin --pass admin
+mqdb create hold --data '{"id": "h3", "seat": "S1"}' --broker 127.0.0.1:1884 --user admin --pass admin
 ```
 
-**Expected:** The replay is refused with 409 `entity already exists` on every node, as in agent mode, and the record is unchanged. The new id is refused with 409 `unique constraint violation on field 'seat'`. After deleting `h1`, a create with seat `S1` succeeds.
+**Expected:** The first create succeeds. The replay is refused with 409 `entity already exists` on every node, as in agent mode, and `h1` is unchanged. The new id `h2` is refused with 409 `unique constraint violation on field 'seat'`. After deleting `h1`, the create of `h3` with seat `S1` succeeds.
 
 ### Unique Constraint on Update Across Nodes (Conflict)
 
