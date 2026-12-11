@@ -122,6 +122,25 @@ mqdb create notes --data '{"id": "events", "a": 1}' --user admin --pass admin123
 
 **Expected:** `"status": "error"`, `"code": 400`, and a message saying the id is reserved. The record is not stored.
 
+### IDs No Topic Can Address
+
+A record is read, updated and deleted at `$DB/{entity}/{id}`, so a create refuses any id that cannot be one topic level, in agent and cluster mode:
+
+```bash
+mqdb create notes --data '{"id": "", "a": 1}' --user admin --pass admin123
+mqdb create notes --data '{"id": "a/b", "a": 1}' --user admin --pass admin123
+mqdb create notes --data '{"id": "a+b", "a": 1}' --user admin --pass admin123
+mqdb create notes --data '{"id": "a#b", "a": 1}' --user admin --pass admin123
+mqdb create notes --data '{"id": "create", "a": 1}' --user admin --pass admin123
+mqdb create notes --data '{"id": "list", "a": 1}' --user admin --pass admin123
+mqdb create notes --data '{"id": "shared", "a": 1}' --user admin --pass admin123
+mqdb list notes --user admin --pass admin123
+```
+
+**Expected:** every create answers `"status": "error"`, `"code": 400`, and a message naming the reason (empty, the character, or reserved). The list answers `"status": "ok"` without any of them. Ids such as `update`, `shares` or `Create` are accepted.
+
+A record already stored with a `/` in its id, by an older version or a logical restore, no longer breaks `list` in agent mode: a list answers `"status": "ok"` and includes it whenever it matches the filter. It still cannot be read or deleted by id (#455).
+
 ### Output Formats
 
 **JSON format (default):**

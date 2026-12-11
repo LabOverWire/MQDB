@@ -77,6 +77,14 @@ impl VisibleChildren<'_> {
     }
 }
 
+fn slash_entity_name_refusal(entity_name: &str) -> Option<Error> {
+    entity_name.contains('/').then(|| {
+        Error::Validation(format!(
+            "entity name '{entity_name}' contains '/', which cannot appear in a stored key"
+        ))
+    })
+}
+
 pub struct CallerContext<'a> {
     pub sender: Option<&'a str>,
     pub client_id: Option<&'a str>,
@@ -100,6 +108,9 @@ impl Database {
         client_id: Option<&str>,
         scope_config: &ScopeConfig,
     ) -> Result<Value> {
+        if let Some(refusal) = slash_entity_name_refusal(&entity_name) {
+            return Err(refusal);
+        }
         let schema_registry = self.schema_registry.read().await;
         schema_registry.apply_defaults(&entity_name, &mut data)?;
         if let Some(message) = mqdb_core::protocol::reserved_record_id_message(&data) {
@@ -128,6 +139,9 @@ impl Database {
         entity_name: String,
         mut data: Value,
     ) -> Result<Value> {
+        if let Some(refusal) = slash_entity_name_refusal(&entity_name) {
+            return Err(refusal);
+        }
         self.schema_registry
             .read()
             .await

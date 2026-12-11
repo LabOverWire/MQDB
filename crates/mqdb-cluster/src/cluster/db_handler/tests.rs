@@ -4657,8 +4657,7 @@ async fn json_create_refuses_the_id_reserved_for_the_event_namespace() {
     }
 }
 
-#[tokio::test]
-async fn forwarded_create_refuses_the_id_reserved_for_the_event_namespace() {
+async fn forwarded_create_replies(id: &str) -> (Vec<serde_json::Value>, bool) {
     use super::super::protocol::{JsonDbOp, JsonDbRequest};
 
     let mut ctrl = setup_controller_all_partitions();
@@ -4667,7 +4666,7 @@ async fn forwarded_create_refuses_the_id_reserved_for_the_event_namespace() {
         op: JsonDbOp::Create,
         entity: "items".to_string(),
         id: None,
-        payload: serde_json::to_vec(&serde_json::json!({"id": "events"})).unwrap(),
+        payload: serde_json::to_vec(&serde_json::json!({"id": id})).unwrap(),
         response_topic: "resp/forwarded".to_string(),
         correlation_data: None,
         sender: None,
@@ -4677,13 +4676,13 @@ async fn forwarded_create_refuses_the_id_reserved_for_the_event_namespace() {
 
     ctrl.handle_json_db_request(
         NodeId::validated(2).unwrap(),
-        data_partition("items", "events"),
+        data_partition("items", id),
         &request,
     )
     .await;
 
-    assert!(ctrl.db_get("items", "events").is_none());
-    let replies: Vec<serde_json::Value> = ctrl
+    let stored = ctrl.db_get("items", id).is_some();
+    let replies = ctrl
         .transport()
         .outbox
         .lock()
@@ -4696,8 +4695,60 @@ async fn forwarded_create_refuses_the_id_reserved_for_the_event_namespace() {
             _ => None,
         })
         .collect();
+    (replies, stored)
+}
+
+#[tokio::test]
+async fn forwarded_create_refuses_the_id_reserved_for_the_event_namespace() {
+    let (replies, stored) = forwarded_create_replies("events").await;
+    assert!(!stored);
     assert_eq!(replies.len(), 1, "{replies:?}");
     assert_eq!(replies[0]["code"], 400, "{replies:?}");
+}
+
+const UNADDRESSABLE_IDS: [(&str, &str); 7] = [
+    ("", "empty"),
+    ("a/b", "'/'"),
+    ("a+b", "'+'"),
+    ("a#b", "'#'"),
+    ("create", "reserved"),
+    ("list", "reserved"),
+    ("shared", "reserved"),
+];
+
+#[tokio::test]
+async fn json_create_refuses_ids_no_topic_can_address() {
+    let mut ctrl = setup_controller_all_partitions();
+
+    for (id, reason) in UNADDRESSABLE_IDS {
+        let json = json_create(&mut ctrl, "items", &serde_json::json!({"id": id, "v": 1})).await;
+        assert_eq!(json["status"], "error", "{id:?}: {json}");
+        assert_eq!(json["code"], 400, "{id:?}: {json}");
+        assert!(
+            json["message"].as_str().unwrap().contains(reason),
+            "{id:?}: {json}"
+        );
+        assert!(ctrl.db_get("items", id).is_none(), "{id:?}");
+    }
+
+    for id in ["update", "delete", "shares", "Create", "a.b"] {
+        let json = json_create(&mut ctrl, "items", &serde_json::json!({"id": id})).await;
+        assert_eq!(json["status"], "ok", "{id:?}: {json}");
+    }
+}
+
+#[tokio::test]
+async fn forwarded_create_refuses_ids_no_topic_can_address() {
+    for (id, reason) in UNADDRESSABLE_IDS {
+        let (replies, stored) = forwarded_create_replies(id).await;
+        assert!(!stored, "{id:?}");
+        assert_eq!(replies.len(), 1, "{id:?}: {replies:?}");
+        assert_eq!(replies[0]["code"], 400, "{id:?}: {replies:?}");
+        assert!(
+            replies[0]["message"].as_str().unwrap().contains(reason),
+            "{id:?}: {replies:?}"
+        );
+    }
 }
 
 #[tokio::test]
