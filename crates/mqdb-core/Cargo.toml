@@ -24,6 +24,7 @@ zeroize.workspace = true
 fjall = { workspace = true, optional = true }
 ring = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
+sha2 = "0.11"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 uuid = { version = "1.18.1", features = ["v4", "js", "v7"] }

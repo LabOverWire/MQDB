@@ -2,11 +2,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::error::{Error, Result};
+use sha2::{Digest, Sha256};
 
 pub const SEPARATOR: u8 = b'/';
 pub const DATA_PREFIX: &[u8] = b"data";
 pub const INDEX_PREFIX: &[u8] = b"idx";
 pub const UNIQUE_GUARD_PREFIX: &[u8] = b"uniq";
+pub const COMPOSITE_UNIQUE_GUARD_PREFIX: &[u8] = b"uniqc";
 pub const WASM_INDEX_PREFIX: &str = "index";
 pub const SUB_PREFIX: &[u8] = b"sub";
 pub const DEDUP_PREFIX: &[u8] = b"dedup";
@@ -99,6 +101,33 @@ pub fn decode_unique_guard_key(key: &[u8]) -> Option<(String, String, Vec<u8>)> 
     let field = std::str::from_utf8(parts.next()?).ok()?.to_string();
     let value = parts.next()?.to_vec();
     Some((entity, field, value))
+}
+
+fn push_length_prefixed(key: &mut Vec<u8>, part: &[u8]) {
+    key.extend_from_slice(&(part.len() as u64).to_be_bytes());
+    key.extend_from_slice(part);
+}
+
+#[must_use]
+pub fn encode_composite_unique_guard_key(
+    entity: &str,
+    fields: &[String],
+    values: &[Vec<u8>],
+) -> Vec<u8> {
+    let mut tuple = Vec::new();
+    push_length_prefixed(&mut tuple, entity.as_bytes());
+    for (field, value) in fields.iter().zip(values) {
+        push_length_prefixed(&mut tuple, field.as_bytes());
+        push_length_prefixed(&mut tuple, value);
+    }
+    let digest = Sha256::digest(&tuple);
+    let mut key =
+        Vec::with_capacity(COMPOSITE_UNIQUE_GUARD_PREFIX.len() + 9 + entity.len() + digest.len());
+    key.extend_from_slice(COMPOSITE_UNIQUE_GUARD_PREFIX);
+    key.push(SEPARATOR);
+    push_length_prefixed(&mut key, entity.as_bytes());
+    key.extend_from_slice(&digest);
+    key
 }
 
 #[must_use]
@@ -271,5 +300,43 @@ mod tests {
         let pos = encode_value_for_index(&serde_json::json!(5)).unwrap();
         assert!(neg < zero);
         assert!(zero < pos);
+    }
+
+    fn composite(fields: &[&str], values: &[&[u8]]) -> Vec<u8> {
+        let fields: Vec<String> = fields.iter().map(|f| (*f).to_string()).collect();
+        let values: Vec<Vec<u8>> = values.iter().map(|v| v.to_vec()).collect();
+        encode_composite_unique_guard_key("items", &fields, &values)
+    }
+
+    #[test]
+    fn composite_guard_keys_keep_separators_inside_values_apart() {
+        let keys = [
+            composite(&["a", "b"], &[b"x/y", b"z"]),
+            composite(&["a", "b"], &[b"x", b"y/z"]),
+            composite(&["a", "b/x"], &[b"y", b"z"]),
+            composite(&["a/b", "x"], &[b"y", b"z"]),
+            composite(&["b", "a"], &[b"z", b"x/y"]),
+            composite(&["a", "b", "c"], &[b"x/y", b"z", b""]),
+        ];
+        for (i, left) in keys.iter().enumerate() {
+            for right in &keys[i + 1..] {
+                assert_ne!(left, right);
+            }
+        }
+    }
+
+    #[test]
+    fn composite_guard_keys_never_match_a_single_field_guard() {
+        let pair = composite(&["a", "b"], &[b"1", b"2"]);
+        assert!(!pair.starts_with(b"uniq/"));
+        assert_eq!(decode_unique_guard_key(&pair), None);
+    }
+
+    #[test]
+    fn composite_guard_key_length_does_not_grow_with_the_values() {
+        let small = composite(&["a", "b"], &[b"1", b"2"]);
+        let large = composite(&["a", "b"], &[&[b'x'; 30_000], &[b'y'; 40_000]]);
+        assert_eq!(small.len(), large.len());
+        assert!(large.len() < 64);
     }
 }
