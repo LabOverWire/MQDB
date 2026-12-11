@@ -1,10 +1,11 @@
 // Copyright 2025-2026 LabOverWire. All rights reserved.
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use super::unique_constraint_add::{AdminReply, PendingUniqueAdd, publish_admin_reply};
 use super::{AdminRequest, ClusteredAgent};
 use crate::cluster::{NUM_PARTITIONS, NodeId, PartitionId};
 use mqdb_agent::database::is_valid_backup_name;
-use mqdb_agent::response_limit::{ReplyKind, publish_reply};
+use mqdb_agent::response_limit::ReplyKind;
 use mqdb_core::protocol::{AdminOperation, parse_admin_topic};
 use mqdb_core::transport::{ErrorCode, Response};
 use mqtt5::broker::auth::ComprehensiveAuthProvider;
@@ -24,6 +25,7 @@ impl ClusteredAgent {
             return;
         };
 
+        let kind = parse_admin_topic(&req.topic).map_or(ReplyKind::Read, |op| ReplyKind::from(&op));
         let response = if req.topic == "$DB/_health" {
             self.build_health_response().await
         } else if req.topic == "$SYS/mqdb/cluster/status" {
@@ -62,7 +64,25 @@ impl ClusteredAgent {
                 Response::error(ErrorCode::BadRequest, "invalid index operation")
             }
         } else if let Some(rest) = req.topic.strip_prefix("$DB/_admin/constraint/") {
-            self.handle_constraint_request(rest, &req.payload).await
+            match self.handle_constraint_request(rest, &req.payload).await {
+                AdminReply::Ready(response) => response,
+                AdminReply::AfterScan(pending) => {
+                    let client = client.clone();
+                    let correlation_data = req.correlation_data;
+                    tokio::spawn(async move {
+                        let response = pending.finish().await;
+                        publish_admin_reply(
+                            &client,
+                            &response_topic,
+                            correlation_data,
+                            kind,
+                            &response,
+                        )
+                        .await;
+                    });
+                    return;
+                }
+            }
         } else if req.topic == "$DB/_admin/backup" {
             self.handle_backup_create(&req.payload)
         } else if req.topic == "$DB/_admin/backup/list" {
@@ -96,28 +116,28 @@ impl ClusteredAgent {
             )
         };
 
-        let payload = serde_json::to_vec(&response).unwrap_or_default();
-        let props = mqtt5::types::PublishProperties {
-            correlation_data: req.correlation_data,
-            ..Default::default()
-        };
-        let options = mqtt5::PublishOptions {
-            properties: props,
-            ..Default::default()
-        };
-        let kind = parse_admin_topic(&req.topic).map_or(ReplyKind::Read, |op| ReplyKind::from(&op));
-        publish_reply(client, &response_topic, payload, options, kind).await;
+        publish_admin_reply(
+            client,
+            &response_topic,
+            req.correlation_data,
+            kind,
+            &response,
+        )
+        .await;
     }
 
-    async fn handle_constraint_request(&self, rest: &str, payload: &[u8]) -> Response {
+    async fn handle_constraint_request(&self, rest: &str, payload: &[u8]) -> AdminReply {
         if let Some(entity) = rest.strip_suffix("/add") {
             self.handle_constraint_add(entity, payload).await
         } else if let Some(entity) = rest.strip_suffix("/list") {
-            self.handle_constraint_list(entity).await
+            AdminReply::Ready(self.handle_constraint_list(entity).await)
         } else if let Some(entity) = rest.strip_suffix("/remove") {
-            self.handle_constraint_remove(entity, payload).await
+            AdminReply::Ready(self.handle_constraint_remove(entity, payload).await)
         } else {
-            Response::error(ErrorCode::BadRequest, "invalid constraint operation")
+            AdminReply::Ready(Response::error(
+                ErrorCode::BadRequest,
+                "invalid constraint operation",
+            ))
         }
     }
 
@@ -447,14 +467,14 @@ impl ClusteredAgent {
             .any(|constraint| constraint.name_str() == name)
     }
 
-    fn constraint_too_large() -> Response {
+    pub(super) fn constraint_too_large() -> Response {
         Response::error(
             ErrorCode::BadRequest,
             crate::cluster::db::ConstraintStoreError::TooLarge.to_string(),
         )
     }
 
-    fn constraint_add_response(
+    pub(super) fn constraint_add_response(
         result: Result<(), crate::cluster::db::ConstraintStoreError>,
         message: &str,
     ) -> Response {
@@ -468,10 +488,12 @@ impl ClusteredAgent {
         }
     }
 
-    async fn handle_constraint_add(&self, entity: &str, payload: &[u8]) -> Response {
+    async fn handle_constraint_add(&self, entity: &str, payload: &[u8]) -> AdminReply {
         let constraint_def: serde_json::Value = match serde_json::from_slice(payload) {
             Ok(v) => v,
-            Err(e) => return Response::error(ErrorCode::BadRequest, e.to_string()),
+            Err(e) => {
+                return AdminReply::Ready(Response::error(ErrorCode::BadRequest, e.to_string()));
+            }
         };
 
         let constraint_type = constraint_def
@@ -487,10 +509,10 @@ impl ClusteredAgent {
         if let Some(arr) = &fields_arr
             && arr.len() > 1
         {
-            return Response::error(
+            return AdminReply::Ready(Response::error(
                 ErrorCode::BadRequest,
                 "multi-field constraints are not yet supported",
-            );
+            ));
         }
 
         let field = fields_arr
@@ -500,94 +522,113 @@ impl ClusteredAgent {
             .unwrap_or("");
 
         if name.is_empty() || field.is_empty() {
-            return Response::error(
+            return AdminReply::Ready(Response::error(
                 ErrorCode::BadRequest,
                 "constraint requires 'name' and 'fields' parameters",
-            );
+            ));
         }
 
         match constraint_type {
-            "unique" => {
-                let Some(constraint) =
-                    crate::cluster::db::ClusterConstraint::unique(entity, name, field)
-                else {
-                    return Self::constraint_too_large();
-                };
-                if self.constraint_exists(entity, name).await {
-                    return Response::error(ErrorCode::Conflict, "constraint already exists");
-                }
-                if let Some(msg) = self.missing_schema_field(entity, field, "index").await {
-                    return Response::error(ErrorCode::BadRequest, msg);
-                }
-                let mut ctrl = self.controller.write().await;
-                Self::constraint_add_response(
-                    ctrl.constraint_add(&constraint).await,
-                    "constraint added",
-                )
-            }
-            "fk" | "foreign_key" => {
-                let target_entity = constraint_def
-                    .get("target_entity")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                let target_field = constraint_def
-                    .get("target_field")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                let on_delete_str = constraint_def
-                    .get("on_delete")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("restrict");
-
-                if target_entity.is_empty() || target_field.is_empty() {
-                    return Response::error(
-                        ErrorCode::BadRequest,
-                        "FK constraint requires 'target_entity' and 'target_field' parameters",
-                    );
-                }
-
-                let Some(on_delete) = crate::cluster::db::OnDeleteAction::parse(on_delete_str)
-                else {
-                    return Response::error(
-                        ErrorCode::BadRequest,
-                        format!("invalid on_delete value: {on_delete_str}"),
-                    );
-                };
-
-                if let Some(msg) = self
-                    .foreign_key_schema_conflict(
-                        entity,
-                        field,
-                        target_entity,
-                        target_field,
-                        on_delete,
-                    )
-                    .await
-                {
-                    return Response::error(ErrorCode::BadRequest, msg);
-                }
-
-                let Some(constraint) = crate::cluster::db::ClusterConstraint::foreign_key(
-                    entity,
-                    name,
-                    field,
-                    target_entity,
-                    target_field,
-                    on_delete,
-                ) else {
-                    return Self::constraint_too_large();
-                };
-                let mut ctrl = self.controller.write().await;
-                Self::constraint_add_response(
-                    ctrl.constraint_add(&constraint).await,
-                    "FK constraint added",
-                )
-            }
-            _ => Response::error(
+            "unique" => self.start_unique_constraint_add(entity, name, field).await,
+            "fk" | "foreign_key" => AdminReply::Ready(
+                self.add_foreign_key_constraint(entity, name, field, &constraint_def)
+                    .await,
+            ),
+            _ => AdminReply::Ready(Response::error(
                 ErrorCode::BadRequest,
                 format!("unsupported constraint type: {constraint_type}"),
-            ),
+            )),
         }
+    }
+
+    async fn start_unique_constraint_add(
+        &self,
+        entity: &str,
+        name: &str,
+        field: &str,
+    ) -> AdminReply {
+        let Some(constraint) = crate::cluster::db::ClusterConstraint::unique(entity, name, field)
+        else {
+            return AdminReply::Ready(Self::constraint_too_large());
+        };
+        if self.constraint_exists(entity, name).await {
+            return AdminReply::Ready(Response::error(
+                ErrorCode::Conflict,
+                "constraint already exists",
+            ));
+        }
+        if let Some(msg) = self.missing_schema_field(entity, field, "index").await {
+            return AdminReply::Ready(Response::error(ErrorCode::BadRequest, msg));
+        }
+        let scan = self
+            .controller
+            .write()
+            .await
+            .start_unique_scan(entity, field)
+            .await;
+        AdminReply::AfterScan(PendingUniqueAdd::new(
+            std::sync::Arc::clone(&self.controller),
+            constraint,
+            scan,
+        ))
+    }
+
+    async fn add_foreign_key_constraint(
+        &self,
+        entity: &str,
+        name: &str,
+        field: &str,
+        constraint_def: &Value,
+    ) -> Response {
+        let target_entity = constraint_def
+            .get("target_entity")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let target_field = constraint_def
+            .get("target_field")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let on_delete_str = constraint_def
+            .get("on_delete")
+            .and_then(|v| v.as_str())
+            .unwrap_or("restrict");
+
+        if target_entity.is_empty() || target_field.is_empty() {
+            return Response::error(
+                ErrorCode::BadRequest,
+                "FK constraint requires 'target_entity' and 'target_field' parameters",
+            );
+        }
+
+        let Some(on_delete) = crate::cluster::db::OnDeleteAction::parse(on_delete_str) else {
+            return Response::error(
+                ErrorCode::BadRequest,
+                format!("invalid on_delete value: {on_delete_str}"),
+            );
+        };
+
+        if let Some(msg) = self
+            .foreign_key_schema_conflict(entity, field, target_entity, target_field, on_delete)
+            .await
+        {
+            return Response::error(ErrorCode::BadRequest, msg);
+        }
+
+        let Some(constraint) = crate::cluster::db::ClusterConstraint::foreign_key(
+            entity,
+            name,
+            field,
+            target_entity,
+            target_field,
+            on_delete,
+        ) else {
+            return Self::constraint_too_large();
+        };
+        let mut ctrl = self.controller.write().await;
+        Self::constraint_add_response(
+            ctrl.constraint_add(&constraint).await,
+            "FK constraint added",
+        )
     }
 
     async fn handle_constraint_remove(&self, entity: &str, payload: &[u8]) -> Response {
@@ -1049,6 +1090,7 @@ async fn handle_acl_assignment_list(
 #[cfg(test)]
 mod tests {
     use super::super::broker::subscribe_admin_topics;
+    use super::super::unique_constraint_add::AdminReply;
     use super::super::{AdminRequest, ClusterConfig, ClusteredAgent};
     use serde_json::{Value, json};
     use std::time::Duration;
@@ -1071,6 +1113,17 @@ mod tests {
         format!("127.0.0.1:{port}")
     }
 
+    fn single_node_agent(data_dir: &std::path::Path) -> ClusteredAgent {
+        let agent =
+            ClusteredAgent::new(ClusterConfig::new(1, data_dir.to_path_buf(), vec![])).unwrap();
+        let mut ctrl = agent.controller.try_write().unwrap();
+        for partition in crate::cluster::PartitionId::all() {
+            ctrl.become_primary(partition, crate::cluster::Epoch::new(1));
+        }
+        drop(ctrl);
+        agent
+    }
+
     struct AdminHarness {
         agent: ClusteredAgent,
         admin_client: mqtt5::MqttClient,
@@ -1088,8 +1141,7 @@ mod tests {
 
         async fn start(data_dir: &std::path::Path) -> Self {
             let address = start_broker().await;
-            let agent =
-                ClusteredAgent::new(ClusterConfig::new(1, data_dir.to_path_buf(), vec![])).unwrap();
+            let agent = single_node_agent(data_dir);
             let admin_client = mqtt5::MqttClient::new("mqdb-admin-1");
             admin_client.connect(&address).await.unwrap();
             let (tx, requests) = flume::bounded(4);
@@ -1115,6 +1167,10 @@ mod tests {
         }
 
         async fn request(&self, topic: &str) -> Value {
+            self.request_with(topic, b"{}".to_vec()).await
+        }
+
+        async fn request_with(&self, topic: &str, payload: Vec<u8>) -> Value {
             let options = mqtt5::PublishOptions {
                 qos: mqtt5::QoS::AtLeastOnce,
                 properties: mqtt5::types::PublishProperties {
@@ -1124,7 +1180,7 @@ mod tests {
                 ..Default::default()
             };
             self.requester
-                .publish_with_options(topic, b"{}".to_vec(), options)
+                .publish_with_options(topic, payload, options)
                 .await
                 .unwrap();
             let request = tokio::time::timeout(Duration::from_secs(5), self.requests.recv_async())
@@ -1159,6 +1215,42 @@ mod tests {
                 "{topic}: {reply}"
             );
         }
+        harness.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_unique_constraint_add_over_mqtt_is_answered_after_the_record_check() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let harness = AdminHarness::start(data_dir.path()).await;
+        {
+            let ctrl = harness.agent.controller.read().await;
+            let records = &ctrl.stores().db_data;
+            crate::cluster::test_support::put_record(
+                records,
+                "items",
+                "a",
+                br#"{"code":"dup"}"#,
+                1,
+            );
+            crate::cluster::test_support::put_record(
+                records,
+                "items",
+                "b",
+                br#"{"code":"dup"}"#,
+                1,
+            );
+        }
+        let reply = harness
+            .request_with(
+                "$DB/_admin/constraint/items/add",
+                br#"{"type":"unique","name":"uniq_code","fields":["code"]}"#.to_vec(),
+            )
+            .await;
+        assert_eq!(reply["code"], 400, "{reply}");
+        assert_eq!(
+            reply["message"], "unique constraint violation: items.code value 'dup' already exists",
+            "{reply}"
+        );
         harness.stop().await;
     }
 
@@ -1213,9 +1305,9 @@ mod tests {
 
     impl ConstraintHarness {
         fn start(data_dir: &std::path::Path) -> Self {
-            let agent =
-                ClusteredAgent::new(ClusterConfig::new(1, data_dir.to_path_buf(), vec![])).unwrap();
-            Self { agent }
+            Self {
+                agent: single_node_agent(data_dir),
+            }
         }
 
         async fn set_schema(&self, entity: &str, fields: &Value) {
@@ -1231,9 +1323,14 @@ mod tests {
         }
 
         async fn add(&self, entity: &str, constraint: &Value) -> mqdb_core::transport::Response {
-            self.agent
+            match self
+                .agent
                 .handle_constraint_add(entity, &serde_json::to_vec(constraint).unwrap())
                 .await
+            {
+                AdminReply::Ready(response) => response,
+                AdminReply::AfterScan(pending) => pending.finish().await,
+            }
         }
 
         async fn names(&self, entity: &str) -> Vec<String> {
@@ -1281,6 +1378,54 @@ mod tests {
             "target_entity": target,
             "target_field": target_field,
         })
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_unique_constraint_over_stored_duplicates_is_refused_like_agent_mode() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let harness = ConstraintHarness::start(data_dir.path());
+        {
+            let ctrl = harness.agent.controller.read().await;
+            let records = &ctrl.stores().db_data;
+            crate::cluster::test_support::put_record(
+                records,
+                "items",
+                "a",
+                br#"{"code":"dup"}"#,
+                1,
+            );
+            crate::cluster::test_support::put_record(
+                records,
+                "items",
+                "b",
+                br#"{"code":"dup"}"#,
+                1,
+            );
+            crate::cluster::test_support::put_record(
+                records,
+                "items",
+                "c",
+                br#"{"code":"one"}"#,
+                1,
+            );
+        }
+        let unique_code = json!({"type": "unique", "name": "uniq_code", "fields": ["code"]});
+
+        let refused = harness.add("items", &unique_code).await;
+        assert_refused(
+            &refused,
+            "unique constraint violation: items.code value 'dup' already exists",
+        );
+        assert!(harness.names("items").await.is_empty());
+
+        crate::cluster::test_support::remove_record(
+            &harness.agent.controller.read().await.stores().db_data,
+            "items",
+            "b",
+        );
+        assert_ok(&harness.add("items", &unique_code).await);
+        assert_eq!(harness.names("items").await, vec!["uniq_code".to_string()]);
+        harness.stop().await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

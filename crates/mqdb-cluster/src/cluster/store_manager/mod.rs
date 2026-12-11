@@ -194,6 +194,7 @@ pub struct StoreManager {
     pub client_locations: ClientLocationStore,
     pub fk_reverse_index: FkReverseIndex,
     transfer_windows: transfer_window::TransferWindows,
+    unique_constraint_added: std::sync::atomic::AtomicBool,
 }
 
 impl StoreManager {
@@ -227,6 +228,7 @@ impl StoreManager {
             client_locations: ClientLocationStore::new(node_id),
             fk_reverse_index: FkReverseIndex::new(),
             transfer_windows: transfer_window::TransferWindows::default(),
+            unique_constraint_added: std::sync::atomic::AtomicBool::new(false),
         }
     }
 

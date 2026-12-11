@@ -16,6 +16,7 @@ mod sharing;
 mod snapshot;
 mod subscription_resync;
 pub(crate) mod unique;
+pub(crate) mod unique_scan;
 
 #[cfg(test)]
 mod tests;
@@ -492,6 +493,7 @@ pub struct NodeController<T: ClusterTransport> {
     pub(super) pending_retained_queries: BTreeMap<u64, retained::PendingRetainedQuery>,
     pub(super) next_retained_query_id: u64,
     pub(super) pending_scatter_requests: HashMap<u64, PendingScatterRequest>,
+    pub(super) unique_scans: unique_scan::UniqueScans,
     pub(super) pending_vault_decrypts: HashMap<u64, PendingVaultDecrypt>,
     pub(super) pending_constraints: Arc<pending::PendingConstraintState>,
     pub(super) ownership: Arc<OwnershipConfig>,
@@ -584,6 +586,7 @@ impl<T: ClusterTransport> NodeController<T> {
             pending_retained_queries: BTreeMap::new(),
             next_retained_query_id: FIRST_RETAINED_QUERY_ID,
             pending_scatter_requests: HashMap::new(),
+            unique_scans: unique_scan::UniqueScans::default(),
             pending_vault_decrypts: HashMap::new(),
             pending_constraints: Arc::new(pending::PendingConstraintState::new()),
             ownership: Arc::new(OwnershipConfig::default()),
@@ -1380,7 +1383,13 @@ impl<T: ClusterTransport> NodeController<T> {
                 return self.handle_json_db_request(from, *partition, request).await;
             }
             ClusterMessage::JsonDbResponse(response) => {
-                self.handle_json_db_response(response).await;
+                if !self.handle_unique_scan_response(
+                    from,
+                    &response.response_topic,
+                    &response.payload,
+                ) {
+                    self.handle_json_db_response(response).await;
+                }
             }
             ClusterMessage::UniqueReserveRequest(req) => {
                 self.handle_unique_reserve_request(from, req).await;

@@ -2435,10 +2435,19 @@ impl<T: ClusterTransport> NodeController<T> {
             .as_ref()
             .and_then(|d| d.get("hydrate_entity"))
             .and_then(serde_json::Value::as_str);
+        let primary_only = payload_value
+            .as_ref()
+            .and_then(|d| d.get("primary_only"))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
 
         let entities = self.db_list(entity);
         let mut items: Vec<serde_json::Value> = entities
             .iter()
+            .filter(|e| {
+                !primary_only
+                    || self.holds_primary_role(super::db::data_partition(entity, e.id_str()))
+            })
             .filter_map(|e| {
                 let data = Self::with_record_id(serde_json::from_slice(&e.data).ok()?, e.id_str());
                 if !Self::matches_filters(&data, &filters) {
@@ -2468,10 +2477,22 @@ impl<T: ClusterTransport> NodeController<T> {
             .collect();
         items.truncate(MAX_LIST_RESULTS);
 
-        let result = serde_json::json!({
-            "status": "ok",
-            "data": items
-        });
+        let result = if primary_only {
+            let primary_partitions: Vec<u16> = PartitionId::all()
+                .filter(|partition| self.holds_primary_role(*partition))
+                .map(PartitionId::get)
+                .collect();
+            serde_json::json!({
+                "status": "ok",
+                "data": items,
+                "primary_partitions": primary_partitions
+            })
+        } else {
+            serde_json::json!({
+                "status": "ok",
+                "data": items
+            })
+        };
         serde_json::to_vec(&result).unwrap_or_default()
     }
 
