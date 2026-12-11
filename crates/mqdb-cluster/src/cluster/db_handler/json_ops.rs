@@ -712,6 +712,9 @@ impl DbRequestHandler {
         let response_topic = ctx.response_topic;
         let correlation_data = ctx.correlation_data;
 
+        if let Err(error) = controller.create_precondition(entity, id) {
+            return JsonOpResult::Response(helpers::json_record_write_failure(entity, id, error));
+        }
         if let Some(obj) = data.as_object_mut() {
             obj.remove(mqdb_core::protocol::FK_EXPECTED_FIELD);
         }
