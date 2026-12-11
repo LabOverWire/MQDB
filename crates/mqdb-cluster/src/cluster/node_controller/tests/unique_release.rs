@@ -234,3 +234,89 @@ async fn an_update_refused_on_a_local_conflict_releases_the_remote_reserves_alre
         (vec![remote_field.clone()], vec![remote_field])
     );
 }
+
+#[tokio::test]
+async fn a_forwarded_replay_of_a_create_whose_claim_is_remote_says_the_record_exists() {
+    use crate::cluster::db::unique_partition;
+    let seat = serde_json::to_vec(&json!("S1")).unwrap();
+    let claim_partition = unique_partition("hold", "seat", &seat);
+    assert_ne!(data_partition("hold", "h1"), claim_partition);
+    assert_ne!(data_partition("hold", "h2"), claim_partition);
+    let mut ctrl = controller_where(
+        None,
+        |p| {
+            if p == claim_partition {
+                node(2)
+            } else {
+                node(1)
+            }
+        },
+        &[],
+    );
+    ctrl.constraint_add(&ClusterConstraint::unique("hold", "uniq_seat", "seat").unwrap())
+        .await
+        .unwrap();
+    let record = json!({"id": "h1", "seat": "S1", "_version": 1});
+    crate::cluster::test_support::put_record(
+        &ctrl.stores().db_data,
+        "hold",
+        "h1",
+        &serde_json::to_vec(&record).unwrap(),
+        1,
+    );
+
+    let replay = forwarded(
+        JsonDbOp::Create,
+        "hold",
+        "h1",
+        &json!({"id": "h1", "seat": "S1"}),
+    );
+    let work = ctrl
+        .handle_json_db_request(node(3), data_partition("hold", "h1"), &replay)
+        .await;
+
+    assert!(work.is_none(), "a replay must not wait on a unique reserve");
+    let sent = ctrl.transport().sent_messages();
+    let replies: Vec<Value> = sent
+        .iter()
+        .filter_map(|(_, m)| match m {
+            ClusterMessage::JsonDbResponse(r) => Some(serde_json::from_slice(&r.payload).unwrap()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(replies.len(), 1, "{replies:?}");
+    assert_eq!(replies[0]["code"], 409, "{replies:?}");
+    assert_eq!(
+        replies[0]["message"], "entity already exists",
+        "{replies:?}"
+    );
+    assert!(
+        !sent
+            .iter()
+            .any(|(_, m)| matches!(m, ClusterMessage::UniqueReserveRequest(_))),
+        "a replay must not take a reserve on the claim holder"
+    );
+    let stored: Value = serde_json::from_slice(&ctrl.db_get("hold", "h1").unwrap().data).unwrap();
+    assert_eq!(stored, record);
+
+    let other_id = forwarded(
+        JsonDbOp::Create,
+        "hold",
+        "h2",
+        &json!({"id": "h2", "seat": "S1"}),
+    );
+    let work = ctrl
+        .handle_json_db_request(node(3), data_partition("hold", "h2"), &other_id)
+        .await;
+    assert!(
+        matches!(work, Some(PendingConstraintWork::Unique(_))),
+        "a new id must still reserve its unique value on the claim holder"
+    );
+    let reserves: Vec<NodeId> = ctrl
+        .transport()
+        .sent_messages()
+        .into_iter()
+        .filter_map(|(to, m)| matches!(m, ClusterMessage::UniqueReserveRequest(_)).then_some(to))
+        .collect();
+    assert_eq!(reserves, vec![node(2)]);
+}

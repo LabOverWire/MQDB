@@ -205,6 +205,18 @@ impl<T: ClusterTransport> NodeController<T> {
             .db_create_write(entity_type, id, data, timestamp_ms)
     }
 
+    pub(crate) fn create_precondition(
+        &self,
+        entity_type: &str,
+        id: &str,
+    ) -> Result<(), super::db::DbDataStoreError> {
+        self.require_primary_role(entity_type, id)?;
+        if self.stores.db_data.contains(entity_type, id) {
+            return Err(super::db::DbDataStoreError::AlreadyExists);
+        }
+        Ok(())
+    }
+
     fn require_primary_role(
         &self,
         entity_type: &str,
@@ -1835,6 +1847,12 @@ impl<T: ClusterTransport> NodeController<T> {
         } else {
             crate::cluster::db::generate_id_for_partition(entity, partition)
         };
+        if let Err(error) = self.create_precondition(entity, &id) {
+            return (
+                crate::cluster::db_handler::helpers::json_record_write_failure(entity, &id, error),
+                None,
+            );
+        }
         let request_id = uuid::Uuid::new_v4().to_string();
         let now_ms = Self::current_time_ms();
 
