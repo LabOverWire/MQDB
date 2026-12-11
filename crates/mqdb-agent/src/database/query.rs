@@ -5,6 +5,7 @@ use super::Database;
 use super::crud::VisibleChildren;
 use mqdb_core::entity::Entity;
 use mqdb_core::error::{Error, Result};
+use mqdb_core::index::IndexManager;
 use mqdb_core::keys;
 use mqdb_core::query::{RangeBound, compare_by_sort};
 use mqdb_core::types::{Filter, FilterOp, MAX_FILTERS, MAX_SORT_FIELDS, Pagination, SortOrder};
@@ -372,8 +373,15 @@ impl Database {
                 return if ids.is_empty() {
                     Ok(vec![])
                 } else {
-                    self.list_from_index_ids(entity_name, &ids, filters, sink, scope)
-                        .await
+                    self.list_from_index_ids(
+                        entity_name,
+                        &ids,
+                        filters,
+                        sink,
+                        scope,
+                        &index_manager,
+                    )
+                    .await
                 };
             }
         }
@@ -390,7 +398,7 @@ impl Database {
             )?;
             if !ids.is_empty() {
                 return self
-                    .list_from_index_ids(entity_name, &ids, filters, sink, scope)
+                    .list_from_index_ids(entity_name, &ids, filters, sink, scope, &index_manager)
                     .await;
             }
         }
@@ -411,7 +419,7 @@ impl Database {
             return Ok(None);
         };
 
-        let (lower, upper, _consumed) = mqdb_core::query::collect_range_bounds(filters, &field)?;
+        let (lower, upper, _) = mqdb_core::query::collect_range_bounds(filters, &field)?;
 
         Ok(Some((field, lower, upper)))
     }
@@ -423,7 +431,11 @@ impl Database {
         filters: &[Filter],
         mut sink: RowSink<'_>,
         scope: &mut RowScope<'_>,
+        index_manager: &IndexManager,
     ) -> Result<Vec<Value>> {
+        let indexed_fields = index_manager
+            .get_indexed_fields(entity_name)
+            .map_or(&[][..], Vec::as_slice);
         for id in ids {
             if sink.is_full() {
                 break;
@@ -440,7 +452,7 @@ impl Database {
                     }
                 }
                 Err(Error::NotFound { .. }) => {
-                    match self.purge_stale_index_entries(entity_name, id) {
+                    match self.purge_stale_index_entries(entity_name, id, indexed_fields) {
                         Ok(0) => tracing::debug!(
                             entity = entity_name,
                             id = %id,
@@ -466,7 +478,12 @@ impl Database {
         Ok(sink.into_rows())
     }
 
-    fn purge_stale_index_entries(&self, entity_name: &str, id: &str) -> Result<usize> {
+    fn purge_stale_index_entries(
+        &self,
+        entity_name: &str,
+        id: &str,
+        indexed_fields: &[String],
+    ) -> Result<usize> {
         let data_key = keys::encode_data_key(entity_name, id);
         if self.storage.get(&data_key)?.is_some() {
             return Ok(0);
@@ -487,7 +504,14 @@ impl Database {
         let mut batch = self.storage.batch();
         let mut removed = 0usize;
         for key in candidate_keys {
-            if key.ends_with(&id_suffix) {
+            if key.ends_with(&id_suffix)
+                && self.index_key_is_stale(
+                    entity_name,
+                    &key,
+                    &key[entity_index_prefix.len()..],
+                    indexed_fields,
+                )?
+            {
                 batch.remove(key);
                 removed += 1;
             }
@@ -496,6 +520,43 @@ impl Database {
             batch.commit()?;
         }
         Ok(removed)
+    }
+
+    fn index_key_is_stale(
+        &self,
+        entity_name: &str,
+        key: &[u8],
+        key_rest: &[u8],
+        indexed_fields: &[String],
+    ) -> Result<bool> {
+        let mut attributed = false;
+        for field in indexed_fields {
+            let Some(value_and_id) = key_rest
+                .strip_prefix(field.as_bytes())
+                .and_then(|rest| rest.strip_prefix(&[keys::SEPARATOR]))
+            else {
+                continue;
+            };
+            attributed = true;
+            for (at, _) in value_and_id
+                .iter()
+                .enumerate()
+                .filter(|(_, byte)| **byte == keys::SEPARATOR)
+            {
+                if let Ok(candidate) = std::str::from_utf8(&value_and_id[at + 1..])
+                    && IndexManager::record_holds_key(
+                        &self.storage,
+                        entity_name,
+                        field,
+                        candidate,
+                        key,
+                    )?
+                {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(attributed)
     }
 
     /// # Errors
@@ -666,7 +727,7 @@ mod stale_index_tests {
 
     #[tokio::test]
     async fn second_add_index_keeps_first_field_indexed() {
-        let (_tmp, db) = test_db().await;
+        let (tmp, db) = test_db().await;
         db.add_index("users".to_string(), vec!["email".to_string()])
             .await
             .unwrap();
@@ -698,11 +759,12 @@ mod stale_index_tests {
             db.storage.get(&username_key).unwrap().is_some(),
             "second indexed field must be indexed"
         );
+        drop(tmp);
     }
 
     #[tokio::test]
     async fn list_purges_stale_index_entry_for_missing_row() {
-        let (_tmp, db) = test_db().await;
+        let (tmp, db) = test_db().await;
         db.add_index("users".to_string(), vec!["email".to_string()])
             .await
             .unwrap();
@@ -758,11 +820,169 @@ mod stale_index_tests {
             db.storage.get(&real_key).unwrap().is_some(),
             "live index entry must survive self-heal",
         );
+        drop(tmp);
+    }
+
+    #[tokio::test]
+    async fn purge_keeps_the_index_entry_of_a_live_id_ending_in_the_purged_id() {
+        let (tmp, db) = test_db().await;
+        db.add_index("items".to_string(), vec!["tag".to_string()])
+            .await
+            .unwrap();
+        db.restore_record("items".to_string(), json!({ "id": "a/b", "tag": "x" }))
+            .await
+            .unwrap();
+
+        let live_value = keys::encode_value_for_index(&json!("x")).unwrap();
+        let live_key = keys::encode_index_key("items", "tag", &live_value, "a/b");
+        let stale_value = keys::encode_value_for_index(&json!("y")).unwrap();
+        let stale_key = keys::encode_index_key("items", "tag", &stale_value, "b");
+        let mut batch = db.storage.batch();
+        batch.insert(stale_key.clone(), Vec::new());
+        batch.commit().unwrap();
+
+        assert_eq!(
+            db.purge_stale_index_entries("items", "b", &["tag".to_string()])
+                .unwrap(),
+            1
+        );
+        assert!(db.storage.get(&stale_key).unwrap().is_none());
+        assert!(
+            db.storage.get(&live_key).unwrap().is_some(),
+            "the entry of a/b must survive a purge of b"
+        );
+        drop(tmp);
+    }
+
+    #[tokio::test]
+    async fn list_purge_keeps_the_live_entry_of_an_indexed_field_with_a_slash() {
+        let (tmp, db) = test_db().await;
+        db.add_index("items".to_string(), vec!["tag".to_string()])
+            .await
+            .unwrap();
+        db.add_index("items".to_string(), vec!["f/g".to_string()])
+            .await
+            .unwrap();
+        db.restore_record("items".to_string(), json!({ "id": "a/b", "f/g": "v" }))
+            .await
+            .unwrap();
+
+        let live_value = keys::encode_value_for_index(&json!("v")).unwrap();
+        let live_key = keys::encode_index_key("items", "f/g", &live_value, "a/b");
+        let stale_value = keys::encode_value_for_index(&json!("x")).unwrap();
+        let stale_key = keys::encode_index_key("items", "tag", &stale_value, "b");
+        let mut batch = db.storage.batch();
+        batch.insert(stale_key.clone(), Vec::new());
+        batch.commit().unwrap();
+
+        let rows = db
+            .list(
+                "items".to_string(),
+                vec![Filter {
+                    field: "tag".to_string(),
+                    op: FilterOp::Eq,
+                    value: json!("x"),
+                }],
+                vec![],
+                None,
+                vec![],
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(rows.is_empty());
+        assert!(db.storage.get(&stale_key).unwrap().is_none());
+        assert!(
+            db.storage.get(&live_key).unwrap().is_some(),
+            "the f/g entry of a/b must survive a purge of b"
+        );
+        drop(tmp);
+    }
+
+    #[tokio::test]
+    async fn purge_removes_a_stale_entry_whose_tail_names_a_record_holding_another_value() {
+        let (tmp, db) = test_db().await;
+        db.add_index("items".to_string(), vec!["tag".to_string()])
+            .await
+            .unwrap();
+        db.restore_record("items".to_string(), json!({ "id": "y/b", "tag": "q" }))
+            .await
+            .unwrap();
+
+        let stale_value = keys::encode_value_for_index(&json!("x/y")).unwrap();
+        let stale_key = keys::encode_index_key("items", "tag", &stale_value, "b");
+        let mut batch = db.storage.batch();
+        batch.insert(stale_key.clone(), Vec::new());
+        batch.commit().unwrap();
+
+        assert_eq!(
+            db.purge_stale_index_entries("items", "b", &["tag".to_string()])
+                .unwrap(),
+            1
+        );
+        assert!(db.storage.get(&stale_key).unwrap().is_none());
+        let live_value = keys::encode_value_for_index(&json!("q")).unwrap();
+        let live_key = keys::encode_index_key("items", "tag", &live_value, "y/b");
+        assert!(db.storage.get(&live_key).unwrap().is_some());
+        drop(tmp);
+    }
+
+    #[tokio::test]
+    async fn list_heals_a_stale_unique_entry_whose_tail_names_a_live_id() {
+        let (tmp, db) = test_db().await;
+        db.add_index("items".to_string(), vec!["tag".to_string()])
+            .await
+            .unwrap();
+        db.add_unique_constraint("items".to_string(), vec!["tag".to_string()])
+            .await
+            .unwrap();
+        db.restore_record("items".to_string(), json!({ "id": "x/b", "tag": "q" }))
+            .await
+            .unwrap();
+
+        let stale_value = keys::encode_value_for_index(&json!("x")).unwrap();
+        let stale_key = keys::encode_index_key("items", "tag", &stale_value, "b");
+        let mut batch = db.storage.batch();
+        batch.insert(stale_key.clone(), Vec::new());
+        batch.commit().unwrap();
+
+        let rows = db
+            .list(
+                "items".to_string(),
+                vec![Filter {
+                    field: "tag".to_string(),
+                    op: FilterOp::Eq,
+                    value: json!("x"),
+                }],
+                vec![],
+                None,
+                vec![],
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(rows.is_empty());
+        assert!(
+            db.storage.get(&stale_key).unwrap().is_none(),
+            "the stale entry of b must be purged although x/b is a live id"
+        );
+
+        db.create(
+            "items".to_string(),
+            json!({ "id": "c", "tag": "x" }),
+            None,
+            None,
+            None,
+            &ScopeConfig::default(),
+        )
+        .await
+        .expect("tag x is free once the stale entry is purged");
+        drop(tmp);
     }
 
     #[tokio::test]
     async fn purge_skips_when_row_was_recreated_before_heal() {
-        let (_tmp, db) = test_db().await;
+        let (tmp, db) = test_db().await;
         db.add_index("users".to_string(), vec!["email".to_string()])
             .await
             .unwrap();
@@ -785,11 +1005,14 @@ mod stale_index_tests {
         batch.insert(stray_key.clone(), Vec::new());
         batch.commit().unwrap();
 
-        let removed = db.purge_stale_index_entries("users", "ghost").unwrap();
+        let removed = db
+            .purge_stale_index_entries("users", "ghost", &["email".to_string()])
+            .unwrap();
         assert_eq!(removed, 0, "must not purge when data row still exists");
         assert!(
             db.storage.get(&stray_key).unwrap().is_some(),
             "stray entry must remain when row exists (race-safe)",
         );
+        drop(tmp);
     }
 }

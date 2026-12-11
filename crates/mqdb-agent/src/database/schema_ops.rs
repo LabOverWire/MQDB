@@ -97,9 +97,6 @@ impl Database {
         Ok(())
     }
 
-    /// Register an index only if the entity is not already indexed on all of `fields`.
-    /// Idempotent: skips the reindex scan when the index already exists.
-    ///
     /// # Errors
     /// Returns an error if field validation or persisting the index fails.
     pub async fn ensure_index(&self, entity: String, fields: Vec<String>) -> Result<()> {
@@ -169,10 +166,11 @@ impl Database {
                 "a unique constraint needs at least one field and no empty field names".into(),
             ));
         }
-        let constraint = Constraint::Unique(UniqueConstraint::new(entity.clone(), fields.clone()));
+        let unique = UniqueConstraint::new(entity.clone(), fields.clone());
+        let constraint = Constraint::Unique(unique.clone());
         self.refuse_existing_constraint(&constraint).await?;
 
-        self.add_index(entity.clone(), fields.clone()).await?;
+        self.add_index(entity.clone(), fields).await?;
 
         let mut batch = self.storage.batch();
 
@@ -181,19 +179,12 @@ impl Database {
         for (key, value) in self.storage.prefix_scan(&prefix)? {
             let (_, id) = keys::decode_data_key(&key)?;
             let record = Entity::deserialize(entity.clone(), id, &value)?;
-            for field in &fields {
-                if let Some(v) = record.get_field(field) {
-                    let value_bytes = keys::encode_value_for_index(v)?;
-                    let guard = keys::encode_unique_guard_key(&entity, field, &value_bytes);
-                    if !seen.insert(guard.clone()) {
-                        return Err(Error::UniqueViolation {
-                            entity: entity.clone(),
-                            field: field.clone(),
-                            value: String::from_utf8_lossy(&value_bytes).to_string(),
-                        });
-                    }
-                    batch.insert(guard, record.id.as_bytes().to_vec());
+            if let Some(values) = unique.encoded_values(&record)? {
+                let guard = unique.guard_key_for(&values);
+                if !seen.insert(guard.clone()) {
+                    return Err(unique.violation(&values));
                 }
+                batch.insert(guard, record.id.as_bytes().to_vec());
             }
         }
 

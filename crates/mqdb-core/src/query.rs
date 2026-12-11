@@ -153,21 +153,60 @@ pub fn build_range_keys(
     (start, end)
 }
 
-#[must_use]
-pub fn extract_ids_from_index_keys(entries: &[(Vec<u8>, Vec<u8>)]) -> Vec<String> {
-    let mut ids = Vec::new();
-    for (key, _) in entries {
-        if let Some(id) = extract_id_from_index_key(key) {
-            ids.push(id);
-        }
-    }
-    ids
+#[derive(Debug, PartialEq, Eq)]
+pub enum IndexKeyIds {
+    Exact(String),
+    Ambiguous(Vec<String>),
 }
 
 #[must_use]
-pub fn extract_id_from_index_key(key: &[u8]) -> Option<String> {
-    let last_slash = key.iter().rposition(|&b| b == b'/')?;
-    String::from_utf8(key[last_slash + 1..].to_vec()).ok()
+pub fn index_field_prefix(prefix: &str, entity: &str, fields: &[String]) -> Vec<u8> {
+    format!("{prefix}/{entity}/{}/", fields.join("_")).into_bytes()
+}
+
+#[must_use]
+pub fn nests_under(field: &str, other: &str) -> bool {
+    other
+        .strip_prefix(field)
+        .is_some_and(|rest| rest.starts_with('/'))
+}
+
+#[must_use]
+pub fn index_key_ids(key: &[u8], field_prefix: &[u8], value: Option<&[u8]>) -> Option<IndexKeyIds> {
+    let rest = key.strip_prefix(field_prefix)?;
+    match value {
+        Some(value) => id_after_value(rest, value),
+        None => ids_after_any_value(rest),
+    }
+}
+
+fn id_after_value(rest: &[u8], value: &[u8]) -> Option<IndexKeyIds> {
+    let id_bytes = rest.strip_prefix(value)?.strip_prefix(&[keys::SEPARATOR])?;
+    let id = String::from_utf8(id_bytes.to_vec()).ok()?;
+    if id_bytes.contains(&keys::SEPARATOR) {
+        Some(IndexKeyIds::Ambiguous(vec![id]))
+    } else {
+        Some(IndexKeyIds::Exact(id))
+    }
+}
+
+fn ids_after_any_value(rest: &[u8]) -> Option<IndexKeyIds> {
+    let separators: Vec<usize> = rest
+        .iter()
+        .enumerate()
+        .filter(|(_, byte)| **byte == keys::SEPARATOR)
+        .map(|(at, _)| at)
+        .collect();
+    let ids: Vec<String> = separators
+        .iter()
+        .rev()
+        .filter_map(|at| String::from_utf8(rest[at + 1..].to_vec()).ok())
+        .collect();
+    match (separators.len(), ids.len()) {
+        (_, 0) => None,
+        (1, _) => ids.into_iter().next().map(IndexKeyIds::Exact),
+        _ => Some(IndexKeyIds::Ambiguous(ids)),
+    }
 }
 
 #[must_use]
@@ -199,9 +238,9 @@ pub fn build_index_key(
         encoded_values.extend_from_slice(&encoded);
     }
 
-    let prefix_str = format!("{prefix}/{entity}/{}/", fields.join("_"));
-    let mut key = Vec::with_capacity(prefix_str.len() + encoded_values.len() + 1 + id.len());
-    key.extend_from_slice(prefix_str.as_bytes());
+    let field_prefix = index_field_prefix(prefix, entity, fields);
+    let mut key = Vec::with_capacity(field_prefix.len() + encoded_values.len() + 1 + id.len());
+    key.extend_from_slice(&field_prefix);
     key.extend_from_slice(&encoded_values);
     key.push(b'/');
     key.extend_from_slice(id.as_bytes());
@@ -228,9 +267,9 @@ pub fn build_unique_index_prefix(
         encoded_values.extend_from_slice(&encoded);
     }
 
-    let prefix_str = format!("{prefix}/{entity}/{}/", fields.join("_"));
-    let mut result = Vec::with_capacity(prefix_str.len() + encoded_values.len() + 1);
-    result.extend_from_slice(prefix_str.as_bytes());
+    let field_prefix = index_field_prefix(prefix, entity, fields);
+    let mut result = Vec::with_capacity(field_prefix.len() + encoded_values.len() + 1);
+    result.extend_from_slice(&field_prefix);
     result.extend_from_slice(&encoded_values);
     result.push(b'/');
     Ok(Some(result))
@@ -379,10 +418,50 @@ mod tests {
     }
 
     #[test]
-    fn extract_id_from_index_key_works() {
+    fn index_key_ids_takes_the_id_after_the_field_prefix() {
         assert_eq!(
-            extract_id_from_index_key(b"idx/users/email/test@example.com/abc123"),
-            Some("abc123".into())
+            index_key_ids(
+                b"idx/users/email/test@example.com/abc123",
+                b"idx/users/email/",
+                None
+            ),
+            Some(IndexKeyIds::Exact("abc123".into()))
+        );
+    }
+
+    #[test]
+    fn index_key_ids_keeps_a_slash_in_the_id() {
+        assert_eq!(
+            index_key_ids(b"idx/users/tag/x/a/b", b"idx/users/tag/", Some(b"x")),
+            Some(IndexKeyIds::Ambiguous(vec!["a/b".into()]))
+        );
+    }
+
+    #[test]
+    fn index_key_ids_lists_every_split_when_the_value_is_unknown() {
+        assert_eq!(
+            index_key_ids(b"idx/users/tag/x/y/z", b"idx/users/tag/", None),
+            Some(IndexKeyIds::Ambiguous(vec!["z".into(), "y/z".into()]))
+        );
+    }
+
+    #[test]
+    fn index_key_ids_keeps_a_slash_in_the_value() {
+        assert_eq!(
+            index_key_ids(b"idx/users/tag/x/y/z", b"idx/users/tag/", Some(b"x/y")),
+            Some(IndexKeyIds::Exact("z".into()))
+        );
+    }
+
+    #[test]
+    fn index_key_ids_skips_keys_for_another_value() {
+        assert_eq!(
+            index_key_ids(b"idx/users/tag/xy/z", b"idx/users/tag/", Some(b"x")),
+            None
+        );
+        assert_eq!(
+            index_key_ids(b"idx/other/tag/x/z", b"idx/users/tag/", None),
+            None
         );
     }
 
@@ -448,13 +527,11 @@ mod tests {
     }
 
     #[test]
-    fn extract_ids_from_index_keys_works() {
-        let entries = vec![
-            (b"index/users/email/a@b.com/id1".to_vec(), vec![]),
-            (b"index/users/email/c@d.com/id2".to_vec(), vec![]),
-        ];
-        let ids = extract_ids_from_index_keys(&entries);
-        assert_eq!(ids, vec!["id1", "id2"]);
+    fn index_field_prefix_joins_fields() {
+        assert_eq!(
+            index_field_prefix("index", "users", &["a".into(), "b".into()]),
+            b"index/users/a_b/"
+        );
     }
 
     #[test]

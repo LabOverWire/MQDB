@@ -6,7 +6,7 @@ use crate::cluster::protocol::Operation;
 use crate::cluster::{NodeId, PartitionId};
 use bebytes::BeBytes;
 use std::collections::{BTreeMap, HashMap};
-use std::sync::RwLock;
+use std::sync::{PoisonError, RwLock};
 
 #[derive(Debug, Clone, PartialEq, Eq, BeBytes)]
 pub struct IndexEntry {
@@ -26,23 +26,34 @@ pub struct IndexEntry {
     pub record_id: Vec<u8>,
 }
 
+const HEX_DIGITS: &[u8; 16] = b"0123456789abcdef";
+
 fn encode_hex(bytes: &[u8]) -> String {
-    use std::fmt::Write;
     bytes
         .iter()
-        .fold(String::with_capacity(bytes.len() * 2), |mut acc, b| {
-            let _ = write!(acc, "{b:02x}");
-            acc
+        .flat_map(|b| {
+            [
+                char::from(HEX_DIGITS[usize::from(b >> 4)]),
+                char::from(HEX_DIGITS[usize::from(b & 0x0f)]),
+            ]
         })
+        .collect()
+}
+
+fn hex_digit(digit: u8) -> Option<u8> {
+    char::from(digit)
+        .to_digit(16)
+        .and_then(|value| u8::try_from(value).ok())
 }
 
 fn decode_hex(s: &str) -> Option<Vec<u8>> {
-    if !s.len().is_multiple_of(2) {
+    let bytes = s.as_bytes();
+    if !bytes.len().is_multiple_of(2) {
         return None;
     }
-    (0..s.len())
-        .step_by(2)
-        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
+    bytes
+        .chunks(2)
+        .map(|pair| Some((hex_digit(pair[0])? << 4) | hex_digit(pair[1])?))
         .collect()
 }
 
@@ -128,16 +139,13 @@ impl IndexStore {
         }
     }
 
-    /// # Panics
-    /// Panics if the internal lock is poisoned.
-    ///
     /// # Errors
     /// Returns `AlreadyExists` if the index entry already exists.
     pub fn add_entry(&self, entry: IndexEntry) -> Result<(), IndexStoreError> {
         let prefix = Self::prefix_key(entry.entity_str(), entry.field_str(), &entry.value);
         let suffix = Self::suffix_key(entry.data_partition(), entry.record_id_str());
 
-        let mut entries = self.entries.write().unwrap();
+        let mut entries = self.entries.write().unwrap_or_else(PoisonError::into_inner);
         let inner = entries.entry(prefix).or_default();
 
         if inner.contains_key(&suffix) {
@@ -148,9 +156,6 @@ impl IndexStore {
         Ok(())
     }
 
-    /// # Panics
-    /// Panics if the internal lock is poisoned.
-    ///
     /// # Errors
     /// Returns `NotFound` if the index entry does not exist.
     pub fn remove_entry(
@@ -164,7 +169,7 @@ impl IndexStore {
         let prefix = Self::prefix_key(entity, field, value);
         let suffix = Self::suffix_key(data_partition, record_id);
 
-        let mut entries = self.entries.write().unwrap();
+        let mut entries = self.entries.write().unwrap_or_else(PoisonError::into_inner);
         let inner = entries.get_mut(&prefix).ok_or(IndexStoreError::NotFound)?;
 
         let entry = inner.remove(&suffix).ok_or(IndexStoreError::NotFound)?;
@@ -176,12 +181,10 @@ impl IndexStore {
         Ok(entry)
     }
 
-    /// # Panics
-    /// Panics if the internal lock is poisoned.
     #[must_use]
     pub fn lookup(&self, entity: &str, field: &str, value: &[u8]) -> Vec<IndexEntry> {
         let prefix = Self::prefix_key(entity, field, value);
-        let entries = self.entries.read().unwrap();
+        let entries = self.entries.read().unwrap_or_else(PoisonError::into_inner);
 
         entries
             .get(&prefix)
@@ -189,13 +192,11 @@ impl IndexStore {
             .unwrap_or_default()
     }
 
-    /// # Panics
-    /// Panics if the internal lock is poisoned.
     #[must_use]
     pub fn count(&self) -> usize {
         self.entries
             .read()
-            .unwrap()
+            .unwrap_or_else(PoisonError::into_inner)
             .values()
             .map(BTreeMap::len)
             .sum()
@@ -211,9 +212,6 @@ impl IndexStore {
         IndexEntry::try_from_be_bytes(bytes).ok().map(|(e, _)| e)
     }
 
-    /// # Panics
-    /// Panics if the internal lock is poisoned.
-    ///
     /// # Errors
     /// Returns `SerializationError` if deserialization fails.
     pub fn apply_replicated(
@@ -228,27 +226,15 @@ impl IndexStore {
                 self.add_entry(entry).or(Ok(()))
             }
             Operation::Delete => {
-                let parts: Vec<&str> = id.strip_prefix("gidx/").unwrap_or(id).split('/').collect();
-                if parts.len() >= 4 {
-                    let entity = parts[0];
-                    let field = parts[1];
-                    let value_hex = parts[2];
-                    let rest = &parts[3..];
-
-                    if rest.len() >= 2 {
-                        let data_partition_str = rest[rest.len() - 2];
-                        let record_id = rest[rest.len() - 1];
-
-                        if let Ok(dp) = data_partition_str
-                            .strip_prefix('p')
-                            .unwrap_or(data_partition_str)
-                            .parse::<u16>()
-                            && let Some(p) = PartitionId::new(dp)
-                        {
-                            let value = decode_hex(value_hex).unwrap_or_default();
-                            self.remove_entry(entity, field, &value, p, record_id).ok();
-                        }
-                    }
+                if let Some(key) = ParsedIndexKey::parse(id) {
+                    self.remove_entry(
+                        key.entity,
+                        key.field,
+                        &key.value,
+                        key.data_partition,
+                        key.record_id,
+                    )
+                    .ok();
                 }
                 Ok(())
             }
@@ -274,11 +260,9 @@ impl IndexStore {
         format!("p{}/{record_id}", data_partition.get())
     }
 
-    /// # Panics
-    /// Panics if the internal lock is poisoned.
     #[must_use]
     pub fn export_for_partition(&self, partition: PartitionId) -> Vec<u8> {
-        let entries = self.entries.read().unwrap();
+        let entries = self.entries.read().unwrap_or_else(PoisonError::into_inner);
         let encoded: Vec<Vec<u8>> = entries
             .values()
             .flat_map(BTreeMap::values)
@@ -298,9 +282,6 @@ impl IndexStore {
         super::data_store::join_snapshot_entries(&encoded)
     }
 
-    /// # Panics
-    /// Panics if the internal lock is poisoned.
-    ///
     /// # Errors
     /// Returns `SerializationError` if an entry fails to deserialize.
     /// Entries that already exist on the destination are silently ignored
@@ -344,10 +325,8 @@ impl IndexStore {
         Ok(imported)
     }
 
-    /// # Panics
-    /// Panics if the internal lock is poisoned.
     pub fn clear_partition(&self, partition: PartitionId) -> usize {
-        let mut entries = self.entries.write().unwrap();
+        let mut entries = self.entries.write().unwrap_or_else(PoisonError::into_inner);
         let mut removed = 0;
         entries.retain(|_, inner| {
             let before = inner.len();
@@ -365,6 +344,39 @@ impl std::fmt::Debug for IndexStore {
             .field("node_id", &self.node_id)
             .field("entry_count", &self.count())
             .finish_non_exhaustive()
+    }
+}
+
+struct ParsedIndexKey<'k> {
+    entity: &'k str,
+    field: &'k str,
+    value: Vec<u8>,
+    data_partition: PartitionId,
+    record_id: &'k str,
+}
+
+impl<'k> ParsedIndexKey<'k> {
+    fn parse(key: &'k str) -> Option<Self> {
+        let mut parts = key.strip_prefix("gidx/").unwrap_or(key).splitn(5, '/');
+        let entity = parts.next()?;
+        let field = parts.next()?;
+        let value_hex = parts.next()?;
+        let partition = parts.next()?;
+        let record_id = parts.next()?;
+        let data_partition = PartitionId::new(
+            partition
+                .strip_prefix('p')
+                .unwrap_or(partition)
+                .parse::<u16>()
+                .ok()?,
+        )?;
+        Some(Self {
+            entity,
+            field,
+            value: decode_hex(value_hex)?,
+            data_partition,
+            record_id,
+        })
     }
 }
 
@@ -640,6 +652,45 @@ mod tests {
             .unwrap();
 
         assert!(store.lookup("users", "email", b"a@x.com").is_empty());
+    }
+
+    #[test]
+    fn a_replicated_delete_removes_the_entry_of_an_id_with_a_slash() {
+        let store = IndexStore::new(node(1));
+        let entry = IndexEntry::create("users", "email", b"a@x.com", partition(3), "a/b").unwrap();
+        store.add_entry(entry.clone()).unwrap();
+
+        store
+            .apply_replicated(Operation::Delete, &index_key(&entry), &[])
+            .unwrap();
+
+        assert!(store.lookup("users", "email", b"a@x.com").is_empty());
+    }
+
+    #[test]
+    fn a_replicated_delete_with_an_invalid_hex_value_removes_nothing() {
+        let store = IndexStore::new(node(1));
+        let entry = IndexEntry::create("users", "email", b"", partition(3), "u1").unwrap();
+        store.add_entry(entry).unwrap();
+
+        store
+            .apply_replicated(Operation::Delete, "gidx/users/email/zz/p3/u1", &[])
+            .unwrap();
+
+        assert_eq!(store.lookup("users", "email", b"").len(), 1);
+    }
+
+    #[test]
+    fn a_replicated_delete_of_a_key_with_non_ascii_after_a_slashed_field_does_not_panic() {
+        let store = IndexStore::new(node(1));
+        let entry = IndexEntry::create("e", "f/a\u{e9}b", b"v", partition(3), "x").unwrap();
+        store.add_entry(entry.clone()).unwrap();
+
+        assert!(
+            store
+                .apply_replicated(Operation::Delete, &index_key(&entry), &[])
+                .is_ok()
+        );
     }
 
     #[test]
