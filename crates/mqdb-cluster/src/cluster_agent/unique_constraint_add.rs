@@ -5,7 +5,7 @@ use super::{ClusterTransportKind, ClusteredAgent};
 use crate::cluster::db::ClusterConstraint;
 use crate::cluster::node_controller::NodeController;
 use crate::cluster::node_controller::unique_scan::{
-    UNIQUE_SCAN_TIMEOUT_MS, UniqueScanFailure, UniqueScanResult,
+    UNIQUE_SCAN_TIMEOUT_MS, UniqueScan, UniqueScanFailure,
 };
 use mqdb_agent::response_limit::{ReplyKind, publish_reply};
 use mqdb_core::transport::{ErrorCode, Response};
@@ -13,7 +13,7 @@ use mqdb_core::types::MAX_LIST_RESULTS;
 use serde_json::Value;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{RwLock, oneshot};
+use tokio::sync::RwLock;
 
 pub(super) enum AdminReply {
     Ready(Response),
@@ -23,14 +23,14 @@ pub(super) enum AdminReply {
 pub(super) struct PendingUniqueAdd {
     controller: Arc<RwLock<NodeController<ClusterTransportKind>>>,
     constraint: ClusterConstraint,
-    scan: oneshot::Receiver<UniqueScanResult>,
+    scan: UniqueScan,
 }
 
 impl PendingUniqueAdd {
     pub(super) fn new(
         controller: Arc<RwLock<NodeController<ClusterTransportKind>>>,
         constraint: ClusterConstraint,
-        scan: oneshot::Receiver<UniqueScanResult>,
+        scan: UniqueScan,
     ) -> Self {
         Self {
             controller,
@@ -40,11 +40,21 @@ impl PendingUniqueAdd {
     }
 
     pub(super) async fn finish(self) -> Response {
-        let scanned =
-            tokio::time::timeout(Duration::from_millis(UNIQUE_SCAN_TIMEOUT_MS), self.scan).await;
+        let scanned = tokio::time::timeout(
+            Duration::from_millis(UNIQUE_SCAN_TIMEOUT_MS),
+            self.scan.result,
+        )
+        .await;
         let result = match scanned {
             Ok(Ok(result)) => result,
-            Ok(Err(_)) | Err(_) => Err(UniqueScanFailure::TimedOut),
+            Ok(Err(_)) => Err(UniqueScanFailure::TimedOut),
+            Err(_) => {
+                self.controller
+                    .write()
+                    .await
+                    .abandon_unique_scan(self.scan.id);
+                Err(UniqueScanFailure::TimedOut)
+            }
         };
         match result {
             Ok(None) => {
@@ -102,6 +112,13 @@ fn scan_failure_response(constraint: &ClusterConstraint, failure: &UniqueScanFai
             format!(
                 "cannot check {entity} for duplicate values: node {} is unreachable",
                 node.get()
+            ),
+        ),
+        UniqueScanFailure::Unanswered(partition) => Response::error(
+            ErrorCode::Internal,
+            format!(
+                "cannot check {entity} for duplicate values: no node answered as primary of partition {}",
+                partition.get()
             ),
         ),
         UniqueScanFailure::TimedOut => Response::error(

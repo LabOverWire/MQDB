@@ -1113,6 +1113,17 @@ mod tests {
         format!("127.0.0.1:{port}")
     }
 
+    fn single_node_agent(data_dir: &std::path::Path) -> ClusteredAgent {
+        let agent =
+            ClusteredAgent::new(ClusterConfig::new(1, data_dir.to_path_buf(), vec![])).unwrap();
+        let mut ctrl = agent.controller.try_write().unwrap();
+        for partition in crate::cluster::PartitionId::all() {
+            ctrl.become_primary(partition, crate::cluster::Epoch::new(1));
+        }
+        drop(ctrl);
+        agent
+    }
+
     struct AdminHarness {
         agent: ClusteredAgent,
         admin_client: mqtt5::MqttClient,
@@ -1130,8 +1141,7 @@ mod tests {
 
         async fn start(data_dir: &std::path::Path) -> Self {
             let address = start_broker().await;
-            let agent =
-                ClusteredAgent::new(ClusterConfig::new(1, data_dir.to_path_buf(), vec![])).unwrap();
+            let agent = single_node_agent(data_dir);
             let admin_client = mqtt5::MqttClient::new("mqdb-admin-1");
             admin_client.connect(&address).await.unwrap();
             let (tx, requests) = flume::bounded(4);
@@ -1295,9 +1305,9 @@ mod tests {
 
     impl ConstraintHarness {
         fn start(data_dir: &std::path::Path) -> Self {
-            let agent =
-                ClusteredAgent::new(ClusterConfig::new(1, data_dir.to_path_buf(), vec![])).unwrap();
-            Self { agent }
+            Self {
+                agent: single_node_agent(data_dir),
+            }
         }
 
         async fn set_schema(&self, entity: &str, fields: &Value) {

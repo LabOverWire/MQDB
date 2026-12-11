@@ -305,10 +305,12 @@ While a partition is briefly unsealed after a promotion, a unique create fails c
 Adding a unique constraint checks the records already stored, in both modes, and refuses the add with
 `400` `unique constraint violation: <entity>.<field> value '<value>' already exists` when two records
 share a value. In cluster mode the node that receives the add asks every partition primary and every
-live node for its records of the entity and checks them before it stores the constraint. It refuses
-with `500` when a node does not answer within 10 seconds, and with `413` when a node holds 10,000 or
-more records of the entity, because such a list is cut at that size and cannot prove the values
-distinct. A partition whose primary is down makes the add fail with `500` until failover moves it.
+live node for the records of the partitions it is primary for, and checks them before it stores the
+constraint. Copies a node keeps of partitions it is not primary for, such as those left behind after a
+rebalance, are not counted. It refuses with `500` when a node does not answer within 10 seconds or
+when some partition has no node answering as its primary (a primary that is down or moving during the
+check), and with `413` when a node holds 10,000 or more records of the entity, because such a list is
+cut at that size and cannot prove the values distinct.
 Each node claims the values of the records it is primary for as soon as it receives the constraint,
 instead of at the next 10-second reconcile. The add answers before those claims land, so a create
 sent right after the answer can still reuse a stored value for a short time (well under a second in

@@ -515,8 +515,13 @@ mqdb create gadgets --data '{"code": "dup"}' --broker 127.0.0.1:1885 --user admi
 409: the nodes claim the stored values as soon as they receive the constraint, not at the next
 10-second reconcile. A create sent within a fraction of a second of the add's answer can still get
 through, because the add answers before the claims land. If a node does not answer the add's check
-within 10 seconds, or a partition's primary is down, the add fails with 500; if a node holds 10,000 or
-more records of the entity it fails with 413.
+within 10 seconds, or no node answers as primary of some partition (down or moving), the add fails
+with 500; if a node holds 10,000 or more records of the entity it fails with 413.
+
+Also check that copies left behind by a rebalance do not count: create 60 records `s0`..`s59` with
+`v` = `v0`..`v59`, kill a node, wait for failover, restart it and wait for the rebalance, delete all 60
+(reads return 404), create `t10` with `v` = `v10`, then add a unique constraint on `v` from each node.
+**Expected:** every add succeeds.
 
 ### Foreign Key Across Nodes
 

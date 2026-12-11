@@ -3,26 +3,34 @@
 
 use super::protocol::{JsonDbOp, JsonDbRequest};
 use super::{ClusterMessage, ClusterTransport, NodeController, NodeId, PartitionId};
+use mqdb_core::partition::NUM_PARTITIONS;
 use mqdb_core::types::MAX_LIST_RESULTS;
 use std::collections::{BTreeSet, HashMap};
 use tokio::sync::oneshot;
 
 pub(crate) const UNIQUE_SCAN_TIMEOUT_MS: u64 = 10_000;
+pub(crate) const PRIMARY_ONLY_LIST: &[u8] = br#"{"primary_only":true}"#;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UniqueScanFailure {
     TooManyRecords,
     Refused(Vec<u8>),
     Unreachable(NodeId),
+    Unanswered(PartitionId),
     TimedOut,
 }
 
 pub type UniqueScanResult = Result<Option<serde_json::Value>, UniqueScanFailure>;
 
+pub(crate) struct UniqueScan {
+    pub(crate) id: u64,
+    pub(crate) result: oneshot::Receiver<UniqueScanResult>,
+}
+
 pub(crate) struct PendingUniqueScan {
     field: String,
     awaiting: BTreeSet<NodeId>,
-    started_at_ms: u64,
+    answered: [bool; NUM_PARTITIONS as usize],
     holders: HashMap<Vec<u8>, String>,
     reply: oneshot::Sender<UniqueScanResult>,
 }
@@ -30,7 +38,7 @@ pub(crate) struct PendingUniqueScan {
 #[derive(Default)]
 pub(crate) struct UniqueScans {
     next_id: u64,
-    pending: HashMap<u64, PendingUniqueScan>,
+    pub(super) pending: HashMap<u64, PendingUniqueScan>,
 }
 
 enum ScanProgress {
@@ -40,16 +48,33 @@ enum ScanProgress {
 
 impl PendingUniqueScan {
     fn absorb(mut self, payload: &[u8]) -> ScanProgress {
-        let Some(items) = serde_json::from_slice::<serde_json::Value>(payload)
-            .ok()
-            .and_then(|parsed| parsed.get("data").and_then(|d| d.as_array()).cloned())
+        let parsed = serde_json::from_slice::<serde_json::Value>(payload).ok();
+        let Some(items) = parsed
+            .as_ref()
+            .and_then(|reply| reply.get("data"))
+            .and_then(serde_json::Value::as_array)
         else {
             return ScanProgress::Done(self, Err(UniqueScanFailure::Refused(payload.to_vec())));
         };
         if items.len() >= MAX_LIST_RESULTS {
             return ScanProgress::Done(self, Err(UniqueScanFailure::TooManyRecords));
         }
-        for item in &items {
+        let partitions = parsed
+            .as_ref()
+            .and_then(|reply| reply.get("primary_partitions"))
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(serde_json::Value::as_u64);
+        for partition in partitions {
+            if let Some(answered) = usize::try_from(partition)
+                .ok()
+                .and_then(|index| self.answered.get_mut(index))
+            {
+                *answered = true;
+            }
+        }
+        for item in items {
             let (Some(id), Some(value)) = (
                 item.get("id").and_then(serde_json::Value::as_str),
                 item.get("data").and_then(|data| data.get(&self.field)),
@@ -68,43 +93,22 @@ impl PendingUniqueScan {
                 }
             }
         }
-        if self.awaiting.is_empty() {
-            ScanProgress::Done(self, Ok(None))
-        } else {
-            ScanProgress::Continue(self)
+        if !self.awaiting.is_empty() {
+            return ScanProgress::Continue(self);
+        }
+        let unanswered =
+            PartitionId::all().find(|partition| !self.answered[usize::from(partition.get())]);
+        match unanswered {
+            Some(partition) => {
+                ScanProgress::Done(self, Err(UniqueScanFailure::Unanswered(partition)))
+            }
+            None => ScanProgress::Done(self, Ok(None)),
         }
     }
 
     fn finish(self, result: UniqueScanResult) {
         if self.reply.send(result).is_err() {
             tracing::debug!(field = %self.field, "unique scan finished after its caller left");
-        }
-    }
-}
-
-impl UniqueScans {
-    fn allocate_id(&mut self) -> u64 {
-        self.next_id += 1;
-        self.next_id
-    }
-
-    fn expire(&mut self, now_ms: u64) {
-        let stale: Vec<u64> = self
-            .pending
-            .iter()
-            .filter(|(_, scan)| now_ms.saturating_sub(scan.started_at_ms) > UNIQUE_SCAN_TIMEOUT_MS)
-            .map(|(id, _)| *id)
-            .collect();
-        for id in stale {
-            if let Some(scan) = self.pending.remove(&id) {
-                tracing::warn!(
-                    scan_id = id,
-                    field = %scan.field,
-                    awaiting = scan.awaiting.len(),
-                    "unique scan timed out"
-                );
-                scan.finish(Err(UniqueScanFailure::TimedOut));
-            }
         }
     }
 }
@@ -122,29 +126,27 @@ impl<T: ClusterTransport> NodeController<T> {
             .collect()
     }
 
-    pub(crate) async fn start_unique_scan(
-        &mut self,
-        entity: &str,
-        field: &str,
-    ) -> oneshot::Receiver<UniqueScanResult> {
-        let now_ms = Self::current_time_ms();
-        self.unique_scans.expire(now_ms);
-        let (reply, receiver) = oneshot::channel();
+    pub(crate) async fn start_unique_scan(&mut self, entity: &str, field: &str) -> UniqueScan {
+        self.unique_scans.next_id += 1;
+        let scan_id = self.unique_scans.next_id;
+        let (reply, result) = oneshot::channel();
         let scan = PendingUniqueScan {
             field: field.to_string(),
             awaiting: self.unique_scan_targets(),
-            started_at_ms: now_ms,
+            answered: [false; NUM_PARTITIONS as usize],
             holders: HashMap::new(),
             reply,
         };
-        let scan = match scan.absorb(&self.handle_json_list_local(entity, b"")) {
+        let scan = match scan.absorb(&self.handle_json_list_local(entity, PRIMARY_ONLY_LIST)) {
             ScanProgress::Continue(scan) => scan,
-            ScanProgress::Done(scan, result) => {
-                scan.finish(result);
-                return receiver;
+            ScanProgress::Done(scan, outcome) => {
+                scan.finish(outcome);
+                return UniqueScan {
+                    id: scan_id,
+                    result,
+                };
             }
         };
-        let scan_id = self.unique_scans.allocate_id();
         let response_topic = format!("{}{scan_id}", self.unique_scan_topic_prefix());
         let targets: Vec<NodeId> = scan.awaiting.iter().copied().collect();
         self.unique_scans.pending.insert(scan_id, scan);
@@ -154,7 +156,7 @@ impl<T: ClusterTransport> NodeController<T> {
                 op: JsonDbOp::List,
                 entity: entity.to_string(),
                 id: None,
-                payload: Vec::new(),
+                payload: PRIMARY_ONLY_LIST.to_vec(),
                 response_topic: response_topic.clone(),
                 correlation_data: None,
                 sender: None,
@@ -173,7 +175,21 @@ impl<T: ClusterTransport> NodeController<T> {
                 break;
             }
         }
-        receiver
+        UniqueScan {
+            id: scan_id,
+            result,
+        }
+    }
+
+    pub(crate) fn abandon_unique_scan(&mut self, scan_id: u64) {
+        if let Some(scan) = self.unique_scans.pending.remove(&scan_id) {
+            tracing::warn!(
+                scan_id,
+                field = %scan.field,
+                awaiting = scan.awaiting.len(),
+                "unique scan timed out"
+            );
+        }
     }
 
     pub(crate) fn handle_unique_scan_response(

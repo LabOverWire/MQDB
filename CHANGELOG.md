@@ -8,7 +8,7 @@ Each entry lists the date and the crate versions that were released.
 
 ### Fixed
 
-- **Cluster unique constraints check existing records** (#394). Adding a unique constraint in cluster mode now refuses with 400 `UniqueViolation`, as agent mode does, when stored records share a value, and the nodes claim the stored values as soon as the constraint arrives instead of at the next 10-second reconcile. The add fails with 500 if a node does not answer within 10 seconds or a partition's primary is down, and with 413 if a node holds 10,000 or more records of the entity.
+- **Cluster unique constraints check existing records** (#394). Adding a unique constraint in cluster mode now refuses with 400 `UniqueViolation`, as agent mode does, when stored records share a value, and the nodes claim the stored values as soon as the constraint arrives instead of at the next 10-second reconcile. Only records held by each partition's primary are counted, so copies left on a node after a rebalance do not refuse the add. The add fails with 500 if a node does not answer within 10 seconds or no node answers as primary of some partition, and with 413 if a node holds 10,000 or more records of the entity.
 
 ### Known limitations
 

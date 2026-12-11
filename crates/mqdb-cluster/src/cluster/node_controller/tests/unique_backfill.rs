@@ -3,7 +3,9 @@
 
 use super::*;
 use crate::cluster::db::{ClusterConstraint, data_partition};
-use crate::cluster::node_controller::unique_scan::{UniqueScanFailure, UniqueScanResult};
+use crate::cluster::node_controller::unique_scan::{
+    PRIMARY_ONLY_LIST, UniqueScan, UniqueScanFailure, UniqueScanResult,
+};
 use serde_json::{Value, json};
 
 fn node(id: u16) -> NodeId {
@@ -17,8 +19,20 @@ fn single_node_controller() -> NodeController<MockTransport> {
     ctrl
 }
 
-fn controller_with_peer() -> NodeController<MockTransport> {
-    let mut ctrl = create_test_controller(node(1), MockTransport::new(node(1)));
+fn controller_with_peer_primary_of(partition: PartitionId) -> NodeController<MockTransport> {
+    let mut ctrl = single_node_controller();
+    let mut map = ctrl.partition_map.clone();
+    map.set(
+        partition,
+        crate::cluster::PartitionAssignment {
+            primary: Some(node(2)),
+            replicas: vec![node(1)],
+            epoch: Epoch::new(2),
+            primary_since: Epoch::new(2),
+        },
+    );
+    ctrl.update_partition_map(map);
+    ctrl.step_down(partition);
     ctrl.heartbeat.receive_heartbeat(
         node(2),
         &crate::cluster::protocol::Heartbeat::create(node(2), 0),
@@ -33,95 +47,177 @@ fn sent_scan_topic(ctrl: &NodeController<MockTransport>) -> (u64, String) {
         .into_iter()
         .find_map(|(to, message)| match message {
             ClusterMessage::JsonDbRequest { request, .. }
-                if to == node(2) && request.op == JsonDbOp::List =>
+                if to == node(2)
+                    && request.op == JsonDbOp::List
+                    && request.payload == PRIMARY_ONLY_LIST =>
             {
                 Some((request.request_id, request.response_topic))
             }
             _ => None,
         })
-        .unwrap_or_else(|| panic!("no list request was sent to node 2"))
+        .unwrap_or_else(|| panic!("no primary-only list request was sent to node 2"))
 }
 
-fn list_reply(items: &[(&str, Value)]) -> Vec<u8> {
+fn primary_reply(items: &[(&str, Value)], partitions: &[PartitionId]) -> Vec<u8> {
     let data: Vec<Value> = items
         .iter()
         .map(|(id, data)| json!({"id": id, "data": data}))
         .collect();
-    serde_json::to_vec(&json!({"status": "ok", "data": data})).unwrap()
+    let partitions: Vec<u16> = partitions.iter().map(|p| p.get()).collect();
+    serde_json::to_vec(&json!({"status": "ok", "data": data, "primary_partitions": partitions}))
+        .unwrap()
 }
 
-async fn scan_with_peer_reply(local: &[(&str, &[u8])], peer_payload: Vec<u8>) -> UniqueScanResult {
-    let mut ctrl = controller_with_peer();
-    for (id, data) in local {
-        put_record(&ctrl.stores.db_data, "items", id, data, 1);
-    }
-    let mut scan = ctrl.start_unique_scan("items", "code").await;
-    assert!(
-        matches!(scan.try_recv(), Err(oneshot::error::TryRecvError::Empty)),
-        "the scan finished before node 2 answered"
-    );
-    let (request_id, topic) = sent_scan_topic(&ctrl);
+async fn deliver(
+    ctrl: &mut NodeController<MockTransport>,
+    request_id: u64,
+    topic: String,
+    payload: Vec<u8>,
+) {
     ctrl.handle_filtered_message(InboundMessage {
         from: node(2),
         message: ClusterMessage::JsonDbResponse(JsonDbResponse::new(
-            request_id,
-            peer_payload,
-            topic,
-            None,
+            request_id, payload, topic, None,
         )),
         received_at: 0,
     })
     .await;
-    scan.try_recv()
+}
+
+async fn scan_with_peer_reply(
+    entity: &str,
+    field: &str,
+    peer_partition: PartitionId,
+    local: &[(&str, &[u8])],
+    peer_payload: Vec<u8>,
+) -> UniqueScanResult {
+    let mut ctrl = controller_with_peer_primary_of(peer_partition);
+    for (id, data) in local {
+        put_record(&ctrl.stores.db_data, entity, id, data, 1);
+    }
+    let UniqueScan { mut result, .. } = ctrl.start_unique_scan(entity, field).await;
+    if let Ok(early) = result.try_recv() {
+        panic!("the scan finished before node 2 answered: {early:?}");
+    }
+    let (request_id, topic) = sent_scan_topic(&ctrl);
+    deliver(&mut ctrl, request_id, topic, peer_payload).await;
+    result
+        .try_recv()
         .unwrap_or_else(|error| panic!("the scan did not finish: {error}"))
 }
 
 #[tokio::test]
-async fn a_unique_scan_finds_a_duplicate_held_on_another_node() {
+async fn a_stale_copy_of_a_deleted_record_does_not_refuse_the_add() {
+    let stale = data_partition("stale", "s10");
     let result = scan_with_peer_reply(
-        &[("a", br#"{"code":"dup"}"#)],
-        list_reply(&[("b", json!({"code": "dup"}))]),
-    )
-    .await;
-    assert_eq!(result, Ok(Some(json!("dup"))));
-}
-
-#[tokio::test]
-async fn a_unique_scan_counts_copies_of_one_record_once() {
-    let result = scan_with_peer_reply(
-        &[("a", br#"{"code":"x"}"#)],
-        list_reply(&[("a", json!({"code": "x"})), ("b", json!({"code": "y"}))]),
+        "stale",
+        "v",
+        stale,
+        &[("s10", br#"{"v":"v10"}"#), ("t10", br#"{"v":"v10"}"#)],
+        primary_reply(&[], &[stale]),
     )
     .await;
     assert_eq!(result, Ok(None));
 }
 
 #[tokio::test]
-async fn a_stale_copy_does_not_hide_a_duplicate() {
+async fn a_primary_only_list_leaves_out_partitions_the_node_is_not_primary_of() {
+    let stale = data_partition("stale", "s10");
+    let live = data_partition("stale", "t10");
+    let ctrl = controller_with_peer_primary_of(stale);
+    put_record(&ctrl.stores.db_data, "stale", "s10", br#"{"v":"v10"}"#, 1);
+    put_record(&ctrl.stores.db_data, "stale", "t10", br#"{"v":"v10"}"#, 1);
+
+    let reply: Value =
+        serde_json::from_slice(&ctrl.handle_json_list_local("stale", PRIMARY_ONLY_LIST)).unwrap();
+    let ids: Vec<&str> = reply["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item["id"].as_str())
+        .collect();
+    assert_eq!(ids, vec!["t10"]);
+    let partitions: Vec<u64> = reply["primary_partitions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_u64)
+        .collect();
+    assert!(partitions.contains(&u64::from(live.get())));
+    assert!(!partitions.contains(&u64::from(stale.get())));
+    assert_eq!(partitions.len(), usize::from(NUM_PARTITIONS) - 1);
+}
+
+#[tokio::test]
+async fn a_duplicate_held_by_two_primaries_is_refused() {
+    let peer = data_partition("items", "b");
     let result = scan_with_peer_reply(
-        &[("a", br#"{"code":"y"}"#)],
-        list_reply(&[("a", json!({"code": "x"})), ("b", json!({"code": "y"}))]),
+        "items",
+        "code",
+        peer,
+        &[("a", br#"{"code":"dup"}"#)],
+        primary_reply(&[("b", json!({"code": "dup"}))], &[peer]),
     )
     .await;
-    assert_eq!(result, Ok(Some(json!("y"))));
+    assert_eq!(result, Ok(Some(json!("dup"))));
+}
+
+#[tokio::test]
+async fn a_record_reported_by_two_primaries_during_a_handoff_counts_once() {
+    let peer = data_partition("items", "b");
+    let result = scan_with_peer_reply(
+        "items",
+        "code",
+        peer,
+        &[("a", br#"{"code":"x"}"#)],
+        primary_reply(
+            &[("a", json!({"code": "x"})), ("b", json!({"code": "y"}))],
+            &[peer],
+        ),
+    )
+    .await;
+    assert_eq!(result, Ok(None));
+}
+
+#[tokio::test]
+async fn a_unique_scan_fails_closed_when_no_node_answers_as_primary_of_a_partition() {
+    let peer = data_partition("items", "b");
+    let result = scan_with_peer_reply(
+        "items",
+        "code",
+        peer,
+        &[("a", br#"{"code":"x"}"#)],
+        primary_reply(&[], &[]),
+    )
+    .await;
+    assert_eq!(result, Err(UniqueScanFailure::Unanswered(peer)));
 }
 
 #[tokio::test]
 async fn a_unique_scan_fails_closed_when_a_node_refuses() {
     let refusal = NodeController::<MockTransport>::json_error(413, "response too large");
-    let result = scan_with_peer_reply(&[("a", br#"{"code":"x"}"#)], refusal.clone()).await;
+    let result = scan_with_peer_reply(
+        "items",
+        "code",
+        data_partition("items", "b"),
+        &[("a", br#"{"code":"x"}"#)],
+        refusal.clone(),
+    )
+    .await;
     assert_eq!(result, Err(UniqueScanFailure::Refused(refusal)));
 }
 
 #[tokio::test]
 async fn a_unique_scan_fails_closed_when_a_node_may_have_truncated_its_list() {
+    let peer = data_partition("items", "b");
     let ids: Vec<String> = (0..MAX_LIST_RESULTS).map(|i| format!("r{i}")).collect();
     let items: Vec<(&str, Value)> = ids
         .iter()
         .enumerate()
         .map(|(i, id)| (id.as_str(), json!({"code": i})))
         .collect();
-    let result = scan_with_peer_reply(&[], list_reply(&items)).await;
+    let result =
+        scan_with_peer_reply("items", "code", peer, &[], primary_reply(&items, &[peer])).await;
     assert_eq!(result, Err(UniqueScanFailure::TooManyRecords));
 }
 
@@ -130,9 +226,25 @@ async fn a_single_node_scan_answers_from_local_records() {
     let mut ctrl = single_node_controller();
     put_record(&ctrl.stores.db_data, "items", "a", br#"{"code":"dup"}"#, 1);
     put_record(&ctrl.stores.db_data, "items", "b", br#"{"code":"dup"}"#, 1);
-    let mut scan = ctrl.start_unique_scan("items", "code").await;
-    assert_eq!(scan.try_recv(), Ok(Ok(Some(json!("dup")))));
+    let UniqueScan { mut result, .. } = ctrl.start_unique_scan("items", "code").await;
+    assert_eq!(result.try_recv(), Ok(Ok(Some(json!("dup")))));
     assert!(ctrl.transport().take_sent().is_empty());
+}
+
+#[tokio::test]
+async fn an_abandoned_scan_is_dropped_and_ignores_a_late_reply() {
+    let peer = data_partition("items", "b");
+    let mut ctrl = controller_with_peer_primary_of(peer);
+    let UniqueScan { id, mut result } = ctrl.start_unique_scan("items", "code").await;
+    let (request_id, topic) = sent_scan_topic(&ctrl);
+    assert_eq!(ctrl.unique_scans.pending.len(), 1);
+
+    ctrl.abandon_unique_scan(id);
+    assert!(ctrl.unique_scans.pending.is_empty());
+    assert_eq!(result.try_recv(), Err(oneshot::error::TryRecvError::Closed));
+
+    deliver(&mut ctrl, request_id, topic, primary_reply(&[], &[peer])).await;
+    assert!(ctrl.unique_scans.pending.is_empty());
 }
 
 #[tokio::test]
