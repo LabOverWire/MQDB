@@ -293,7 +293,7 @@ mqdb create mixed --data '{"name":"C","value":5}' --user admin --pass admin123
 mqdb list mixed --sort 'value:asc' --user admin --pass admin123
 ```
 
-**Expected:** All records returned. Ordering depends on JSON value comparison (numbers before strings, or vice versa). Verify the output is deterministic.
+**Expected:** All records returned, in the order C (5), A (100), B ("hello"). Values of different JSON types are ordered by type: null, booleans, numbers, strings, arrays, objects. Cluster mode compares values of different types as equal, so it does not order them against each other.
 
 ### Multi-Field Sort
 

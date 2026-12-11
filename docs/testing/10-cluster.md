@@ -424,6 +424,12 @@ mqdb dev start-cluster --topology full
 mqdb dev start-cluster --no-quic
 ```
 
+`dev start-cluster` refuses to start when a node's MQTT port or its cluster transport port
+(`+50`) is already in use on the bind address (loopback for `0.0.0.0`), naming the node and port.
+After starting each node it waits up to 30 s for the node to accept connections. If a node exits
+or never listens, the command stops the nodes it already started and exits non-zero, naming the
+node and its `mqdb.log`.
+
 > **Note:** `dev start-cluster` auto-generates a password file at `{db_prefix}-passwd` (default
 > `/tmp/mqdb-test-passwd`) with credentials `admin`/`admin`. It also sets `--admin-users admin`
 > on all nodes. Use `--user admin --pass admin` when running CLI commands against the cluster.
@@ -504,6 +510,12 @@ mqdb dev test --all --base-port 33601
 > `-presence-`); a plain `mqdb dev clean` leaves suite dirs alone. After an interrupted run,
 > first stop the leftover nodes with `mqdb dev kill --db-prefix /tmp/mqdb-test-own-1883`. They require `--license` to provide a valid Enterprise license for the
 > nodes they spawn. `dev test` exits non-zero when any check fails.
+
+Suites that test a running cluster first wait for it: every node must accept an admin connection
+within 30 s and the partition map must settle on all nodes within 90 s. Otherwise `dev test`
+exits non-zero with `cluster not ready` and runs no suite. The pub/sub and wildcard tests publish
+probe messages until the subscriber receives one, then publish the real message once, so a
+failure says whether the subscription never got through or the message was lost.
 
 ### Dev Bench (Benchmarking with Auto-Start)
 
