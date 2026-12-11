@@ -273,6 +273,30 @@ async fn a_reply_that_is_not_a_primary_only_list_is_not_taken_as_a_scan_answer()
 }
 
 #[tokio::test]
+async fn an_error_reply_leaves_the_scan_waiting_for_an_answer() {
+    let peer = data_partition("items", "b");
+    let mut ctrl = controller_with_peer_primary_of(peer);
+    let UniqueScan { mut result, .. } = ctrl.start_unique_scan("items", "code").await;
+    let (request_id, topic) = sent_scan_topic(&ctrl);
+
+    deliver(
+        &mut ctrl,
+        request_id,
+        topic.clone(),
+        NodeController::<MockTransport>::json_error(413, "response too large"),
+    )
+    .await;
+    assert_eq!(
+        result.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty),
+        "an error reply ended the scan"
+    );
+
+    deliver(&mut ctrl, request_id, topic, primary_reply(&[], &[peer])).await;
+    assert_eq!(result.try_recv(), Ok(Ok(None)));
+}
+
+#[tokio::test]
 async fn a_unique_scan_fails_closed_when_a_node_may_have_truncated_its_list() {
     let peer = data_partition("items", "b");
     let ids: Vec<String> = (0..MAX_LIST_RESULTS).map(|i| format!("r{i}")).collect();
