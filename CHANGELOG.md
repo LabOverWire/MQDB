@@ -6,9 +6,18 @@ Each entry lists the date and the crate versions that were released.
 
 ## [Unreleased]
 
+### Upgrading
+
+- The first open of an agent database that has a multi-field unique constraint replaces that constraint's per-field guard keys with one guard per record for the whole tuple, then records that it ran. This is one-way: an older version opening the database afterwards does not know the new guards. A record whose old guards are ambiguous gets no tuple guard; the index check still refuses its pair.
+
 ### Fixed
 
+- **A multi-field unique constraint reserves the pair, not each field** (#415). In agent mode, `unique(a, b)` refused a second record that shared only `a` or only `b`. Records now conflict only when every field matches.
 - **A replayed create on a unique entity says the record exists in a cluster** (#350). A create on an id that already exists now answers 409 `entity already exists` before any foreign key check or unique reserve, instead of 409 `unique constraint violation`; an identical replay gets the same answer as in agent mode. A create with a new id and a taken value is still refused as a unique violation. When the body of a create on an existing id also breaks a unique or foreign key constraint, the cluster answers `entity already exists` while agent mode reports the constraint violation, and a replay that arrives while the first create still waits on a remote unique reserve can still get the unique violation (#475).
+
+### Breaking changes
+
+- `mqdb-core`: `ConstraintManager::validate_create` and `validate_update` return `StagedGuards` instead of `()`; its `conflict` method maps a guard write conflict to the unique violation. `mqdb-core` depends on `sha2`.
 
 ## 2026-11-10 — mqdb-core 0.10.1, mqdb-cluster 0.8.0, mqdb-cli 0.8.70
 
