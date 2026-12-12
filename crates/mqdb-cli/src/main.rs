@@ -5,6 +5,7 @@ mod cli_types;
 mod commands;
 mod common;
 mod license;
+mod logging;
 
 use cli_types::{
     AclAction, AgentAction, BackupAction, BenchAction, Cli, Commands, ConstraintAction,
@@ -29,7 +30,7 @@ use commands::crud::{
 };
 
 use clap::Parser;
-use tracing_subscriber::EnvFilter;
+use tracing_subscriber::filter::LevelFilter;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -42,21 +43,29 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     dispatch_command(cli.command).await
 }
 
-fn init_default_tracing() {
+fn init_stderr_tracing(default_level: LevelFilter) {
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
-        .with_env_filter(EnvFilter::from_default_env())
+        .with_env_filter(logging::env_filter(default_level))
         .init();
 }
 
-async fn dispatch_command(command: Commands) -> Result<(), Box<dyn std::error::Error>> {
-    if !matches!(
-        &command,
+fn stderr_log_level(command: &Commands) -> Option<LevelFilter> {
+    match command {
         Commands::Agent {
-            action: AgentAction::Start(_)
-        }
-    ) {
-        init_default_tracing();
+            action: AgentAction::Start(_),
+        } => None,
+        #[cfg(feature = "cluster")]
+        Commands::Cluster {
+            action: ClusterAction::Start(_),
+        } => Some(logging::BROKER_DEFAULT_LEVEL),
+        _ => Some(logging::COMMAND_DEFAULT_LEVEL),
+    }
+}
+
+async fn dispatch_command(command: Commands) -> Result<(), Box<dyn std::error::Error>> {
+    if let Some(default_level) = stderr_log_level(&command) {
+        init_stderr_tracing(default_level);
     }
 
     match command {
@@ -67,9 +76,9 @@ async fn dispatch_command(command: Commands) -> Result<(), Box<dyn std::error::E
             username,
             batch,
             delete,
-            stdout: _,
+            stdout,
             file,
-        } => commands::auth::cmd_passwd(&username, batch, delete, file)?,
+        } => commands::auth::cmd_passwd(&username, batch, delete, stdout, file)?,
         Commands::Scram {
             username,
             batch,
@@ -649,7 +658,53 @@ async fn dispatch_bench(action: BenchAction) -> Result<(), Box<dyn std::error::E
 #[cfg(test)]
 mod cli_tests {
     use crate::cli_types::Cli;
+    use crate::stderr_log_level;
     use clap::{CommandFactory, Parser};
+    use tracing_subscriber::filter::LevelFilter;
+
+    fn log_level_for(args: &[&str]) -> Option<LevelFilter> {
+        match Cli::try_parse_from(args) {
+            Ok(cli) => stderr_log_level(&cli.command),
+            Err(e) => panic!("{args:?} should parse: {e}"),
+        }
+    }
+
+    #[cfg(feature = "cluster")]
+    #[test]
+    fn cluster_start_logs_warnings_by_default() {
+        assert_eq!(
+            log_level_for(&[
+                "mqdb",
+                "cluster",
+                "start",
+                "--node-id",
+                "1",
+                "--db",
+                "/tmp/x"
+            ]),
+            Some(LevelFilter::WARN)
+        );
+    }
+
+    #[test]
+    fn agent_start_initializes_its_own_tracing() {
+        assert_eq!(
+            log_level_for(&["mqdb", "agent", "start", "--memory-backend"]),
+            None
+        );
+    }
+
+    #[test]
+    fn one_shot_commands_keep_error_default() {
+        for args in [
+            &["mqdb", "list", "items"][..],
+            &["mqdb", "passwd", "alice", "-b", "pw"],
+            &["mqdb", "agent", "status"],
+            &["mqdb", "backup", "list"],
+        ] {
+            assert_eq!(log_level_for(args), Some(LevelFilter::ERROR), "{args:?}");
+        }
+    }
 
     #[test]
     fn cli_definition_is_valid() {
