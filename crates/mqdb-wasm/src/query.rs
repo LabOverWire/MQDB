@@ -7,7 +7,7 @@ use super::{
 use mqdb_core::keys::{WASM_INDEX_PREFIX, encode_value_for_index};
 use mqdb_core::query::{
     IndexKeyIds, build_index_key, index_field_prefix, index_key_ids, index_value_in_range,
-    nests_under, upper_bound_prefix_keys,
+    nests_under, upper_bound_ranges,
 };
 
 const MAX_FILTERS: usize = mqdb_core::types::MAX_FILTERS;
@@ -548,9 +548,8 @@ impl WasmDatabase {
             mqdb_core::query::build_range_keys(entity, &field, lower, upper, WASM_INDEX_PREFIX);
 
         let mut index_entries = self.storage.range_scan(&start, &end).await?;
-        for value_prefix in upper_bound_prefix_keys(entity, &field, lower, upper, WASM_INDEX_PREFIX)
-        {
-            index_entries.extend(self.storage.prefix_scan(&value_prefix).await?);
+        for (from, to) in upper_bound_ranges(entity, &field, lower, upper, WASM_INDEX_PREFIX) {
+            index_entries.extend(self.storage.range_scan(&from, &to).await?);
         }
         index_entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         index_entries.dedup_by(|a, b| a.0 == b.0);
@@ -590,9 +589,8 @@ impl WasmDatabase {
             mqdb_core::query::build_range_keys(entity, &field, lower, upper, WASM_INDEX_PREFIX);
 
         let mut index_entries = self.storage.range_scan_sync(&start, &end)?;
-        for value_prefix in upper_bound_prefix_keys(entity, &field, lower, upper, WASM_INDEX_PREFIX)
-        {
-            index_entries.extend(self.storage.prefix_scan_sync(&value_prefix)?);
+        for (from, to) in upper_bound_ranges(entity, &field, lower, upper, WASM_INDEX_PREFIX) {
+            index_entries.extend(self.storage.range_scan_sync(&from, &to)?);
         }
         index_entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         index_entries.dedup_by(|a, b| a.0 == b.0);

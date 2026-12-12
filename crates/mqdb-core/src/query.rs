@@ -140,27 +140,63 @@ pub fn build_range_keys(
     (start, end)
 }
 
-pub fn upper_bound_prefix_keys<'b>(
-    entity: &str,
-    field: &str,
-    lower: Option<(&'b [u8], bool)>,
-    upper: Option<(&'b [u8], bool)>,
-    prefix: impl AsRef<[u8]>,
-) -> impl Iterator<Item = Vec<u8>> + 'b {
-    let mut value_prefix = range_field_prefix(prefix.as_ref(), entity, field);
-    value_prefix.push(keys::SEPARATOR);
-    let bound = upper.map_or(&[][..], |(value, _)| value);
+const MAX_UPPER_BOUND_CUTS: usize = 8;
+
+fn shortest_prefix_meeting_lower(bound: &[u8], lower: Option<(&[u8], bool)>) -> Option<usize> {
+    let Some((low, inclusive)) = lower else {
+        return Some(0);
+    };
+    let common = bound
+        .iter()
+        .zip(low)
+        .take_while(|(ours, theirs)| ours == theirs)
+        .count();
+    match (bound.get(common), low.get(common)) {
+        (_, None) if inclusive => Some(common),
+        (Some(_), None) => Some(common + 1),
+        (Some(ours), Some(theirs)) if ours > theirs => Some(common + 1),
+        _ => None,
+    }
+}
+
+fn upper_bound_cuts(bound: &[u8], shortest: usize) -> impl Iterator<Item = usize> + '_ {
     bound
         .iter()
         .enumerate()
-        .filter(move |(shared, byte)| {
-            **byte <= keys::SEPARATOR && within_bounds(&bound[..*shared], lower, None)
-        })
-        .map(move |(shared, _)| {
-            let mut key = value_prefix.clone();
-            key.extend_from_slice(&bound[..shared]);
-            key.push(keys::SEPARATOR);
-            key
+        .skip(shortest)
+        .filter(|(_, byte)| **byte <= keys::SEPARATOR)
+        .map(|(cut, _)| cut)
+}
+
+pub fn upper_bound_ranges<'b>(
+    entity: &str,
+    field: &str,
+    lower: Option<(&[u8], bool)>,
+    upper: Option<(&'b [u8], bool)>,
+    prefix: impl AsRef<[u8]>,
+) -> impl Iterator<Item = (Vec<u8>, Vec<u8>)> + 'b {
+    let mut value_prefix = range_field_prefix(prefix.as_ref(), entity, field);
+    value_prefix.push(keys::SEPARATOR);
+    let bound = upper.map_or(&[][..], |(value, _)| value);
+    let shortest = shortest_prefix_meeting_lower(bound, lower).unwrap_or(bound.len());
+    let few = upper_bound_cuts(bound, shortest)
+        .nth(MAX_UPPER_BOUND_CUTS)
+        .is_none();
+    let value_key = move |len: usize, last: u8| {
+        let mut key = value_prefix.clone();
+        key.extend_from_slice(&bound[..len]);
+        key.push(last);
+        key
+    };
+    upper_bound_cuts(bound, shortest)
+        .take(if few { MAX_UPPER_BOUND_CUTS } else { 1 })
+        .map(move |cut| {
+            let start = if few {
+                value_key(cut, keys::SEPARATOR)
+            } else {
+                value_key(bound.len(), keys::SEPARATOR + 1)
+            };
+            (start, value_key(cut, keys::SEPARATOR + 1))
         })
 }
 
@@ -565,27 +601,31 @@ mod tests {
         assert_eq!(end, b"index/users/tag/y0");
     }
 
+    fn ranges(
+        lower: Option<(&[u8], bool)>,
+        upper: Option<(&[u8], bool)>,
+    ) -> Vec<(Vec<u8>, Vec<u8>)> {
+        upper_bound_ranges("users", "tag", lower, upper, "idx").collect()
+    }
+
     #[test]
-    fn upper_bound_prefix_keys_name_each_prefix_cut_before_a_byte_up_to_the_separator() {
-        let keys: Vec<Vec<u8>> =
-            upper_bound_prefix_keys("users", "tag", None, Some((b"x-1/y z", true)), "idx")
-                .collect();
+    fn upper_bound_ranges_cover_each_value_cut_before_a_byte_up_to_the_separator() {
         assert_eq!(
-            keys,
+            ranges(None, Some((b"x-1/y z", true))),
             vec![
-                b"idx/users/tag/x/".to_vec(),
-                b"idx/users/tag/x-1/".to_vec(),
-                b"idx/users/tag/x-1/y/".to_vec(),
+                (b"idx/users/tag/x/".to_vec(), b"idx/users/tag/x0".to_vec()),
+                (
+                    b"idx/users/tag/x-1/".to_vec(),
+                    b"idx/users/tag/x-10".to_vec()
+                ),
+                (
+                    b"idx/users/tag/x-1/y/".to_vec(),
+                    b"idx/users/tag/x-1/y0".to_vec()
+                ),
             ]
         );
-        assert_eq!(
-            upper_bound_prefix_keys("users", "tag", None, Some((b"xy", false)), "idx").count(),
-            0
-        );
-        assert_eq!(
-            upper_bound_prefix_keys("users", "tag", None, None, "idx").count(),
-            0
-        );
+        assert!(ranges(None, Some((b"xy", false))).is_empty());
+        assert!(ranges(None, None).is_empty());
     }
 
     #[test]
@@ -596,22 +636,36 @@ mod tests {
     }
 
     #[test]
-    fn upper_bound_prefix_keys_skip_cuts_that_fail_the_lower_bound() {
-        let keys: Vec<Vec<u8>> = upper_bound_prefix_keys(
-            "users",
-            "tag",
-            Some((b"x-", false)),
-            Some((b"x-1/y z", true)),
-            "idx",
-        )
-        .collect();
+    fn upper_bound_ranges_skip_cuts_that_fail_the_lower_bound() {
         assert_eq!(
-            keys,
+            ranges(Some((b"x-", false)), Some((b"x-1/y z", true))),
             vec![
-                b"idx/users/tag/x-1/".to_vec(),
-                b"idx/users/tag/x-1/y/".to_vec(),
+                (
+                    b"idx/users/tag/x-1/".to_vec(),
+                    b"idx/users/tag/x-10".to_vec()
+                ),
+                (
+                    b"idx/users/tag/x-1/y/".to_vec(),
+                    b"idx/users/tag/x-1/y0".to_vec()
+                ),
             ]
         );
+        assert!(ranges(Some((b"x-1/y z", false)), Some((b"x-1/y z", true))).is_empty());
+        assert!(ranges(Some((b"y", true)), Some((b"x-1", true))).is_empty());
+    }
+
+    #[test]
+    fn upper_bound_ranges_merge_many_cuts_into_one_range_past_the_upper_bound() {
+        let bound = b"a         b";
+        assert_eq!(
+            ranges(None, Some((bound, true))),
+            vec![(
+                b"idx/users/tag/a         b0".to_vec(),
+                b"idx/users/tag/a0".to_vec()
+            )]
+        );
+        let long = vec![b' '; 4_000_000];
+        assert_eq!(ranges(None, Some((&long, true))).len(), 1);
     }
 
     #[test]
