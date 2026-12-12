@@ -959,7 +959,7 @@ impl<T: ClusterTransport> NodeController<T> {
             );
         };
 
-        let update = super::PendingUpdate::new(&old_data, data, expected_version);
+        let update = super::PendingUpdate::new(id, &old_data, data, expected_version);
         let merged_data = match update.apply_to(Some(old_data.clone())) {
             Ok(merged) => merged,
             Err(refusal) => {
