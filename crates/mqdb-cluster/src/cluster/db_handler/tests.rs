@@ -5125,3 +5125,137 @@ async fn a_replayed_create_on_a_unique_entity_says_the_record_exists() {
     assert!(ctrl.stores().unique_get("hold", "seat", &s2).is_none());
     assert_eq!(ctrl.db_get("hold", "h1").unwrap().data, stored.data);
 }
+
+#[tokio::test]
+async fn update_with_another_id_keeps_the_key_as_the_stored_id() {
+    let node1 = NodeId::validated(1).unwrap();
+    let handler = DbRequestHandler::new(node1);
+    let mut ctrl = setup_controller_all_partitions();
+    let ctx = MqttRequestContext {
+        response_topic: Some("resp/t"),
+        correlation_data: None,
+        sender: None,
+        client_id: None,
+    };
+    let publish =
+        |topic: &'static str, body: serde_json::Value| (topic, serde_json::to_vec(&body).unwrap());
+
+    for (topic, payload) in [
+        publish("$DB/rows/create", serde_json::json!({"id": "a", "n": 1})),
+        publish("$DB/rows/a/update", serde_json::json!({"id": "zzz"})),
+    ] {
+        let response = handler
+            .handle_publish(&mut ctrl, topic, &payload, &ctx)
+            .await
+            .unwrap();
+        let json = parse_json_response(&response.payload);
+        assert_eq!(json["status"], "ok", "{json}");
+        assert_eq!(json["data"]["id"], "a", "{json}");
+    }
+    assert_eq!(
+        stored_json(&ctrl, "rows", "a"),
+        serde_json::json!({"id": "a", "n": 1, "_version": 2})
+    );
+
+    let forwarded = ctrl
+        .handle_json_update_local_for_test(
+            "rows",
+            "a",
+            &serde_json::to_vec(&serde_json::json!({"id": "yyy", "n": 2})).unwrap(),
+        )
+        .await;
+    let forwarded: serde_json::Value = serde_json::from_slice(&forwarded).unwrap();
+    assert_eq!(forwarded["status"], "ok", "{forwarded}");
+    assert_eq!(
+        stored_json(&ctrl, "rows", "a"),
+        serde_json::json!({"id": "a", "n": 2, "_version": 3})
+    );
+}
+
+#[tokio::test]
+async fn update_rewrites_a_stale_stored_id_to_the_key() {
+    let node1 = NodeId::validated(1).unwrap();
+    let handler = DbRequestHandler::new(node1);
+    let mut ctrl = setup_controller_all_partitions();
+    let legacy =
+        serde_json::to_vec(&serde_json::json!({"id": "zzz", "n": 1, "_version": 1})).unwrap();
+    ctrl.db_create("rows", "a", &legacy, 1000).await.unwrap();
+    let ctx = MqttRequestContext {
+        response_topic: Some("resp/t"),
+        correlation_data: None,
+        sender: None,
+        client_id: None,
+    };
+
+    let payload = serde_json::to_vec(&serde_json::json!({"n": 2})).unwrap();
+    let response = handler
+        .handle_publish(&mut ctrl, "$DB/rows/a/update", &payload, &ctx)
+        .await
+        .unwrap();
+    let json = parse_json_response(&response.payload);
+    assert_eq!(json["data"]["id"], "a", "{json}");
+    assert_eq!(
+        stored_json(&ctrl, "rows", "a"),
+        serde_json::json!({"id": "a", "n": 2, "_version": 2})
+    );
+
+    ctrl.db_update(
+        "rows",
+        "a",
+        &serde_json::to_vec(&serde_json::json!({"id": "zzz", "n": 2, "_version": 2})).unwrap(),
+        1000,
+    )
+    .await
+    .unwrap();
+    let forwarded = ctrl
+        .handle_json_update_local_for_test(
+            "rows",
+            "a",
+            &serde_json::to_vec(&serde_json::json!({"id": "a", "n": 3})).unwrap(),
+        )
+        .await;
+    let forwarded: serde_json::Value = serde_json::from_slice(&forwarded).unwrap();
+    assert_eq!(forwarded["status"], "ok", "{forwarded}");
+    assert_eq!(
+        stored_json(&ctrl, "rows", "a"),
+        serde_json::json!({"id": "a", "n": 3, "_version": 3})
+    );
+}
+
+#[tokio::test]
+async fn update_with_an_id_field_adds_no_id_to_a_record_without_one() {
+    let node1 = NodeId::validated(1).unwrap();
+    let handler = DbRequestHandler::new(node1);
+    let mut ctrl = setup_controller_all_partitions();
+    let ctx = MqttRequestContext {
+        response_topic: Some("resp/t"),
+        correlation_data: None,
+        sender: None,
+        client_id: None,
+    };
+
+    let create = serde_json::to_vec(&serde_json::json!({"n": 1})).unwrap();
+    let response = handler
+        .handle_publish(&mut ctrl, "$DB/rows/create", &create, &ctx)
+        .await
+        .unwrap();
+    let created = parse_json_response(&response.payload);
+    let key = created["data"]["id"].as_str().unwrap().to_string();
+    assert_eq!(
+        stored_json(&ctrl, "rows", &key),
+        serde_json::json!({"n": 1, "_version": 1})
+    );
+
+    let update = serde_json::to_vec(&serde_json::json!({"id": "zzz", "n": 2})).unwrap();
+    let response = handler
+        .handle_publish(&mut ctrl, &format!("$DB/rows/{key}/update"), &update, &ctx)
+        .await
+        .unwrap();
+    let updated = parse_json_response(&response.payload);
+    assert_eq!(updated["status"], "ok", "{updated}");
+    assert_eq!(updated["data"]["id"], key.as_str(), "{updated}");
+    assert_eq!(
+        stored_json(&ctrl, "rows", &key),
+        serde_json::json!({"n": 2, "_version": 2})
+    );
+}
