@@ -113,6 +113,19 @@ impl StoreManager {
             .lookup(target_entity, target_id, source_entity, source_field)
     }
 
+    pub(super) fn note_constraint_added(&self, constraint: &ClusterConstraint) {
+        if constraint.constraint_type() == ConstraintType::Unique {
+            self.unique_constraint_added
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+        self.rebuild_fk_index_for_constraint(constraint);
+    }
+
+    pub fn take_unique_constraint_added(&self) -> bool {
+        self.unique_constraint_added
+            .swap(false, std::sync::atomic::Ordering::AcqRel)
+    }
+
     pub fn rebuild_fk_index_for_constraint(&self, constraint: &ClusterConstraint) {
         if constraint.constraint_type() != ConstraintType::ForeignKey {
             return;

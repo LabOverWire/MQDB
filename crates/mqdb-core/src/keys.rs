@@ -28,15 +28,15 @@ pub fn encode_data_key(entity: &str, id: &str) -> Vec<u8> {
 /// # Errors
 /// Returns an error if the key is not a valid data key.
 pub fn decode_data_key(key: &[u8]) -> Result<(String, String)> {
-    let parts: Vec<&[u8]> = key.split(|&b| b == SEPARATOR).collect();
-
-    if parts.len() != 3 || parts[0] != DATA_PREFIX {
+    let mut parts = key.splitn(3, |&b| b == SEPARATOR);
+    let (Some(DATA_PREFIX), Some(entity), Some(id)) = (parts.next(), parts.next(), parts.next())
+    else {
         return Err(Error::InvalidKey(format!("invalid data key: {key:?}")));
-    }
+    };
 
-    let entity = String::from_utf8(parts[1].to_vec())
+    let entity = String::from_utf8(entity.to_vec())
         .map_err(|_| Error::InvalidKey("entity not valid UTF-8".into()))?;
-    let id = String::from_utf8(parts[2].to_vec())
+    let id = String::from_utf8(id.to_vec())
         .map_err(|_| Error::InvalidKey("id not valid UTF-8".into()))?;
 
     Ok((entity, id))
@@ -234,6 +234,17 @@ mod tests {
         let (entity, id) = decode_data_key(&key).unwrap();
         assert_eq!(entity, "users");
         assert_eq!(id, "123");
+    }
+
+    #[test]
+    fn decode_data_key_keeps_separators_inside_the_id() {
+        let key = encode_data_key("users", "a/b/c");
+        let (entity, id) = decode_data_key(&key).unwrap();
+        assert_eq!(entity, "users");
+        assert_eq!(id, "a/b/c");
+
+        assert!(decode_data_key(b"data/users").is_err());
+        assert!(decode_data_key(b"idx/users/1").is_err());
     }
 
     #[test]

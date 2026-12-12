@@ -158,7 +158,9 @@ impl ClusteredAgent {
                     break;
                 }
                 _ = tick_interval.tick() => {
-                    Box::pin(self.handle_tick(&tx_tick)).await;
+                    if Box::pin(self.handle_tick(&tx_tick)).await {
+                        self.handle_unique_reconcile().await;
+                    }
                 }
                 Ok(batch) = rx_batch.recv_async() => {
                     self.handle_processing_batch(batch).await;
@@ -215,7 +217,7 @@ impl ClusteredAgent {
         }
     }
 
-    async fn handle_tick(&self, tx_tick: &flume::Sender<u64>) {
+    async fn handle_tick(&self, tx_tick: &flume::Sender<u64>) -> bool {
         let now = current_time_ms();
         if tx_tick.try_send(now).is_err() {
             trace!(now, "tick channel full, skipping tick");
@@ -252,6 +254,7 @@ impl ClusteredAgent {
         ctrl.drive_change_events(now).await;
         ctrl.drive_snapshots(now).await;
         ctrl.drive_subscription_resyncs(now).await;
+        ctrl.stores().take_unique_constraint_added()
     }
 
     async fn handle_processing_batch(&self, batch: ProcessingBatch) {
@@ -519,11 +522,6 @@ impl ClusteredAgent {
     }
 
     async fn handle_unique_reconcile(&self) {
-        // Gather record keys (cheap, no JSON parse) under one brief read lock, then per chunk parse
-        // the records under a read lock and apply under a write lock. The expensive parse and the
-        // reassert sends are chunked, so no lock is held across them — only the cheap key-gather
-        // scans the store under a read lock; otherwise every DB op on the node would stall for the
-        // whole parse.
         const RECONCILE_CHUNK: usize = 64;
 
         let keys = {

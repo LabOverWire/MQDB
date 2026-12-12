@@ -4,7 +4,7 @@
 use mqdb_agent::Database;
 use mqdb_agent::vault_backend::{VaultBackend, VaultError};
 use mqdb_core::protocol::DbOp;
-use mqdb_core::transport::{Request, Response};
+use mqdb_core::transport::{Request, Response, VaultConstraintData};
 use mqdb_core::types::{OwnershipConfig, ScopeConfig};
 use mqdb_vault::{VaultBackendConfig, VaultBackendImpl};
 use serde_json::json;
@@ -757,4 +757,46 @@ async fn an_admin_whose_vault_is_locked_passes_the_owner_field_through() {
         panic!("expected Update");
     };
     assert_eq!(fields["userId"], "bob");
+}
+
+#[tokio::test]
+async fn vault_update_with_another_id_keeps_the_key_in_its_constraint_data() {
+    let (_td, db, ownership, backend) = setup(0).await;
+    seed_identity(&db, "u1").await;
+    backend
+        .admin_enable(&db, &ownership, "u1", "pw")
+        .await
+        .expect("enable");
+    db.create(
+        "notes".to_string(),
+        json!({"id": "note-1", "userId": "u1", "title": "plain"}),
+        None,
+        None,
+        None,
+        &ScopeConfig::default(),
+    )
+    .await
+    .expect("create");
+
+    let request = Request::Update {
+        entity: "notes".to_string(),
+        id: "note-1".to_string(),
+        fields: json!({"id": "zzz", "title": "changed"}),
+        expected_version: None,
+    };
+    let (request, constraint) = backend
+        .encrypt_request(&db, "notes", &ownership, Some("u1"), request)
+        .await
+        .expect("encrypt");
+
+    let Request::Update { fields, .. } = request else {
+        panic!("expected Update");
+    };
+    assert!(fields.get("id").is_none(), "{fields}");
+    let Some(VaultConstraintData::Update(merged, existing)) = constraint else {
+        panic!("expected update constraint data");
+    };
+    assert_eq!(merged["id"], "note-1", "{merged}");
+    assert_eq!(merged["title"], "changed", "{merged}");
+    assert_eq!(existing["id"], "note-1", "{existing}");
 }

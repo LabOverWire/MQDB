@@ -1013,7 +1013,7 @@ impl DbRequestHandler {
                 &format!("entity not found: {entity} id={id}"),
             ));
         };
-        let update = PendingUpdate::new(&old_data, updates, expected_version);
+        let update = PendingUpdate::new(id, &old_data, updates, expected_version);
         let merged_data = match update.apply_to(Some(old_data.clone())) {
             Ok(merged) => merged,
             Err(refusal) => {

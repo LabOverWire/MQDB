@@ -77,6 +77,14 @@ impl VisibleChildren<'_> {
     }
 }
 
+fn slash_entity_name_refusal(entity_name: &str) -> Option<Error> {
+    entity_name.contains('/').then(|| {
+        Error::Validation(format!(
+            "entity name '{entity_name}' contains '/', which cannot appear in a stored key"
+        ))
+    })
+}
+
 pub struct CallerContext<'a> {
     pub sender: Option<&'a str>,
     pub client_id: Option<&'a str>,
@@ -100,6 +108,9 @@ impl Database {
         client_id: Option<&str>,
         scope_config: &ScopeConfig,
     ) -> Result<Value> {
+        if let Some(refusal) = slash_entity_name_refusal(&entity_name) {
+            return Err(refusal);
+        }
         let schema_registry = self.schema_registry.read().await;
         schema_registry.apply_defaults(&entity_name, &mut data)?;
         if let Some(message) = mqdb_core::protocol::reserved_record_id_message(&data) {
@@ -128,6 +139,9 @@ impl Database {
         entity_name: String,
         mut data: Value,
     ) -> Result<Value> {
+        if let Some(refusal) = slash_entity_name_refusal(&entity_name) {
+            return Err(refusal);
+        }
         self.schema_registry
             .read()
             .await
@@ -376,8 +390,11 @@ impl Database {
         let mut updated_data = existing_entity.data.clone();
 
         if let (Value::Object(existing), Value::Object(updates)) = (&mut updated_data, fields) {
-            for (field, value) in updates {
+            for (field, value) in updates.into_iter().filter(|(field, _)| field != "id") {
                 existing.insert(field, value);
+            }
+            if let Some(stored_id) = existing.get_mut("id") {
+                *stored_id = Value::String(id.to_string());
             }
         }
 
@@ -1671,6 +1688,121 @@ mod concurrency_tests {
                 );
             }
         }
+        drop(tmp);
+    }
+
+    #[tokio::test]
+    async fn update_with_another_id_keeps_the_key_as_the_stored_id() {
+        use mqdb_core::entity::Entity;
+        use mqdb_core::{Request, Response};
+
+        let (tmp, db) = test_db().await;
+        let created = db
+            .execute(Request::Create {
+                entity: "rows".to_string(),
+                data: json!({ "id": "a", "n": 1 }),
+            })
+            .await;
+        assert!(created.is_ok(), "{created:?}");
+
+        let updated = db
+            .execute(Request::Update {
+                entity: "rows".to_string(),
+                id: "a".to_string(),
+                fields: json!({ "id": "zzz", "n": 2 }),
+                expected_version: None,
+            })
+            .await;
+        let Response::Ok { data } = updated else {
+            panic!("update refused: {updated:?}");
+        };
+        assert_eq!(data["id"], "a", "{data}");
+
+        let raw = db
+            .storage
+            .get(&keys::encode_data_key("rows", "a"))
+            .unwrap()
+            .unwrap();
+        let stored = Entity::deserialize("rows".to_string(), "a".to_string(), &raw).unwrap();
+        assert_eq!(stored.data, json!({ "id": "a", "n": 2, "_version": 2 }));
+        drop(tmp);
+    }
+
+    #[tokio::test]
+    async fn update_rewrites_a_stale_stored_id_to_the_key() {
+        use mqdb_core::entity::Entity;
+        use mqdb_core::{Request, Response};
+
+        let (tmp, db) = test_db().await;
+        let legacy = Entity::new(
+            "rows".to_string(),
+            "a".to_string(),
+            json!({ "id": "zzz", "n": 1, "_version": 1 }),
+        );
+        db.storage
+            .insert(&legacy.key(), &legacy.serialize().unwrap())
+            .unwrap();
+
+        for fields in [json!({ "n": 2 }), json!({ "id": "a", "n": 3 })] {
+            let updated = db
+                .execute(Request::Update {
+                    entity: "rows".to_string(),
+                    id: "a".to_string(),
+                    fields,
+                    expected_version: None,
+                })
+                .await;
+            let Response::Ok { data } = updated else {
+                panic!("update refused: {updated:?}");
+            };
+            assert_eq!(data["id"], "a", "{data}");
+        }
+
+        let raw = db
+            .storage
+            .get(&keys::encode_data_key("rows", "a"))
+            .unwrap()
+            .unwrap();
+        let stored = Entity::deserialize("rows".to_string(), "a".to_string(), &raw).unwrap();
+        assert_eq!(stored.data, json!({ "id": "a", "n": 3, "_version": 3 }));
+        drop(tmp);
+    }
+
+    #[tokio::test]
+    async fn update_with_an_id_field_adds_no_id_to_a_record_without_one() {
+        use mqdb_core::entity::Entity;
+        use mqdb_core::{Request, Response};
+
+        let (tmp, db) = test_db().await;
+        let record = Entity::new(
+            "rows".to_string(),
+            "a".to_string(),
+            json!({ "n": 1, "_version": 1 }),
+        );
+        db.storage
+            .insert(&record.key(), &record.serialize().unwrap())
+            .unwrap();
+
+        let updated = db
+            .execute(Request::Update {
+                entity: "rows".to_string(),
+                id: "a".to_string(),
+                fields: json!({ "id": "zzz", "n": 2 }),
+                expected_version: None,
+            })
+            .await;
+        let Response::Ok { data } = updated else {
+            panic!("update refused: {updated:?}");
+        };
+        assert_eq!(data["id"], "a", "{data}");
+
+        let raw = db
+            .storage
+            .get(&keys::encode_data_key("rows", "a"))
+            .unwrap()
+            .unwrap();
+        let stored = Entity::deserialize("rows".to_string(), "a".to_string(), &raw).unwrap();
+        assert_eq!(stored.data, json!({ "n": 2, "_version": 2 }));
         drop(tmp);
     }
 }

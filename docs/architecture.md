@@ -356,7 +356,7 @@ Update Indexes
 Commit (atomic)
 ```
 
-In cluster mode, constraint enforcement is best-effort with cross-partition coordination. Unique constraints use a two-phase reservation protocol (reserve with TTL, then commit or release). Foreign key constraints use a one-phase existence check (create/update) and scatter-gather reverse lookup (delete). Both have a lock-drop/reacquire gap between check and write — see Section 5.
+In cluster mode, constraint enforcement is best-effort with cross-partition coordination. Unique constraints use a two-phase reservation protocol (reserve with TTL, then commit or release). Foreign key constraints use a one-phase existence check (create/update) and scatter-gather reverse lookup (delete). Both have a lock-drop/reacquire gap between check and write — see Section 5. Adding a unique constraint first reads the entity's records from every partition primary and live node (a `JsonDbRequest` list with `primary_only`, which returns only the records of partitions the answering node holds the primary role for, plus those partitions) and refuses with 400 when two records share a value, or with 500 when some partition has no node answering as its primary; each node then reconciles claims for the stored values as soon as it applies the constraint.
 
 **Cascade Delete Implementation:**
 
@@ -562,9 +562,11 @@ Writes forwarded to remote primaries publish change events fire-and-forget on th
 ```
 db.create("users", json!({...}))
     ↓
+Refuse an entity name containing `/`
+    ↓
 Apply schema defaults (if schema exists)
     ↓
-Refuse the reserved id `events`
+Refuse a client id no topic level can address (empty, over 512 bytes, `/` `+` `#` or NUL, or `create` `list` `shared` `events`)
     ↓
 Extract client-provided ID from payload, or generate one (atomic sequence counter)
     ↓

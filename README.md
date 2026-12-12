@@ -304,6 +304,25 @@ and a record-driven reconciler repairs claims lost to failover. The design is ve
 While a partition is briefly unsealed after a promotion, a unique create fails closed with a retryable
 `503` rather than a spurious conflict.
 
+Adding a unique constraint checks the records already stored, in both modes, and refuses the add with
+`400` `unique constraint violation: <entity>.<field> value '<value>' already exists` when two records
+share a value. In cluster mode the node that receives the add asks every partition primary and every
+live node for the records of the partitions it is primary for, and checks them before it stores the
+constraint. Copies a node keeps of partitions it is not primary for, such as those left behind after a
+rebalance, are not counted. It refuses with `500` when a node does not answer within 10 seconds (an answer
+too large for one cluster frame counts as no answer, and so does the answer of a node running an older
+version, so during a rolling upgrade every unique add fails after 10 seconds until all nodes are
+upgraded) or when some partition has no node answering as its primary (a primary that is down or moving
+during the check), and with `413` when a node holds
+10,000 or more records of the entity, because such a list is cut at that size and cannot prove the
+values distinct. The check compares stored values, so it does not see duplicates among vault-encrypted
+fields, whose stored values differ even for the same plaintext.
+Each node claims the values of the records it is primary for as soon as it receives the constraint,
+instead of at the next 10-second reconcile. The add answers before those claims land, so a create
+sent right after the answer can still reuse a stored value for a short time (well under a second in
+our tests); the reconcile then logs the duplicate as an oversell. A create that runs while the add is
+in flight can also store a duplicate, as in agent mode (#393).
+
 ### Not-Null Constraints
 
 ```rust
@@ -406,7 +425,9 @@ ready_rx.changed().await?; // wait until broker + handler are ready
 
 A create on an id that already exists is refused with 409 `entity already exists`, in agent and cluster mode, for every sender, admin users included. The record is left as it was and no change event is emitted, so a client that retries a create after losing the response gets this 409 and can read the record back. To change a record, use update.
 
-The record id `events` is reserved. `$DB/{entity}/events` belongs to the change event namespace, which clients cannot publish to, so a record with that id could not be read, updated or deleted by id. A create with that id gets a 400 in agent and cluster mode. The entity name `events` and ids such as `events-1` work like any other. A record stored under the id `events` by an older version, or restored from a backup with `Database::restore_logical`, stays unreachable by id and appears only in `list`.
+A client-provided record id must be usable as a single topic level, because every read, update and delete addresses the record by `$DB/{entity}/{id}`. A create gets a 400 in agent and cluster mode, with a message naming the reason, when the id is empty, is longer than 512 bytes, contains `/`, `+`, `#` or a NUL character, or is one of the reserved ids `create`, `list`, `shared` and `events`. `$DB/{entity}/create`, `/list` and `/shared` are the collection operations, and `$DB/{entity}/events` belongs to the change event namespace, which clients cannot publish to. Matching is exact and case-sensitive: the entity name `events` and ids such as `events-1`, `Create` or `update` work like any other. The same rule applies to `Database::create` when MQDB is embedded as a library, which also refuses an entity name containing `/`. A record stored under such an id by an older version, or restored from a backup with `Database::restore_logical`, is handled as follows: one with a `/`, `+`, `#` or NUL character, or the id `events`, cannot be read, updated or deleted by id (#455), but `list` still returns it whenever it matches the filter. One with an empty id or an id longer than 512 bytes behaves the same in agent mode, whose topic parser refuses both, while cluster mode, whose topic parser checks neither, still reads, updates and deletes it by topic: an empty id at `$DB/{entity}/`, `$DB/{entity}//update` and `$DB/{entity}//delete`, a long id at `$DB/{entity}/{id}`, `$DB/{entity}/{id}/update` and `$DB/{entity}/{id}/delete` like any other. One with the id `create`, `list` or `shared` can be updated and deleted, but a read of it is taken as that collection operation, so delete it rather than read it. `Database::restore_logical` does not check record ids, so old backups still restore, but it refuses a record whose entity name contains `/` with the same error as `Database::create`: the restore stops at that record and returns the error, and the records before it in the file stay restored.
+
+A record's id is its key and cannot be changed. An update ignores an `id` field in its payload, in agent and cluster mode, and stores nothing from it: the reply and later reads show the key as `id`.
 
 #### Sharing Operations
 
