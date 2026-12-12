@@ -32,6 +32,7 @@ Each entry lists the date and the crate versions that were released.
 
 ### Fixed
 
+- An update ignores an `id` field in its payload, in agent and cluster mode (#401). It was stored inside the record under the old key, where it disagreed with the key; the reply and later reads already showed the key.
 - **A restarted cluster node gets its peers' subscriptions back** (#367). A node that restarted lost the topic index entries of subscribers connected to other nodes, so their messages from that node stopped. Nodes now resync subscriptions and client locations from each peer at boot and every 5 minutes, and a client location ranks connections by connect order instead of arrival. A topic index or wildcard snapshot import keeps the importing node's own entries for its clients (#372, for those clients only).
 - **A cluster update that waits on a remote check no longer overwrites writes made during the wait** (#347). It re-reads the record when the check returns and writes only its own fields.
 - **Unique values in a cluster.** A forwarded update waits for its unique reservation to reach a majority before it writes, as creates already did, and answers 503 when the majority fails (#299). When one unique reservation of a write fails, the others it made on remote nodes are released, so other writers no longer get a false 409 on those values for up to 30 s.

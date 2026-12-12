@@ -121,7 +121,7 @@ async fn pre_update_encrypt(
     let plaintext_existing = decrypted_existing.clone();
 
     if let (Some(base), Some(patch)) = (decrypted_existing.as_object_mut(), delta.as_object()) {
-        for (k, v) in patch {
+        for (k, v) in patch.iter().filter(|(k, _)| k.as_str() != "id") {
             base.insert(k.clone(), v.clone());
         }
     }

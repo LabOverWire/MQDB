@@ -390,7 +390,7 @@ impl Database {
         let mut updated_data = existing_entity.data.clone();
 
         if let (Value::Object(existing), Value::Object(updates)) = (&mut updated_data, fields) {
-            for (field, value) in updates {
+            for (field, value) in updates.into_iter().filter(|(field, _)| field != "id") {
                 existing.insert(field, value);
             }
         }
@@ -1685,6 +1685,43 @@ mod concurrency_tests {
                 );
             }
         }
+        drop(tmp);
+    }
+
+    #[tokio::test]
+    async fn update_with_another_id_keeps_the_key_as_the_stored_id() {
+        use mqdb_core::entity::Entity;
+        use mqdb_core::{Request, Response};
+
+        let (tmp, db) = test_db().await;
+        let created = db
+            .execute(Request::Create {
+                entity: "rows".to_string(),
+                data: json!({ "id": "a", "n": 1 }),
+            })
+            .await;
+        assert!(created.is_ok(), "{created:?}");
+
+        let updated = db
+            .execute(Request::Update {
+                entity: "rows".to_string(),
+                id: "a".to_string(),
+                fields: json!({ "id": "zzz", "n": 2 }),
+                expected_version: None,
+            })
+            .await;
+        let Response::Ok { data } = updated else {
+            panic!("update refused: {updated:?}");
+        };
+        assert_eq!(data["id"], "a", "{data}");
+
+        let raw = db
+            .storage
+            .get(&keys::encode_data_key("rows", "a"))
+            .unwrap()
+            .unwrap();
+        let stored = Entity::deserialize("rows".to_string(), "a".to_string(), &raw).unwrap();
+        assert_eq!(stored.data, json!({ "id": "a", "n": 2, "_version": 2 }));
         drop(tmp);
     }
 }

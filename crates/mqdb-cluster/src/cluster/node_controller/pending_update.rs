@@ -4,6 +4,7 @@
 use serde_json::{Map, Value};
 
 const VERSION_FIELD: &str = "_version";
+const ID_FIELD: &str = "id";
 
 pub struct PendingUpdate {
     fields: Map<String, Value>,
@@ -57,6 +58,7 @@ impl PendingUpdate {
             _ => Map::new(),
         };
         fields.remove(VERSION_FIELD);
+        fields.remove(ID_FIELD);
         let read_fields = fields
             .keys()
             .filter_map(|field| read.get(field).map(|value| (field.clone(), value.clone())))
