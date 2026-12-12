@@ -6,6 +6,7 @@ use crate::keys;
 use crate::types::{Filter, FilterOp, SortDirection, SortOrder};
 use serde_json::Value;
 use std::cmp::Ordering;
+use std::num::FpCategory;
 
 fn type_rank(value: &Value) -> u8 {
     match value {
@@ -235,6 +236,162 @@ fn within_bounds(value: &[u8], lower: Option<(&[u8], bool)>, upper: Option<(&[u8
         }
     });
     above_lower && below_upper
+}
+
+#[derive(Debug, Clone)]
+pub struct NumericRange {
+    lower: Option<Filter>,
+    upper: Option<Filter>,
+    integer_keys: Option<(RangeBound, RangeBound)>,
+    float_keys: Option<(RangeBound, RangeBound)>,
+}
+
+impl NumericRange {
+    #[must_use]
+    pub fn from_filters(filters: &[Filter], field: &str) -> Option<Self> {
+        let mut lower = None;
+        let mut upper = None;
+        for filter in filters.iter().filter(|filter| filter.field == field) {
+            match filter.op {
+                FilterOp::Gt | FilterOp::Gte => lower = Some(filter),
+                FilterOp::Lt | FilterOp::Lte => upper = Some(filter),
+                _ => {}
+            }
+        }
+        let numeric = |bound: Option<&Filter>| bound.is_none_or(|filter| filter.value.is_number());
+        if lower.or(upper).is_none() || !numeric(lower) || !numeric(upper) {
+            return None;
+        }
+        Some(Self {
+            integer_keys: integer_keys(lower, upper),
+            float_keys: float_keys(lower, upper),
+            lower: lower.cloned(),
+            upper: upper.cloned(),
+        })
+    }
+
+    #[must_use]
+    pub fn matches(&self, record: &Value) -> bool {
+        self.lower
+            .iter()
+            .chain(&self.upper)
+            .all(|bound| bound.matches_document(record))
+    }
+
+    fn encoded_ranges(&self) -> impl Iterator<Item = &(RangeBound, RangeBound)> {
+        self.integer_keys.iter().chain(&self.float_keys)
+    }
+
+    #[must_use]
+    pub fn scan_ranges(
+        &self,
+        entity: &str,
+        field: &str,
+        prefix: impl AsRef<[u8]>,
+    ) -> [Option<(Vec<u8>, Vec<u8>)>; 2] {
+        let scan = |range: &Option<(RangeBound, RangeBound)>| {
+            range.as_ref().map(|(low, high)| {
+                build_range_keys(
+                    entity,
+                    field,
+                    Some((&low.0, low.1)),
+                    Some((&high.0, high.1)),
+                    prefix.as_ref(),
+                )
+            })
+        };
+        match (scan(&self.integer_keys), scan(&self.float_keys)) {
+            (Some(first), Some(second)) => {
+                let (first, second) = if first <= second {
+                    (first, second)
+                } else {
+                    (second, first)
+                };
+                if second.0 <= first.1 {
+                    let end = first.1.max(second.1);
+                    [Some((first.0, end)), None]
+                } else {
+                    [Some(first), Some(second)]
+                }
+            }
+            (first, second) => [first, second],
+        }
+    }
+
+    #[must_use]
+    pub fn holds_key(&self, key: &[u8], field_prefix: &[u8], id: &str) -> bool {
+        self.encoded_ranges().any(|(low, high)| {
+            index_value_in_range(
+                key,
+                field_prefix,
+                id,
+                Some((&low.0, low.1)),
+                Some((&high.0, high.1)),
+            )
+        })
+    }
+}
+
+fn admits(bound: Option<&Filter>, value: &Value) -> bool {
+    bound.is_none_or(|filter| filter.matches(value))
+}
+
+fn first_integer(holds: impl Fn(i64) -> bool) -> Option<i64> {
+    if !holds(i64::MAX) {
+        return None;
+    }
+    let mut low = i64::MIN;
+    let mut high = i64::MAX;
+    while low < high {
+        let mid = (low & high) + ((low ^ high) >> 1);
+        if holds(mid) {
+            high = mid;
+        } else {
+            low = mid + 1;
+        }
+    }
+    Some(low)
+}
+
+fn integer_keys(
+    lower: Option<&Filter>,
+    upper: Option<&Filter>,
+) -> Option<(RangeBound, RangeBound)> {
+    let low = first_integer(|n| admits(lower, &Value::from(n)))?;
+    let high = match first_integer(|n| !admits(upper, &Value::from(n))) {
+        None => i64::MAX,
+        Some(above) => above.checked_sub(1)?,
+    };
+    (low <= high).then(|| {
+        (
+            (keys::encode_i64_sortable(low).to_vec(), true),
+            (keys::encode_i64_sortable(high).to_vec(), true),
+        )
+    })
+}
+
+fn float_edge(bound: &Filter, zero_inclusive: f64, zero_exclusive: f64) -> Option<RangeBound> {
+    let inclusive = matches!(bound.op, FilterOp::Gte | FilterOp::Lte);
+    let value = bound.value.as_f64()?;
+    let edge = match (value.classify(), inclusive) {
+        (FpCategory::Zero, true) => zero_inclusive,
+        (FpCategory::Zero, false) => zero_exclusive,
+        _ => value,
+    };
+    Some((keys::encode_f64_sortable(edge).to_vec(), inclusive))
+}
+
+fn float_keys(lower: Option<&Filter>, upper: Option<&Filter>) -> Option<(RangeBound, RangeBound)> {
+    let low = match lower {
+        Some(bound) => float_edge(bound, -0.0, 0.0)?,
+        None => (keys::encode_f64_sortable(f64::MIN).to_vec(), true),
+    };
+    let high = match upper {
+        Some(bound) => float_edge(bound, 0.0, -0.0)?,
+        None => (keys::encode_f64_sortable(f64::MAX).to_vec(), true),
+    };
+    let nonempty = low.0 < high.0 || (low.0 == high.0 && low.1 && high.1);
+    nonempty.then_some((low, high))
 }
 
 #[derive(Debug, PartialEq, Eq)]

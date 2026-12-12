@@ -7,15 +7,13 @@ use mqdb_core::entity::Entity;
 use mqdb_core::error::{Error, Result};
 use mqdb_core::index::IndexManager;
 use mqdb_core::keys;
-use mqdb_core::query::{RangeBound, compare_by_sort};
+use mqdb_core::query::{NumericRange, compare_by_sort};
 use mqdb_core::types::{Filter, FilterOp, MAX_FILTERS, MAX_SORT_FIELDS, Pagination, SortOrder};
 use serde_json::Value;
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 use std::future::Future;
 use std::pin::Pin;
-
-type RangeBounds = (String, Option<RangeBound>, Option<RangeBound>);
 
 struct RankedRow<'a> {
     sort: &'a [SortOrder],
@@ -386,16 +384,12 @@ impl Database {
             }
         }
 
-        if let Some((field, lower, upper)) =
-            Self::collect_range_bounds(filters, |f| index_manager.is_field_indexed(entity_name, f))?
+        if let Some(field) = filters
+            .iter()
+            .find(|f| f.op.is_range() && index_manager.is_field_indexed(entity_name, &f.field))
+            .map(|f| f.field.as_str())
         {
-            let ids = index_manager.lookup_by_range(
-                &self.storage,
-                entity_name,
-                &field,
-                lower.as_ref().map(|(v, inc)| (v.as_slice(), *inc)),
-                upper.as_ref().map(|(v, inc)| (v.as_slice(), *inc)),
-            )?;
+            let ids = self.range_index_ids(&index_manager, entity_name, field, filters)?;
             if !ids.is_empty() {
                 return self
                     .list_from_index_ids(entity_name, &ids, filters, sink, scope, &index_manager)
@@ -406,22 +400,29 @@ impl Database {
         self.collect_rows(entity_name, filters, sink, scope)
     }
 
-    fn collect_range_bounds(
+    fn range_index_ids(
+        &self,
+        index_manager: &IndexManager,
+        entity_name: &str,
+        field: &str,
         filters: &[Filter],
-        is_indexed: impl Fn(&str) -> bool,
-    ) -> Result<Option<RangeBounds>> {
-        let range_field = filters
-            .iter()
-            .find(|f| f.op.is_range() && is_indexed(&f.field))
-            .map(|f| f.field.clone());
-
-        let Some(field) = range_field else {
-            return Ok(None);
-        };
-
-        let (lower, upper, _) = mqdb_core::query::collect_range_bounds(filters, &field)?;
-
-        Ok(Some((field, lower, upper)))
+    ) -> Result<Vec<String>> {
+        if let Some(range) = NumericRange::from_filters(filters, field) {
+            return index_manager.lookup_by_numeric_range(
+                &self.storage,
+                entity_name,
+                field,
+                &range,
+            );
+        }
+        let (lower, upper, _) = mqdb_core::query::collect_range_bounds(filters, field)?;
+        index_manager.lookup_by_range(
+            &self.storage,
+            entity_name,
+            field,
+            lower.as_ref().map(|(v, inc)| (v.as_slice(), *inc)),
+            upper.as_ref().map(|(v, inc)| (v.as_slice(), *inc)),
+        )
     }
 
     async fn list_from_index_ids(

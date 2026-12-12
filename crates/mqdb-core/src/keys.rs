@@ -158,7 +158,7 @@ pub fn encode_meta_key(key_name: &str) -> Vec<u8> {
 }
 
 #[must_use]
-fn encode_i64_sortable(val: i64) -> [u8; 8] {
+pub(crate) fn encode_i64_sortable(val: i64) -> [u8; 8] {
     let bits = val.to_be_bytes();
     let mut out = bits;
     out[0] ^= 0x80;
@@ -166,7 +166,7 @@ fn encode_i64_sortable(val: i64) -> [u8; 8] {
 }
 
 #[must_use]
-fn encode_f64_sortable(val: f64) -> [u8; 8] {
+pub(crate) fn encode_f64_sortable(val: f64) -> [u8; 8] {
     let bits = val.to_bits().to_be_bytes();
     let mut out = bits;
     if val.is_sign_negative() {
