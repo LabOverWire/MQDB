@@ -5221,3 +5221,41 @@ async fn update_rewrites_a_stale_stored_id_to_the_key() {
         serde_json::json!({"id": "a", "n": 3, "_version": 3})
     );
 }
+
+#[tokio::test]
+async fn update_with_an_id_field_adds_no_id_to_a_record_without_one() {
+    let node1 = NodeId::validated(1).unwrap();
+    let handler = DbRequestHandler::new(node1);
+    let mut ctrl = setup_controller_all_partitions();
+    let ctx = MqttRequestContext {
+        response_topic: Some("resp/t"),
+        correlation_data: None,
+        sender: None,
+        client_id: None,
+    };
+
+    let create = serde_json::to_vec(&serde_json::json!({"n": 1})).unwrap();
+    let response = handler
+        .handle_publish(&mut ctrl, "$DB/rows/create", &create, &ctx)
+        .await
+        .unwrap();
+    let created = parse_json_response(&response.payload);
+    let key = created["data"]["id"].as_str().unwrap().to_string();
+    assert_eq!(
+        stored_json(&ctrl, "rows", &key),
+        serde_json::json!({"n": 1, "_version": 1})
+    );
+
+    let update = serde_json::to_vec(&serde_json::json!({"id": "zzz", "n": 2})).unwrap();
+    let response = handler
+        .handle_publish(&mut ctrl, &format!("$DB/rows/{key}/update"), &update, &ctx)
+        .await
+        .unwrap();
+    let updated = parse_json_response(&response.payload);
+    assert_eq!(updated["status"], "ok", "{updated}");
+    assert_eq!(updated["data"]["id"], key.as_str(), "{updated}");
+    assert_eq!(
+        stored_json(&ctrl, "rows", &key),
+        serde_json::json!({"n": 2, "_version": 2})
+    );
+}

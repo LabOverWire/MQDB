@@ -1767,4 +1767,42 @@ mod concurrency_tests {
         assert_eq!(stored.data, json!({ "id": "a", "n": 3, "_version": 3 }));
         drop(tmp);
     }
+
+    #[tokio::test]
+    async fn update_with_an_id_field_adds_no_id_to_a_record_without_one() {
+        use mqdb_core::entity::Entity;
+        use mqdb_core::{Request, Response};
+
+        let (tmp, db) = test_db().await;
+        let record = Entity::new(
+            "rows".to_string(),
+            "a".to_string(),
+            json!({ "n": 1, "_version": 1 }),
+        );
+        db.storage
+            .insert(&record.key(), &record.serialize().unwrap())
+            .unwrap();
+
+        let updated = db
+            .execute(Request::Update {
+                entity: "rows".to_string(),
+                id: "a".to_string(),
+                fields: json!({ "id": "zzz", "n": 2 }),
+                expected_version: None,
+            })
+            .await;
+        let Response::Ok { data } = updated else {
+            panic!("update refused: {updated:?}");
+        };
+        assert_eq!(data["id"], "a", "{data}");
+
+        let raw = db
+            .storage
+            .get(&keys::encode_data_key("rows", "a"))
+            .unwrap()
+            .unwrap();
+        let stored = Entity::deserialize("rows".to_string(), "a".to_string(), &raw).unwrap();
+        assert_eq!(stored.data, json!({ "n": 2, "_version": 2 }));
+        drop(tmp);
+    }
 }
