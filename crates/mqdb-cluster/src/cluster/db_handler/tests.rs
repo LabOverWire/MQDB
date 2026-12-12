@@ -5171,3 +5171,53 @@ async fn update_with_another_id_keeps_the_key_as_the_stored_id() {
         serde_json::json!({"id": "a", "n": 2, "_version": 3})
     );
 }
+
+#[tokio::test]
+async fn update_rewrites_a_stale_stored_id_to_the_key() {
+    let node1 = NodeId::validated(1).unwrap();
+    let handler = DbRequestHandler::new(node1);
+    let mut ctrl = setup_controller_all_partitions();
+    let legacy =
+        serde_json::to_vec(&serde_json::json!({"id": "zzz", "n": 1, "_version": 1})).unwrap();
+    ctrl.db_create("rows", "a", &legacy, 1000).await.unwrap();
+    let ctx = MqttRequestContext {
+        response_topic: Some("resp/t"),
+        correlation_data: None,
+        sender: None,
+        client_id: None,
+    };
+
+    let payload = serde_json::to_vec(&serde_json::json!({"n": 2})).unwrap();
+    let response = handler
+        .handle_publish(&mut ctrl, "$DB/rows/a/update", &payload, &ctx)
+        .await
+        .unwrap();
+    let json = parse_json_response(&response.payload);
+    assert_eq!(json["data"]["id"], "a", "{json}");
+    assert_eq!(
+        stored_json(&ctrl, "rows", "a"),
+        serde_json::json!({"id": "a", "n": 2, "_version": 2})
+    );
+
+    ctrl.db_update(
+        "rows",
+        "a",
+        &serde_json::to_vec(&serde_json::json!({"id": "zzz", "n": 2, "_version": 2})).unwrap(),
+        1000,
+    )
+    .await
+    .unwrap();
+    let forwarded = ctrl
+        .handle_json_update_local_for_test(
+            "rows",
+            "a",
+            &serde_json::to_vec(&serde_json::json!({"id": "a", "n": 3})).unwrap(),
+        )
+        .await;
+    let forwarded: serde_json::Value = serde_json::from_slice(&forwarded).unwrap();
+    assert_eq!(forwarded["status"], "ok", "{forwarded}");
+    assert_eq!(
+        stored_json(&ctrl, "rows", "a"),
+        serde_json::json!({"id": "a", "n": 3, "_version": 3})
+    );
+}

@@ -393,6 +393,9 @@ impl Database {
             for (field, value) in updates.into_iter().filter(|(field, _)| field != "id") {
                 existing.insert(field, value);
             }
+            if let Some(stored_id) = existing.get_mut("id") {
+                *stored_id = Value::String(id.to_string());
+            }
         }
 
         let existing_version = existing_entity
@@ -1722,6 +1725,46 @@ mod concurrency_tests {
             .unwrap();
         let stored = Entity::deserialize("rows".to_string(), "a".to_string(), &raw).unwrap();
         assert_eq!(stored.data, json!({ "id": "a", "n": 2, "_version": 2 }));
+        drop(tmp);
+    }
+
+    #[tokio::test]
+    async fn update_rewrites_a_stale_stored_id_to_the_key() {
+        use mqdb_core::entity::Entity;
+        use mqdb_core::{Request, Response};
+
+        let (tmp, db) = test_db().await;
+        let legacy = Entity::new(
+            "rows".to_string(),
+            "a".to_string(),
+            json!({ "id": "zzz", "n": 1, "_version": 1 }),
+        );
+        db.storage
+            .insert(&legacy.key(), &legacy.serialize().unwrap())
+            .unwrap();
+
+        for fields in [json!({ "n": 2 }), json!({ "id": "a", "n": 3 })] {
+            let updated = db
+                .execute(Request::Update {
+                    entity: "rows".to_string(),
+                    id: "a".to_string(),
+                    fields,
+                    expected_version: None,
+                })
+                .await;
+            let Response::Ok { data } = updated else {
+                panic!("update refused: {updated:?}");
+            };
+            assert_eq!(data["id"], "a", "{data}");
+        }
+
+        let raw = db
+            .storage
+            .get(&keys::encode_data_key("rows", "a"))
+            .unwrap()
+            .unwrap();
+        let stored = Entity::deserialize("rows".to_string(), "a".to_string(), &raw).unwrap();
+        assert_eq!(stored.data, json!({ "id": "a", "n": 3, "_version": 3 }));
         drop(tmp);
     }
 }

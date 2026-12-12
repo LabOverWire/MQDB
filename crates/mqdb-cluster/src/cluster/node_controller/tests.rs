@@ -3157,7 +3157,7 @@ async fn forwarded_writes_completed_after_a_unique_check_publish_their_events() 
     make_all_primary(&mut ctrl, node1);
     let partition = crate::cluster::db::data_partition("users", "u1");
     let data = serde_json::json!({"id": "u1", "email": "a@x"});
-    let update = PendingUpdate::new(&data, serde_json::json!({"email": "b@x"}), None);
+    let update = PendingUpdate::new("u1", &data, serde_json::json!({"email": "b@x"}), None);
 
     ctrl.complete_pending_unique_work(
         Vec::new(),

@@ -7,6 +7,7 @@ const VERSION_FIELD: &str = "_version";
 const ID_FIELD: &str = "id";
 
 pub struct PendingUpdate {
+    key: String,
     fields: Map<String, Value>,
     read_fields: Map<String, Value>,
     expected_version: Option<u64>,
@@ -52,7 +53,12 @@ fn record_version(record: &Value) -> u64 {
 
 impl PendingUpdate {
     #[must_use]
-    pub(crate) fn new(read: &Value, updates: Value, expected_version: Option<u64>) -> Self {
+    pub(crate) fn new(
+        key: &str,
+        read: &Value,
+        updates: Value,
+        expected_version: Option<u64>,
+    ) -> Self {
         let mut fields = match updates {
             Value::Object(fields) => fields,
             _ => Map::new(),
@@ -64,6 +70,7 @@ impl PendingUpdate {
             .filter_map(|field| read.get(field).map(|value| (field.clone(), value.clone())))
             .collect();
         Self {
+            key: key.to_string(),
             fields,
             read_fields,
             expected_version,
@@ -89,6 +96,9 @@ impl PendingUpdate {
             for (field, value) in &self.fields {
                 stored.insert(field.clone(), value.clone());
             }
+            if let Some(stored_id) = stored.get_mut(ID_FIELD) {
+                *stored_id = Value::String(self.key.clone());
+            }
             stored.insert(VERSION_FIELD.to_string(), Value::from(found + 1));
         }
         Ok(record)
@@ -101,7 +111,7 @@ mod tests {
     use serde_json::json;
 
     fn update(read: &Value, updates: Value, expected: Option<u64>) -> PendingUpdate {
-        PendingUpdate::new(read, updates, expected)
+        PendingUpdate::new("k", read, updates, expected)
     }
 
     #[test]
