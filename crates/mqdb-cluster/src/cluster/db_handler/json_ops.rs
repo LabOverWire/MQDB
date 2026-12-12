@@ -616,10 +616,6 @@ impl DbRequestHandler {
             obj.insert("_version".to_string(), Value::Number(1.into()));
         }
 
-        if let Some(err) = Self::validate_against_schema(controller, entity, &data) {
-            return JsonOpResult::Response(err);
-        }
-
         if let Some(err) = Self::reject_refused_create(entity, &data) {
             return JsonOpResult::Response(err);
         }
@@ -632,9 +628,15 @@ impl DbRequestHandler {
         };
 
         let vault_crypto = self.resolve_vault_crypto(entity, sender);
-        if vault_crypto.is_some() && !data.as_object().is_some_and(|o| o.contains_key("id")) {
-            data.as_object_mut()
-                .map(|o| o.insert("id".to_string(), Value::String(id.clone())));
+        if let Some(obj) = data
+            .as_object_mut()
+            .filter(|o| vault_crypto.is_some() || o.contains_key("id"))
+        {
+            obj.insert("id".to_string(), Value::String(id.clone()));
+        }
+
+        if let Some(err) = Self::validate_against_schema(controller, entity, &data) {
+            return JsonOpResult::Response(err);
         }
 
         if !controller.is_primary_for_partition(partition) {

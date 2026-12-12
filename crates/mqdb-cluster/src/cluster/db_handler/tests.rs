@@ -4706,6 +4706,167 @@ async fn forwarded_create_refuses_the_id_reserved_for_the_event_namespace() {
     assert_eq!(replies[0]["code"], 400, "{replies:?}");
 }
 
+#[tokio::test]
+async fn json_create_with_a_non_string_id_stores_the_generated_key_as_id() {
+    let mut ctrl = setup_controller_all_partitions();
+
+    for body_id in [
+        serde_json::json!(5),
+        serde_json::json!(null),
+        serde_json::json!(true),
+        serde_json::json!(["a"]),
+        serde_json::json!({"k": "v"}),
+    ] {
+        let json = json_create(
+            &mut ctrl,
+            "rows",
+            &serde_json::json!({"id": body_id, "n": 1}),
+        )
+        .await;
+        assert_eq!(json["status"], "ok", "{body_id}: {json}");
+        let key = json["data"]["id"].as_str().expect("reply id is a string");
+        assert_eq!(
+            stored_json(&ctrl, "rows", key),
+            serde_json::json!({"_version": 1, "id": key, "n": 1}),
+            "{body_id}"
+        );
+        assert_eq!(
+            json["data"],
+            serde_json::json!({"_version": 1, "id": key, "n": 1}),
+            "{body_id}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn json_create_with_a_string_id_keeps_it() {
+    let mut ctrl = setup_controller_all_partitions();
+    let json = json_create(&mut ctrl, "rows", &serde_json::json!({"id": "r1", "n": 1})).await;
+    assert_eq!(json["data"]["id"], "r1", "{json}");
+    assert_eq!(
+        stored_json(&ctrl, "rows", "r1"),
+        serde_json::json!({"_version": 1, "id": "r1", "n": 1})
+    );
+}
+
+#[tokio::test]
+async fn json_create_with_a_non_string_id_passes_a_schema_typing_id_as_string() {
+    let mut ctrl = setup_controller_all_partitions();
+    let schema_json = serde_json::json!({
+        "entity": "rows",
+        "fields": {
+            "id": {"name": "id", "field_type": "String", "required": true, "default": null}
+        }
+    });
+    crate::cluster::test_support::register_schema(
+        &ctrl.stores_mut().db_schema,
+        "rows",
+        &serde_json::to_vec(&schema_json).unwrap(),
+    );
+
+    let json = json_create(&mut ctrl, "rows", &serde_json::json!({"id": 5, "n": 1})).await;
+    assert_eq!(json["status"], "ok", "{json}");
+    let key = json["data"]["id"].as_str().expect("reply id is a string");
+    assert_eq!(
+        stored_json(&ctrl, "rows", key),
+        serde_json::json!({"_version": 1, "id": key, "n": 1})
+    );
+}
+
+#[tokio::test]
+async fn json_create_forwarded_with_a_non_string_id_carries_the_generated_key() {
+    use super::super::protocol::JsonDbRequest;
+
+    let node1 = NodeId::validated(1).unwrap();
+    let node2 = NodeId::validated(2).unwrap();
+    let mut ctrl = create_test_controller(node1, MockTransport::new(node1));
+    let mut map = PartitionMap::default();
+    map.set(
+        PartitionId::ZERO,
+        crate::cluster::PartitionAssignment {
+            primary: Some(node2),
+            replicas: vec![],
+            epoch: Epoch::new(1),
+            primary_since: Epoch::new(1),
+        },
+    );
+    ctrl.update_partition_map(map);
+
+    let json = json_create(&mut ctrl, "rows", &serde_json::json!({"id": 5, "n": 1})).await;
+    assert_eq!(json, serde_json::json!({"result": "no response"}));
+
+    let forwarded: Vec<(NodeId, JsonDbRequest)> = ctrl
+        .transport()
+        .outbox
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|(to, message)| match message {
+            ClusterMessage::JsonDbRequest { request, .. } => Some((*to, request.clone())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(forwarded.len(), 1, "{forwarded:?}");
+    assert_eq!(forwarded[0].0, node2);
+    let payload: serde_json::Value = serde_json::from_slice(&forwarded[0].1.payload).unwrap();
+    let key = payload["id"].as_str().expect("forwarded id is a string");
+    assert_eq!(data_partition("rows", key), PartitionId::ZERO, "{payload}");
+    assert_eq!(
+        payload,
+        serde_json::json!({"_version": 1, "id": key, "n": 1})
+    );
+}
+
+#[tokio::test]
+async fn forwarded_create_with_a_non_string_id_stores_the_generated_key_as_id() {
+    use super::super::protocol::{JsonDbOp, JsonDbRequest};
+
+    let mut ctrl = setup_controller_all_partitions();
+    let partition = PartitionId::new(17).unwrap();
+    let request = JsonDbRequest {
+        request_id: 7,
+        op: JsonDbOp::Create,
+        entity: "rows".to_string(),
+        id: None,
+        payload: serde_json::to_vec(&serde_json::json!({"id": 5, "n": 1})).unwrap(),
+        response_topic: "resp/forwarded".to_string(),
+        correlation_data: None,
+        sender: None,
+        client_id: None,
+        requested_owner: None,
+    };
+
+    ctrl.handle_json_db_request(NodeId::validated(2).unwrap(), partition, &request)
+        .await;
+
+    let replies: Vec<serde_json::Value> = ctrl
+        .transport()
+        .outbox
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|(_, message)| match message {
+            ClusterMessage::JsonDbResponse(response) => {
+                Some(parse_json_response(&response.payload))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(replies.len(), 1, "{replies:?}");
+    let key = replies[0]["data"]["id"]
+        .as_str()
+        .expect("reply id is a string");
+    assert_eq!(data_partition("rows", key), partition);
+    assert_eq!(
+        stored_json(&ctrl, "rows", key),
+        serde_json::json!({"_version": 1, "id": key, "n": 1})
+    );
+    assert_eq!(
+        replies[0]["data"],
+        serde_json::json!({"_version": 1, "id": key, "n": 1})
+    );
+}
+
 const UNADDRESSABLE_IDS: [(&str, &str); 7] = [
     ("", "empty"),
     ("a/b", "'/'"),
