@@ -189,9 +189,10 @@ pub fn upper_bound_ranges<'b>(
         key
     };
     upper_bound_cuts(bound, shortest)
-        .take(if few { MAX_UPPER_BOUND_CUTS } else { 1 })
-        .map(move |cut| {
-            let start = if few {
+        .take(MAX_UPPER_BOUND_CUTS)
+        .enumerate()
+        .map(move |(nth, cut)| {
+            let start = if few || nth + 1 < MAX_UPPER_BOUND_CUTS {
                 value_key(cut, keys::SEPARATOR)
             } else {
                 value_key(bound.len(), keys::SEPARATOR + 1)
@@ -655,17 +656,35 @@ mod tests {
     }
 
     #[test]
-    fn upper_bound_ranges_merge_many_cuts_into_one_range_past_the_upper_bound() {
+    fn upper_bound_ranges_merge_the_cuts_from_the_eighth_into_one_range() {
         let bound = b"a         b";
+        let mut expected: Vec<(Vec<u8>, Vec<u8>)> = (1..8)
+            .map(|cut| {
+                let value = &bound[..cut];
+                (
+                    [b"idx/users/tag/".as_slice(), value, b"/"].concat(),
+                    [b"idx/users/tag/".as_slice(), value, b"0"].concat(),
+                )
+            })
+            .collect();
+        expected.push((
+            b"idx/users/tag/a         b0".to_vec(),
+            b"idx/users/tag/a       0".to_vec(),
+        ));
+        assert_eq!(ranges(None, Some((bound, true))), expected);
+
+        let exact: Vec<(Vec<u8>, Vec<u8>)> = ranges(None, Some((b"a b c d e f g h i", true)));
+        assert_eq!(exact.len(), 8);
         assert_eq!(
-            ranges(None, Some((bound, true))),
-            vec![(
-                b"idx/users/tag/a         b0".to_vec(),
-                b"idx/users/tag/a0".to_vec()
-            )]
+            exact[7],
+            (
+                b"idx/users/tag/a b c d e f g h/".to_vec(),
+                b"idx/users/tag/a b c d e f g h0".to_vec()
+            )
         );
+
         let long = vec![b' '; 4_000_000];
-        assert_eq!(ranges(None, Some((&long, true))).len(), 1);
+        assert_eq!(ranges(None, Some((&long, true))).len(), 8);
     }
 
     #[test]

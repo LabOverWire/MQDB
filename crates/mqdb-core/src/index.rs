@@ -838,8 +838,42 @@ mod tests {
 
         assert_eq!(ids, vec!["r0", "r1", "r2"]);
         let (scans, keys) = scans_and_keys(&backend);
-        assert!(scans <= 2, "{scans} storage scans for a 10000 byte bound");
+        assert!(scans <= 9, "{scans} storage scans for a 10000 byte bound");
         assert!(keys <= records.len(), "{keys} keys read");
+    }
+
+    #[test]
+    fn range_lookup_reads_only_matching_values_past_the_eighth_cut() {
+        let (backend, storage) = counting_storage();
+        let mut records: Vec<(String, serde_json::Value)> = (0..1000)
+            .map(|i| (format!("z{i}"), json!(format!("my-zebra-{i}"))))
+            .collect();
+        records.push(("a".into(), json!("my-a")));
+        let mgr = store_tags_in(&storage, &records);
+        backend.reset();
+
+        let ids = tag_range_ids(&storage, &mgr, None, Some(("my-a-b-c-d-e-f-g-h-i", true)));
+
+        assert_eq!(ids, vec!["a"]);
+        let (scans, keys) = scans_and_keys(&backend);
+        assert!(scans <= 9, "{scans} storage scans");
+        assert_eq!(keys, 1, "{keys} index keys read to return one record");
+    }
+
+    #[test]
+    fn range_lookup_returns_the_value_at_the_eighth_cut() {
+        let (backend, storage) = counting_storage();
+        let records = vec![
+            ("r1".to_string(), json!("a b c d e f g h")),
+            ("r2".to_string(), json!("a b c d e f g h j")),
+        ];
+        let mgr = store_tags_in(&storage, &records);
+        backend.reset();
+
+        let ids = tag_range_ids(&storage, &mgr, None, Some(("a b c d e f g h i", true)));
+
+        assert_eq!(ids, vec!["r1"]);
+        assert!(scans_and_keys(&backend).0 <= 9);
     }
 
     #[test]
