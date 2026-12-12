@@ -4,7 +4,10 @@
 use crate::entity::Entity;
 use crate::error::Result;
 use crate::keys;
-use crate::query::{IndexKeyIds, index_key_ids, nests_under};
+use crate::query::{
+    IndexKeyIds, build_range_keys, index_key_ids, index_value_in_range, nests_under,
+    upper_bound_ranges,
+};
 use crate::storage::{BatchWriter, Storage};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -146,8 +149,7 @@ impl IndexManager {
             storage,
             entity,
             field,
-            &field_prefix,
-            Some(value),
+            |key| index_key_ids(key, &field_prefix, Some(value)),
             Self::has_nested_field(field, indexed_fields),
             &items,
         )
@@ -217,48 +219,29 @@ impl IndexManager {
         lower: Option<(&[u8], bool)>,
         upper: Option<(&[u8], bool)>,
     ) -> Result<Vec<String>> {
-        let field_prefix = keys::encode_index_prefix(entity, field, None);
-
-        let start = if let Some((value, inclusive)) = lower {
-            let mut key = field_prefix.clone();
-            key.push(keys::SEPARATOR);
-            key.extend_from_slice(value);
-            key.push(keys::SEPARATOR);
-            if !inclusive {
-                key.push(0xFF);
-            }
-            key
-        } else {
-            let mut key = field_prefix.clone();
-            key.push(keys::SEPARATOR);
-            key
-        };
-
-        let end = if let Some((value, inclusive)) = upper {
-            let mut key = field_prefix;
-            key.push(keys::SEPARATOR);
-            key.extend_from_slice(value);
-            key.push(keys::SEPARATOR);
-            if inclusive {
-                key.push(0xFF);
-            }
-            key
-        } else {
-            let mut key = field_prefix;
-            key.push(0xFF);
-            key
-        };
-
-        let items = storage.range_scan(&start, &end)?;
+        let (start, end) = build_range_keys(entity, field, lower, upper, keys::INDEX_PREFIX);
+        let mut items = storage.range_scan(&start, &end)?;
+        for (from, to) in upper_bound_ranges(entity, field, lower, upper, keys::INDEX_PREFIX) {
+            items.extend(storage.range_scan(&from, &to)?);
+        }
+        items.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        items.dedup_by(|a, b| a.0 == b.0);
         let indexed_fields = self
             .get_indexed_fields(entity)
             .map_or(&[][..], Vec::as_slice);
+        let field_prefix = Self::field_prefix(entity, field);
+        let in_range =
+            |key: &[u8], id: &str| index_value_in_range(key, &field_prefix, id, lower, upper);
         Self::resolve_ids(
             storage,
             entity,
             field,
-            &Self::field_prefix(entity, field),
-            None,
+            |key| match index_key_ids(key, &field_prefix, None)? {
+                IndexKeyIds::Exact(id) => in_range(key, &id).then_some(IndexKeyIds::Exact(id)),
+                IndexKeyIds::Ambiguous(ids) => Some(IndexKeyIds::Ambiguous(
+                    ids.into_iter().filter(|id| in_range(key, id)).collect(),
+                )),
+            },
             Self::has_nested_field(field, indexed_fields),
             &items,
         )
@@ -274,14 +257,13 @@ impl IndexManager {
         storage: &Storage,
         entity: &str,
         field: &str,
-        field_prefix: &[u8],
-        value: Option<&[u8]>,
+        decode: impl Fn(&[u8]) -> Option<IndexKeyIds>,
         verify_each: bool,
         items: &[(Vec<u8>, Vec<u8>)],
     ) -> Result<Vec<String>> {
         let mut ids = Vec::new();
         for (key, _) in items {
-            let candidates = match index_key_ids(key, field_prefix, value) {
+            let candidates = match decode(key) {
                 Some(IndexKeyIds::Exact(id)) if !verify_each => {
                     ids.push(id);
                     continue;
@@ -495,6 +477,51 @@ mod tests {
     struct CountingBackend {
         inner: crate::storage::MemoryBackend,
         gets: std::sync::atomic::AtomicUsize,
+        scans: std::sync::atomic::AtomicUsize,
+        scanned_keys: std::sync::atomic::AtomicUsize,
+    }
+
+    impl CountingBackend {
+        fn counted(
+            &self,
+            items: Result<Vec<(Vec<u8>, Vec<u8>)>>,
+        ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+            let items = items?;
+            self.scans.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.scanned_keys
+                .fetch_add(items.len(), std::sync::atomic::Ordering::SeqCst);
+            Ok(items)
+        }
+
+        fn reset(&self) {
+            for counter in [&self.gets, &self.scans, &self.scanned_keys] {
+                counter.store(0, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+    }
+
+    fn counting_storage() -> (std::sync::Arc<CountingBackend>, Storage) {
+        let backend = std::sync::Arc::new(CountingBackend {
+            inner: crate::storage::MemoryBackend::new(),
+            gets: std::sync::atomic::AtomicUsize::new(0),
+            scans: std::sync::atomic::AtomicUsize::new(0),
+            scanned_keys: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let storage = Storage::with_backend(backend.clone());
+        (backend, storage)
+    }
+
+    fn store_tags_in(storage: &Storage, records: &[(String, serde_json::Value)]) -> IndexManager {
+        let mut mgr = IndexManager::new();
+        mgr.add_index(IndexDefinition::new("items".into(), vec!["tag".into()]));
+        for (id, tag) in records {
+            let entity = Entity::new("items".into(), id.clone(), json!({ "tag": tag }));
+            let mut batch = storage.batch();
+            batch.insert(entity.key(), entity.serialize().unwrap());
+            mgr.update_indexes(&mut batch, &entity, None);
+            batch.commit().unwrap();
+        }
+        mgr
     }
 
     impl crate::storage::StorageBackend for CountingBackend {
@@ -509,7 +536,7 @@ mod tests {
             self.inner.remove(key)
         }
         fn prefix_scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-            self.inner.prefix_scan(prefix)
+            self.counted(self.inner.prefix_scan(prefix))
         }
         fn prefix_count(&self, prefix: &[u8]) -> Result<usize> {
             self.inner.prefix_count(prefix)
@@ -526,7 +553,7 @@ mod tests {
             self.inner.prefix_scan_batch(prefix, batch_size, after_key)
         }
         fn range_scan(&self, start: &[u8], end: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-            self.inner.range_scan(start, end)
+            self.counted(self.inner.range_scan(start, end))
         }
         fn batch(&self) -> Box<dyn crate::storage::BatchOperations> {
             self.inner.batch()
@@ -538,11 +565,7 @@ mod tests {
 
     #[test]
     fn field_lookup_reads_no_record_for_a_slashed_value_with_a_plain_id() {
-        let backend = std::sync::Arc::new(CountingBackend {
-            inner: crate::storage::MemoryBackend::new(),
-            gets: std::sync::atomic::AtomicUsize::new(0),
-        });
-        let storage = Storage::with_backend(backend.clone());
+        let (backend, storage) = counting_storage();
         let mut mgr = IndexManager::new();
         mgr.add_index(IndexDefinition::new("items".into(), vec!["mime".into()]));
         for id in ["r1", "r2", "r3/s"] {
@@ -625,6 +648,217 @@ mod tests {
             .lookup_by_range(&storage, "items", "tag", Some((&lower, true)), None)
             .unwrap();
         assert_eq!(sorted(ids), vec!["a/b", "b", "c/d/e"]);
+    }
+
+    const RANGE_TAGS: [(&str, &str); 9] = [
+        ("r1", "w"),
+        ("y/z", "w"),
+        ("r2", "x"),
+        ("z1", "x"),
+        ("a/b", "x-1"),
+        ("r4", "x y"),
+        ("r5", "x/y"),
+        ("r6", "x2"),
+        ("r7", "y"),
+    ];
+
+    const RANGE_BOUNDS: [&str; 7] = ["x", "x-1", "x y", "x/y", "x2", "y", "w"];
+
+    fn range_tagged() -> (Storage, IndexManager) {
+        let records: Vec<(&str, serde_json::Value)> = RANGE_TAGS
+            .iter()
+            .map(|(id, tag)| (*id, json!(tag)))
+            .collect();
+        store_tagged(&records)
+    }
+
+    fn tagged_ids_where(keep: impl Fn(&str) -> bool) -> Vec<String> {
+        sorted(
+            RANGE_TAGS
+                .iter()
+                .filter(|(_, tag)| keep(tag))
+                .map(|(id, _)| (*id).to_string())
+                .collect(),
+        )
+    }
+
+    fn tag_range_ids(
+        storage: &Storage,
+        mgr: &IndexManager,
+        lower: Option<(&str, bool)>,
+        upper: Option<(&str, bool)>,
+    ) -> Vec<String> {
+        sorted(
+            mgr.lookup_by_range(
+                storage,
+                "items",
+                "tag",
+                lower.map(|(bound, inclusive)| (bound.as_bytes(), inclusive)),
+                upper.map(|(bound, inclusive)| (bound.as_bytes(), inclusive)),
+            )
+            .unwrap(),
+        )
+    }
+
+    #[test]
+    fn range_lookup_keeps_values_that_continue_a_lower_string_bound() {
+        let (storage, mgr) = range_tagged();
+        for bound in RANGE_BOUNDS {
+            assert_eq!(
+                tag_range_ids(&storage, &mgr, Some((bound, true)), None),
+                tagged_ids_where(|tag| tag >= bound),
+                "tag >= {bound:?}"
+            );
+            assert_eq!(
+                tag_range_ids(&storage, &mgr, Some((bound, false)), None),
+                tagged_ids_where(|tag| tag > bound),
+                "tag > {bound:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn range_lookup_keeps_values_that_an_upper_string_bound_continues() {
+        let (storage, mgr) = range_tagged();
+        for bound in RANGE_BOUNDS {
+            assert_eq!(
+                tag_range_ids(&storage, &mgr, None, Some((bound, true))),
+                tagged_ids_where(|tag| tag <= bound),
+                "tag <= {bound:?}"
+            );
+            assert_eq!(
+                tag_range_ids(&storage, &mgr, None, Some((bound, false))),
+                tagged_ids_where(|tag| tag < bound),
+                "tag < {bound:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn range_lookup_with_both_string_bounds_returns_only_values_between_them() {
+        let (storage, mgr) = range_tagged();
+        for lower in RANGE_BOUNDS {
+            for upper in RANGE_BOUNDS {
+                assert_eq!(
+                    tag_range_ids(&storage, &mgr, Some((lower, false)), Some((upper, true))),
+                    tagged_ids_where(|tag| tag > lower && tag <= upper),
+                    "{lower:?} < tag <= {upper:?}"
+                );
+                assert_eq!(
+                    tag_range_ids(&storage, &mgr, Some((lower, true)), Some((upper, false))),
+                    tagged_ids_where(|tag| tag >= lower && tag < upper),
+                    "{lower:?} <= tag < {upper:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn range_lookup_skips_other_fields_that_extend_the_field_name() {
+        let storage = Storage::memory();
+        let mut mgr = IndexManager::new();
+        mgr.add_index(IndexDefinition::new(
+            "items".into(),
+            vec!["tag".into(), "tagline".into()],
+        ));
+        for (id, data) in [
+            ("a", json!({ "tag": "m" })),
+            ("b", json!({ "tagline": "m" })),
+        ] {
+            let entity = Entity::new("items".into(), id.into(), data);
+            let mut batch = storage.batch();
+            batch.insert(entity.key(), entity.serialize().unwrap());
+            mgr.update_indexes(&mut batch, &entity, None);
+            batch.commit().unwrap();
+        }
+
+        assert_eq!(
+            tag_range_ids(&storage, &mgr, Some(("a", true)), None),
+            vec!["a"]
+        );
+        assert_eq!(tag_range_ids(&storage, &mgr, None, None), vec!["a"]);
+    }
+
+    #[test]
+    fn range_lookup_lists_a_value_once_when_upper_bound_cuts_overlap() {
+        let (storage, mgr) = store_tagged(&[("r1", json!("x/y"))]);
+        assert_eq!(
+            tag_range_ids(&storage, &mgr, None, Some(("x/y z", true))),
+            vec!["r1"]
+        );
+
+        let (storage, mgr) = store_tagged(&[("r1", json!("/a")), ("a1", json!("/a"))]);
+        assert_eq!(
+            tag_range_ids(&storage, &mgr, None, Some(("/a/b", true))),
+            vec!["a1", "r1"]
+        );
+    }
+
+    fn scans_and_keys(backend: &CountingBackend) -> (usize, usize) {
+        (
+            backend.scans.load(std::sync::atomic::Ordering::SeqCst),
+            backend
+                .scanned_keys
+                .load(std::sync::atomic::Ordering::SeqCst),
+        )
+    }
+
+    #[test]
+    fn range_lookup_skips_upper_bound_cuts_below_the_lower_bound() {
+        let (backend, storage) = counting_storage();
+        let records: Vec<(String, serde_json::Value)> = (0..50)
+            .map(|i| (format!("r{i}"), json!(format!("x/{i:02}"))))
+            .collect();
+        let mgr = store_tags_in(&storage, &records);
+        backend.reset();
+
+        let ids = tag_range_ids(&storage, &mgr, Some(("x/10", true)), Some(("x/12", true)));
+
+        assert_eq!(ids, vec!["r10", "r11", "r12"]);
+        assert_eq!(
+            scans_and_keys(&backend).1,
+            3,
+            "the cut x is below the lower bound x/10 and needs no scan"
+        );
+    }
+
+    #[test]
+    fn range_lookup_scans_a_bounded_number_of_ranges_for_a_long_upper_bound() {
+        let (backend, storage) = counting_storage();
+        let records: Vec<(String, serde_json::Value)> = ["", " ", "   ", " !", "!", "a", " /x"]
+            .iter()
+            .enumerate()
+            .map(|(i, tag)| (format!("r{i}"), json!(tag)))
+            .collect();
+        let mgr = store_tags_in(&storage, &records);
+        let bound = " ".repeat(10_000);
+        backend.reset();
+
+        let ids = tag_range_ids(&storage, &mgr, None, Some((&bound, true)));
+
+        assert_eq!(ids, vec!["r0", "r1", "r2"]);
+        let (scans, keys) = scans_and_keys(&backend);
+        assert!(scans <= 2, "{scans} storage scans for a 10000 byte bound");
+        assert!(keys <= records.len(), "{keys} keys read");
+    }
+
+    #[test]
+    fn range_lookup_reads_only_values_below_a_numeric_upper_bound() {
+        let (backend, storage) = counting_storage();
+        let records: Vec<(String, serde_json::Value)> =
+            (0..100).map(|i| (format!("n{i}"), json!(i))).collect();
+        let mgr = store_tags_in(&storage, &records);
+        let upper = keys::encode_value_for_index(&json!(30)).unwrap();
+        backend.reset();
+
+        let ids = mgr
+            .lookup_by_range(&storage, "items", "tag", None, Some((&upper, false)))
+            .unwrap();
+
+        assert_eq!(ids.len(), 30);
+        let (scans, keys) = scans_and_keys(&backend);
+        assert!(scans <= 9, "{scans} storage scans");
+        assert!(keys <= 32, "{keys} keys read for 30 values below the bound");
     }
 
     fn setup_indexed_entities(ages: &[i64]) -> (Storage, IndexManager) {

@@ -105,52 +105,135 @@ pub fn collect_range_bounds(
     Ok((lower, upper, consumed_indices))
 }
 
+fn range_field_prefix(prefix: &[u8], entity: &str, field: &str) -> Vec<u8> {
+    let mut field_prefix = prefix.to_vec();
+    field_prefix.push(keys::SEPARATOR);
+    field_prefix.extend_from_slice(entity.as_bytes());
+    field_prefix.push(keys::SEPARATOR);
+    field_prefix.extend_from_slice(field.as_bytes());
+    field_prefix
+}
+
 #[must_use]
 pub fn build_range_keys(
     entity: &str,
     field: &str,
     lower: Option<(&[u8], bool)>,
     upper: Option<(&[u8], bool)>,
-    prefix: &str,
+    prefix: impl AsRef<[u8]>,
 ) -> (Vec<u8>, Vec<u8>) {
-    let field_prefix = format!("{prefix}/{entity}/{field}");
-    let field_prefix_bytes = field_prefix.as_bytes();
+    let field_prefix = range_field_prefix(prefix.as_ref(), entity, field);
 
-    let start = if let Some((value, inclusive)) = lower {
-        let mut key = Vec::with_capacity(field_prefix_bytes.len() + 1 + value.len() + 2);
-        key.extend_from_slice(field_prefix_bytes);
-        key.push(b'/');
-        key.extend_from_slice(value);
-        key.push(b'/');
-        if !inclusive {
-            key.push(0xFF);
-        }
-        key
-    } else {
-        let mut key = Vec::with_capacity(field_prefix_bytes.len() + 1);
-        key.extend_from_slice(field_prefix_bytes);
-        key.push(b'/');
-        key
-    };
+    let mut start = field_prefix.clone();
+    start.push(keys::SEPARATOR);
+    if let Some((value, _)) = lower {
+        start.extend_from_slice(value);
+    }
 
-    let end = if let Some((value, inclusive)) = upper {
-        let mut key = Vec::with_capacity(field_prefix_bytes.len() + 1 + value.len() + 2);
-        key.extend_from_slice(field_prefix_bytes);
-        key.push(b'/');
-        key.extend_from_slice(value);
-        key.push(b'/');
-        if inclusive {
-            key.push(0xFF);
-        }
-        key
-    } else {
-        let mut key = Vec::with_capacity(field_prefix_bytes.len() + 1);
-        key.extend_from_slice(field_prefix_bytes);
-        key.push(0xFF);
-        key
-    };
+    let mut end = field_prefix;
+    if let Some((value, _)) = upper {
+        end.push(keys::SEPARATOR);
+        end.extend_from_slice(value);
+    }
+    end.push(keys::SEPARATOR + 1);
 
     (start, end)
+}
+
+const MAX_UPPER_BOUND_CUTS: usize = 8;
+
+fn shortest_prefix_meeting_lower(bound: &[u8], lower: Option<(&[u8], bool)>) -> Option<usize> {
+    let Some((low, inclusive)) = lower else {
+        return Some(0);
+    };
+    let common = bound
+        .iter()
+        .zip(low)
+        .take_while(|(ours, theirs)| ours == theirs)
+        .count();
+    match (bound.get(common), low.get(common)) {
+        (_, None) if inclusive => Some(common),
+        (Some(_), None) => Some(common + 1),
+        (Some(ours), Some(theirs)) if ours > theirs => Some(common + 1),
+        _ => None,
+    }
+}
+
+fn upper_bound_cuts(bound: &[u8], shortest: usize) -> impl Iterator<Item = usize> + '_ {
+    bound
+        .iter()
+        .enumerate()
+        .skip(shortest)
+        .filter(|(_, byte)| **byte <= keys::SEPARATOR)
+        .map(|(cut, _)| cut)
+}
+
+pub fn upper_bound_ranges<'b>(
+    entity: &str,
+    field: &str,
+    lower: Option<(&[u8], bool)>,
+    upper: Option<(&'b [u8], bool)>,
+    prefix: impl AsRef<[u8]>,
+) -> impl Iterator<Item = (Vec<u8>, Vec<u8>)> + 'b {
+    let mut value_prefix = range_field_prefix(prefix.as_ref(), entity, field);
+    value_prefix.push(keys::SEPARATOR);
+    let bound = upper.map_or(&[][..], |(value, _)| value);
+    let shortest = shortest_prefix_meeting_lower(bound, lower).unwrap_or(bound.len());
+    let few = upper_bound_cuts(bound, shortest)
+        .nth(MAX_UPPER_BOUND_CUTS)
+        .is_none();
+    let value_key = move |len: usize, last: u8| {
+        let mut key = value_prefix.clone();
+        key.extend_from_slice(&bound[..len]);
+        key.push(last);
+        key
+    };
+    upper_bound_cuts(bound, shortest)
+        .take(if few { MAX_UPPER_BOUND_CUTS } else { 1 })
+        .map(move |cut| {
+            let start = if few {
+                value_key(cut, keys::SEPARATOR)
+            } else {
+                value_key(bound.len(), keys::SEPARATOR + 1)
+            };
+            (start, value_key(cut, keys::SEPARATOR + 1))
+        })
+}
+
+#[must_use]
+pub fn index_value_in_range(
+    key: &[u8],
+    field_prefix: &[u8],
+    id: &str,
+    lower: Option<(&[u8], bool)>,
+    upper: Option<(&[u8], bool)>,
+) -> bool {
+    let Some(value) = key
+        .strip_prefix(field_prefix)
+        .and_then(|rest| rest.strip_suffix(id.as_bytes()))
+        .and_then(|rest| rest.strip_suffix(&[keys::SEPARATOR]))
+    else {
+        return false;
+    };
+    within_bounds(value, lower, upper)
+}
+
+fn within_bounds(value: &[u8], lower: Option<(&[u8], bool)>, upper: Option<(&[u8], bool)>) -> bool {
+    let above_lower = lower.is_none_or(|(bound, inclusive)| {
+        if inclusive {
+            value >= bound
+        } else {
+            value > bound
+        }
+    });
+    let below_upper = upper.is_none_or(|(bound, inclusive)| {
+        if inclusive {
+            value <= bound
+        } else {
+            value < bound
+        }
+    });
+    above_lower && below_upper
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -506,24 +589,118 @@ mod tests {
     }
 
     #[test]
-    fn build_range_keys_bounded() {
+    fn build_range_keys_start_at_the_lower_value_and_end_past_the_upper_value() {
         let (start, end) = build_range_keys(
             "users",
-            "age",
-            Some((b"18", true)),
-            Some((b"65", false)),
+            "tag",
+            Some((b"x", false)),
+            Some((b"y", true)),
             "index",
         );
-        assert!(start.starts_with(b"index/users/age/"));
-        assert!(end.starts_with(b"index/users/age/"));
+        assert_eq!(start, b"index/users/tag/x");
+        assert_eq!(end, b"index/users/tag/y0");
+    }
+
+    fn ranges(
+        lower: Option<(&[u8], bool)>,
+        upper: Option<(&[u8], bool)>,
+    ) -> Vec<(Vec<u8>, Vec<u8>)> {
+        upper_bound_ranges("users", "tag", lower, upper, "idx").collect()
     }
 
     #[test]
-    fn build_range_keys_unbounded() {
+    fn upper_bound_ranges_cover_each_value_cut_before_a_byte_up_to_the_separator() {
+        assert_eq!(
+            ranges(None, Some((b"x-1/y z", true))),
+            vec![
+                (b"idx/users/tag/x/".to_vec(), b"idx/users/tag/x0".to_vec()),
+                (
+                    b"idx/users/tag/x-1/".to_vec(),
+                    b"idx/users/tag/x-10".to_vec()
+                ),
+                (
+                    b"idx/users/tag/x-1/y/".to_vec(),
+                    b"idx/users/tag/x-1/y0".to_vec()
+                ),
+            ]
+        );
+        assert!(ranges(None, Some((b"xy", false))).is_empty());
+        assert!(ranges(None, None).is_empty());
+    }
+
+    #[test]
+    fn build_range_keys_unbounded_cover_only_the_field() {
         let (start, end) = build_range_keys("users", "age", None, None, "idx");
-        assert!(start.starts_with(b"idx/users/age/"));
-        assert!(end.starts_with(b"idx/users/age"));
-        assert_eq!(*end.last().unwrap(), 0xFF);
+        assert_eq!(start, b"idx/users/age/");
+        assert_eq!(end, b"idx/users/age0");
+    }
+
+    #[test]
+    fn upper_bound_ranges_skip_cuts_that_fail_the_lower_bound() {
+        assert_eq!(
+            ranges(Some((b"x-", false)), Some((b"x-1/y z", true))),
+            vec![
+                (
+                    b"idx/users/tag/x-1/".to_vec(),
+                    b"idx/users/tag/x-10".to_vec()
+                ),
+                (
+                    b"idx/users/tag/x-1/y/".to_vec(),
+                    b"idx/users/tag/x-1/y0".to_vec()
+                ),
+            ]
+        );
+        assert!(ranges(Some((b"x-1/y z", false)), Some((b"x-1/y z", true))).is_empty());
+        assert!(ranges(Some((b"y", true)), Some((b"x-1", true))).is_empty());
+    }
+
+    #[test]
+    fn upper_bound_ranges_merge_many_cuts_into_one_range_past_the_upper_bound() {
+        let bound = b"a         b";
+        assert_eq!(
+            ranges(None, Some((bound, true))),
+            vec![(
+                b"idx/users/tag/a         b0".to_vec(),
+                b"idx/users/tag/a0".to_vec()
+            )]
+        );
+        let long = vec![b' '; 4_000_000];
+        assert_eq!(ranges(None, Some((&long, true))).len(), 1);
+    }
+
+    #[test]
+    fn index_value_in_range_reads_the_value_before_the_id() {
+        let prefix = b"idx/users/tag/";
+        let key = b"idx/users/tag/x-1/a/b";
+        assert!(index_value_in_range(
+            key,
+            prefix,
+            "a/b",
+            Some((b"x", false)),
+            None
+        ));
+        assert!(!index_value_in_range(
+            key,
+            prefix,
+            "b",
+            Some((b"x-1/a", false)),
+            None
+        ));
+        assert!(index_value_in_range(
+            key,
+            prefix,
+            "a/b",
+            None,
+            Some((b"x-1", true))
+        ));
+        assert!(!index_value_in_range(
+            key,
+            prefix,
+            "a/b",
+            None,
+            Some((b"x-1", false))
+        ));
+        assert!(!index_value_in_range(key, prefix, "c", None, None));
     }
 
     #[test]
