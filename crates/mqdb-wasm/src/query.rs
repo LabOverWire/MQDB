@@ -6,7 +6,8 @@ use super::{
 };
 use mqdb_core::keys::{WASM_INDEX_PREFIX, encode_value_for_index};
 use mqdb_core::query::{
-    IndexKeyIds, build_index_key, index_field_prefix, index_key_ids, nests_under,
+    IndexKeyIds, build_index_key, index_field_prefix, index_key_ids, index_value_in_range,
+    nests_under, upper_bound_prefix_keys,
 };
 
 const MAX_FILTERS: usize = mqdb_core::types::MAX_FILTERS;
@@ -30,6 +31,15 @@ impl IndexCandidate<'_> {
 
     pub(crate) fn needs_record(&self) -> bool {
         self.verify
+    }
+
+    fn value_in_range(
+        &self,
+        field_prefix: &[u8],
+        lower: Option<(&[u8], bool)>,
+        upper: Option<(&[u8], bool)>,
+    ) -> bool {
+        index_value_in_range(self.key, field_prefix, &self.id, lower, upper)
     }
 
     fn holds(&self, entity: &str, fields: &[String], record: &serde_json::Value) -> bool {
@@ -532,20 +542,30 @@ impl WasmDatabase {
         };
 
         let (lower, upper, consumed) = Self::collect_range_bounds(filters, &field)?;
-        let (start, end) = mqdb_core::query::build_range_keys(
-            entity,
-            &field,
-            lower.as_ref().map(|(v, inc)| (v.as_slice(), *inc)),
-            upper.as_ref().map(|(v, inc)| (v.as_slice(), *inc)),
-            WASM_INDEX_PREFIX,
-        );
+        let lower = lower.as_ref().map(|(v, inc)| (v.as_slice(), *inc));
+        let upper = upper.as_ref().map(|(v, inc)| (v.as_slice(), *inc));
+        let (start, end) =
+            mqdb_core::query::build_range_keys(entity, &field, lower, upper, WASM_INDEX_PREFIX);
 
-        let index_entries = self.storage.range_scan(&start, &end).await?;
+        let scanned = start.as_slice()..end.as_slice();
+        let mut index_entries = self.storage.range_scan(&start, &end).await?;
+        for value_prefix in upper_bound_prefix_keys(entity, &field, upper, WASM_INDEX_PREFIX) {
+            index_entries.extend(
+                self.storage
+                    .prefix_scan(&value_prefix)
+                    .await?
+                    .into_iter()
+                    .filter(|(key, _)| !scanned.contains(&key.as_slice())),
+            );
+        }
         let field = [field];
         let field_prefix = index_field_prefix(WASM_INDEX_PREFIX, entity, &field);
         let verify_each = self.has_nested_index(entity, &field)?;
         let mut records = Vec::with_capacity(index_entries.len());
-        for candidate in index_candidates(&index_entries, &field_prefix, None, verify_each) {
+        for candidate in index_candidates(&index_entries, &field_prefix, None, verify_each)
+            .into_iter()
+            .filter(|candidate| candidate.value_in_range(&field_prefix, lower, upper))
+        {
             let data = self.storage.get(&candidate.data_key(entity)).await?;
             if let Some(record) = candidate.record(entity, &field, data)? {
                 records.push(record);
@@ -568,20 +588,29 @@ impl WasmDatabase {
         };
 
         let (lower, upper, consumed) = Self::collect_range_bounds(filters, &field)?;
-        let (start, end) = mqdb_core::query::build_range_keys(
-            entity,
-            &field,
-            lower.as_ref().map(|(v, inc)| (v.as_slice(), *inc)),
-            upper.as_ref().map(|(v, inc)| (v.as_slice(), *inc)),
-            WASM_INDEX_PREFIX,
-        );
+        let lower = lower.as_ref().map(|(v, inc)| (v.as_slice(), *inc));
+        let upper = upper.as_ref().map(|(v, inc)| (v.as_slice(), *inc));
+        let (start, end) =
+            mqdb_core::query::build_range_keys(entity, &field, lower, upper, WASM_INDEX_PREFIX);
 
-        let index_entries = self.storage.range_scan_sync(&start, &end)?;
+        let scanned = start.as_slice()..end.as_slice();
+        let mut index_entries = self.storage.range_scan_sync(&start, &end)?;
+        for value_prefix in upper_bound_prefix_keys(entity, &field, upper, WASM_INDEX_PREFIX) {
+            index_entries.extend(
+                self.storage
+                    .prefix_scan_sync(&value_prefix)?
+                    .into_iter()
+                    .filter(|(key, _)| !scanned.contains(&key.as_slice())),
+            );
+        }
         let field = [field];
         let field_prefix = index_field_prefix(WASM_INDEX_PREFIX, entity, &field);
         let verify_each = self.has_nested_index(entity, &field)?;
         let mut records = Vec::with_capacity(index_entries.len());
-        for candidate in index_candidates(&index_entries, &field_prefix, None, verify_each) {
+        for candidate in index_candidates(&index_entries, &field_prefix, None, verify_each)
+            .into_iter()
+            .filter(|candidate| candidate.value_in_range(&field_prefix, lower, upper))
+        {
             let data = self.storage.get_sync(&candidate.data_key(entity))?;
             if let Some(record) = candidate.record(entity, &field, data)? {
                 records.push(record);
@@ -747,5 +776,92 @@ mod nested_index_tests {
             db.validate_unique_sync("items", &json!({ "id": "c", "f": "x/v" }), None)
                 .is_ok()
         );
+    }
+}
+
+#[cfg(test)]
+mod range_index_tests {
+    use super::{FilterJs, WasmDatabase};
+    use serde_json::json;
+
+    const TAGS: [&str; 6] = ["x", "x2", "x-1", "x/y", "x y", "y"];
+
+    fn tagged() -> WasmDatabase {
+        let db = WasmDatabase::new();
+        db.add_index("items".into(), vec!["tag".into()]).unwrap();
+        for (i, tag) in TAGS.iter().enumerate() {
+            let id = format!("r{i}");
+            let value = json!({ "id": id, "tag": tag });
+            let mut batch = db.storage.batch();
+            batch.insert(
+                format!("data/items/{id}").into_bytes(),
+                serde_json::to_vec(&value).unwrap(),
+            );
+            db.update_indexes_batch(&mut batch, "items", &id, &value, None)
+                .unwrap();
+            batch.commit_sync().unwrap();
+        }
+        db
+    }
+
+    fn listed_tags(db: &WasmDatabase, filters: &[(&str, &str)]) -> Vec<String> {
+        let filters: Vec<FilterJs> = filters
+            .iter()
+            .map(|(op, bound)| FilterJs {
+                field: "tag".into(),
+                op: (*op).into(),
+                value: json!(bound),
+            })
+            .collect();
+        let (records, remaining) = db.try_index_scans_sync("items", &filters).unwrap().unwrap();
+        let mut tags: Vec<String> = WasmDatabase::apply_remaining_filters(records, &remaining)
+            .iter()
+            .filter_map(|r| r["tag"].as_str().map(String::from))
+            .collect();
+        tags.sort_unstable();
+        tags
+    }
+
+    fn tags_where(keep: impl Fn(&str) -> bool) -> Vec<String> {
+        let mut tags: Vec<String> = TAGS
+            .iter()
+            .filter(|tag| keep(tag))
+            .map(|tag| (*tag).to_string())
+            .collect();
+        tags.sort_unstable();
+        tags
+    }
+
+    #[test]
+    fn range_scan_keeps_values_that_continue_the_bound() {
+        let db = tagged();
+        for bound in ["x", "x-1", "x/y", "x y", "x2", "y"] {
+            assert_eq!(
+                listed_tags(&db, &[("gt", bound)]),
+                tags_where(|tag| tag > bound),
+                "tag > {bound:?}"
+            );
+            assert_eq!(
+                listed_tags(&db, &[("gte", bound)]),
+                tags_where(|tag| tag >= bound),
+                "tag >= {bound:?}"
+            );
+            assert_eq!(
+                listed_tags(&db, &[("lt", bound)]),
+                tags_where(|tag| tag < bound),
+                "tag < {bound:?}"
+            );
+            assert_eq!(
+                listed_tags(&db, &[("lte", bound)]),
+                tags_where(|tag| tag <= bound),
+                "tag <= {bound:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn range_scan_with_disjoint_bounds_is_empty() {
+        let db = tagged();
+        assert!(listed_tags(&db, &[("gt", "y"), ("lt", "x")]).is_empty());
     }
 }

@@ -114,6 +114,9 @@ impl StorageBackend for MemoryBackend {
     }
 
     fn range_scan(&self, start: &[u8], end: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        if start >= end {
+            return Ok(Vec::new());
+        }
         let data = self
             .data
             .read()
@@ -249,6 +252,23 @@ mod tests {
 
         let results = StorageBackend::prefix_scan(&backend, b"users/").unwrap();
         assert_eq!(results.len(), 2);
+    }
+
+    #[test]
+    fn range_scan_with_start_past_end_is_empty() {
+        let backend = MemoryBackend::new();
+        StorageBackend::insert(&backend, b"m", b"v").unwrap();
+
+        assert!(
+            StorageBackend::range_scan(&backend, b"z", b"a")
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            StorageBackend::range_scan(&backend, b"m", b"m")
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
