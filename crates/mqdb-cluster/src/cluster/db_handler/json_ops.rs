@@ -628,10 +628,7 @@ impl DbRequestHandler {
         };
 
         let vault_crypto = self.resolve_vault_crypto(entity, sender);
-        if let Some(obj) = data
-            .as_object_mut()
-            .filter(|o| vault_crypto.is_some() || o.contains_key("id"))
-        {
+        if let Some(obj) = data.as_object_mut() {
             obj.insert("id".to_string(), Value::String(id.clone()));
         }
 

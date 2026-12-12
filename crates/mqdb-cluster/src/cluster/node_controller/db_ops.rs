@@ -1847,7 +1847,7 @@ impl<T: ClusterTransport> NodeController<T> {
         } else {
             crate::cluster::db::generate_id_for_partition(entity, partition)
         };
-        if let Some(obj) = data.as_object_mut().filter(|o| o.contains_key("id")) {
+        if let Some(obj) = data.as_object_mut() {
             obj.insert("id".to_string(), serde_json::Value::String(id.clone()));
         }
         if let Err(error) = self.create_precondition(entity, &id) {
