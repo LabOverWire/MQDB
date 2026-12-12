@@ -143,6 +143,7 @@ pub fn build_range_keys(
 pub fn upper_bound_prefix_keys<'b>(
     entity: &str,
     field: &str,
+    lower: Option<(&'b [u8], bool)>,
     upper: Option<(&'b [u8], bool)>,
     prefix: impl AsRef<[u8]>,
 ) -> impl Iterator<Item = Vec<u8>> + 'b {
@@ -152,7 +153,9 @@ pub fn upper_bound_prefix_keys<'b>(
     bound
         .iter()
         .enumerate()
-        .filter(|(_, byte)| **byte <= keys::SEPARATOR)
+        .filter(move |(shared, byte)| {
+            **byte <= keys::SEPARATOR && within_bounds(&bound[..*shared], lower, None)
+        })
         .map(move |(shared, _)| {
             let mut key = value_prefix.clone();
             key.extend_from_slice(&bound[..shared]);
@@ -176,6 +179,10 @@ pub fn index_value_in_range(
     else {
         return false;
     };
+    within_bounds(value, lower, upper)
+}
+
+fn within_bounds(value: &[u8], lower: Option<(&[u8], bool)>, upper: Option<(&[u8], bool)>) -> bool {
     let above_lower = lower.is_none_or(|(bound, inclusive)| {
         if inclusive {
             value >= bound
@@ -561,7 +568,8 @@ mod tests {
     #[test]
     fn upper_bound_prefix_keys_name_each_prefix_cut_before_a_byte_up_to_the_separator() {
         let keys: Vec<Vec<u8>> =
-            upper_bound_prefix_keys("users", "tag", Some((b"x-1/y z", true)), "idx").collect();
+            upper_bound_prefix_keys("users", "tag", None, Some((b"x-1/y z", true)), "idx")
+                .collect();
         assert_eq!(
             keys,
             vec![
@@ -571,11 +579,11 @@ mod tests {
             ]
         );
         assert_eq!(
-            upper_bound_prefix_keys("users", "tag", Some((b"xy", false)), "idx").count(),
+            upper_bound_prefix_keys("users", "tag", None, Some((b"xy", false)), "idx").count(),
             0
         );
         assert_eq!(
-            upper_bound_prefix_keys("users", "tag", None, "idx").count(),
+            upper_bound_prefix_keys("users", "tag", None, None, "idx").count(),
             0
         );
     }
@@ -585,6 +593,25 @@ mod tests {
         let (start, end) = build_range_keys("users", "age", None, None, "idx");
         assert_eq!(start, b"idx/users/age/");
         assert_eq!(end, b"idx/users/age0");
+    }
+
+    #[test]
+    fn upper_bound_prefix_keys_skip_cuts_that_fail_the_lower_bound() {
+        let keys: Vec<Vec<u8>> = upper_bound_prefix_keys(
+            "users",
+            "tag",
+            Some((b"x-", false)),
+            Some((b"x-1/y z", true)),
+            "idx",
+        )
+        .collect();
+        assert_eq!(
+            keys,
+            vec![
+                b"idx/users/tag/x-1/".to_vec(),
+                b"idx/users/tag/x-1/y/".to_vec(),
+            ]
+        );
     }
 
     #[test]

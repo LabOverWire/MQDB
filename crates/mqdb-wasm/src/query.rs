@@ -547,17 +547,13 @@ impl WasmDatabase {
         let (start, end) =
             mqdb_core::query::build_range_keys(entity, &field, lower, upper, WASM_INDEX_PREFIX);
 
-        let scanned = start.as_slice()..end.as_slice();
         let mut index_entries = self.storage.range_scan(&start, &end).await?;
-        for value_prefix in upper_bound_prefix_keys(entity, &field, upper, WASM_INDEX_PREFIX) {
-            index_entries.extend(
-                self.storage
-                    .prefix_scan(&value_prefix)
-                    .await?
-                    .into_iter()
-                    .filter(|(key, _)| !scanned.contains(&key.as_slice())),
-            );
+        for value_prefix in upper_bound_prefix_keys(entity, &field, lower, upper, WASM_INDEX_PREFIX)
+        {
+            index_entries.extend(self.storage.prefix_scan(&value_prefix).await?);
         }
+        index_entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        index_entries.dedup_by(|a, b| a.0 == b.0);
         let field = [field];
         let field_prefix = index_field_prefix(WASM_INDEX_PREFIX, entity, &field);
         let verify_each = self.has_nested_index(entity, &field)?;
@@ -593,16 +589,13 @@ impl WasmDatabase {
         let (start, end) =
             mqdb_core::query::build_range_keys(entity, &field, lower, upper, WASM_INDEX_PREFIX);
 
-        let scanned = start.as_slice()..end.as_slice();
         let mut index_entries = self.storage.range_scan_sync(&start, &end)?;
-        for value_prefix in upper_bound_prefix_keys(entity, &field, upper, WASM_INDEX_PREFIX) {
-            index_entries.extend(
-                self.storage
-                    .prefix_scan_sync(&value_prefix)?
-                    .into_iter()
-                    .filter(|(key, _)| !scanned.contains(&key.as_slice())),
-            );
+        for value_prefix in upper_bound_prefix_keys(entity, &field, lower, upper, WASM_INDEX_PREFIX)
+        {
+            index_entries.extend(self.storage.prefix_scan_sync(&value_prefix)?);
         }
+        index_entries.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        index_entries.dedup_by(|a, b| a.0 == b.0);
         let field = [field];
         let field_prefix = index_field_prefix(WASM_INDEX_PREFIX, entity, &field);
         let verify_each = self.has_nested_index(entity, &field)?;
@@ -857,6 +850,15 @@ mod range_index_tests {
                 "tag <= {bound:?}"
             );
         }
+    }
+
+    #[test]
+    fn range_scan_lists_each_record_once_when_upper_bound_cuts_overlap() {
+        let db = tagged();
+        assert_eq!(
+            listed_tags(&db, &[("lte", "x/y z")]),
+            tags_where(|tag| tag <= "x/y z")
+        );
     }
 
     #[test]

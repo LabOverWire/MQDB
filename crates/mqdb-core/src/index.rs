@@ -220,16 +220,13 @@ impl IndexManager {
         upper: Option<(&[u8], bool)>,
     ) -> Result<Vec<String>> {
         let (start, end) = build_range_keys(entity, field, lower, upper, keys::INDEX_PREFIX);
-        let scanned = start.as_slice()..end.as_slice();
         let mut items = storage.range_scan(&start, &end)?;
-        for value_prefix in upper_bound_prefix_keys(entity, field, upper, keys::INDEX_PREFIX) {
-            items.extend(
-                storage
-                    .prefix_scan(&value_prefix)?
-                    .into_iter()
-                    .filter(|(key, _)| !scanned.contains(&key.as_slice())),
-            );
+        for value_prefix in upper_bound_prefix_keys(entity, field, lower, upper, keys::INDEX_PREFIX)
+        {
+            items.extend(storage.prefix_scan(&value_prefix)?);
         }
+        items.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        items.dedup_by(|a, b| a.0 == b.0);
         let indexed_fields = self
             .get_indexed_fields(entity)
             .map_or(&[][..], Vec::as_slice);
@@ -481,6 +478,7 @@ mod tests {
     struct CountingBackend {
         inner: crate::storage::MemoryBackend,
         gets: std::sync::atomic::AtomicUsize,
+        prefix_scanned: std::sync::atomic::AtomicUsize,
     }
 
     impl crate::storage::StorageBackend for CountingBackend {
@@ -495,7 +493,10 @@ mod tests {
             self.inner.remove(key)
         }
         fn prefix_scan(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-            self.inner.prefix_scan(prefix)
+            let items = self.inner.prefix_scan(prefix)?;
+            self.prefix_scanned
+                .fetch_add(items.len(), std::sync::atomic::Ordering::SeqCst);
+            Ok(items)
         }
         fn prefix_count(&self, prefix: &[u8]) -> Result<usize> {
             self.inner.prefix_count(prefix)
@@ -527,6 +528,7 @@ mod tests {
         let backend = std::sync::Arc::new(CountingBackend {
             inner: crate::storage::MemoryBackend::new(),
             gets: std::sync::atomic::AtomicUsize::new(0),
+            prefix_scanned: std::sync::atomic::AtomicUsize::new(0),
         });
         let storage = Storage::with_backend(backend.clone());
         let mut mgr = IndexManager::new();
@@ -740,6 +742,58 @@ mod tests {
             vec!["a"]
         );
         assert_eq!(tag_range_ids(&storage, &mgr, None, None), vec!["a"]);
+    }
+
+    #[test]
+    fn range_lookup_lists_a_value_once_when_upper_bound_cuts_overlap() {
+        let (storage, mgr) = store_tagged(&[("r1", json!("x/y"))]);
+        assert_eq!(
+            tag_range_ids(&storage, &mgr, None, Some(("x/y z", true))),
+            vec!["r1"]
+        );
+
+        let (storage, mgr) = store_tagged(&[("r1", json!("/a")), ("a1", json!("/a"))]);
+        assert_eq!(
+            tag_range_ids(&storage, &mgr, None, Some(("/a/b", true))),
+            vec!["a1", "r1"]
+        );
+    }
+
+    #[test]
+    fn range_lookup_skips_upper_bound_cuts_below_the_lower_bound() {
+        let backend = std::sync::Arc::new(CountingBackend {
+            inner: crate::storage::MemoryBackend::new(),
+            gets: std::sync::atomic::AtomicUsize::new(0),
+            prefix_scanned: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let storage = Storage::with_backend(backend.clone());
+        let mut mgr = IndexManager::new();
+        mgr.add_index(IndexDefinition::new("items".into(), vec!["tag".into()]));
+        for i in 0..50 {
+            let entity = Entity::new(
+                "items".into(),
+                format!("r{i}"),
+                json!({ "tag": format!("x/{i:02}") }),
+            );
+            let mut batch = storage.batch();
+            batch.insert(entity.key(), entity.serialize().unwrap());
+            mgr.update_indexes(&mut batch, &entity, None);
+            batch.commit().unwrap();
+        }
+        backend
+            .prefix_scanned
+            .store(0, std::sync::atomic::Ordering::SeqCst);
+
+        let ids = tag_range_ids(&storage, &mgr, Some(("x/10", true)), Some(("x/12", true)));
+
+        assert_eq!(ids, vec!["r10", "r11", "r12"]);
+        assert_eq!(
+            backend
+                .prefix_scanned
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "the cut x is below the lower bound x/10 and needs no scan"
+        );
     }
 
     fn setup_indexed_entities(ages: &[i64]) -> (Storage, IndexManager) {

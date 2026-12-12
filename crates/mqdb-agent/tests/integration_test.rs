@@ -1598,6 +1598,42 @@ async fn indexed_string_range_filters_keep_values_that_continue_the_bound() {
 }
 
 #[tokio::test]
+async fn indexed_string_range_filter_lists_each_record_once() {
+    let tmp = TempDir::new().unwrap();
+    let db = Database::open_without_background_tasks(tmp.path())
+        .await
+        .unwrap();
+    db.add_index("items".into(), vec!["tag".into()])
+        .await
+        .unwrap();
+    db.create(
+        "items".into(),
+        json!({ "id": "r1", "tag": "x/y" }),
+        None,
+        None,
+        None,
+        &ScopeConfig::default(),
+    )
+    .await
+    .unwrap();
+
+    let rows = db
+        .list(
+            "items".into(),
+            vec![Filter::new("tag".into(), FilterOp::Lte, json!("x/y z"))],
+            vec![],
+            None,
+            vec![],
+            None,
+        )
+        .await
+        .unwrap();
+
+    let ids: Vec<&str> = rows.iter().filter_map(|row| row["id"].as_str()).collect();
+    assert_eq!(ids, vec!["r1"]);
+}
+
+#[tokio::test]
 async fn test_list_with_combined_range_filters() {
     let tmp = TempDir::new().unwrap();
     let db = Database::open_without_background_tasks(tmp.path())
