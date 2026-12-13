@@ -1521,6 +1521,119 @@ async fn test_list_with_gt_filter_uses_index() {
 }
 
 #[tokio::test]
+async fn indexed_string_range_filters_keep_values_that_continue_the_bound() {
+    let tmp = TempDir::new().unwrap();
+    let db = Database::open_without_background_tasks(tmp.path())
+        .await
+        .unwrap();
+    db.add_index("items".into(), vec!["tag".into()])
+        .await
+        .unwrap();
+
+    let tags = ["x", "x2", "x-1", "x/y", "x y", "y"];
+    for (i, tag) in tags.iter().enumerate() {
+        db.create(
+            "items".into(),
+            json!({ "id": format!("r{i}"), "tag": tag }),
+            None,
+            None,
+            None,
+            &ScopeConfig::default(),
+        )
+        .await
+        .unwrap();
+    }
+
+    let checks = [
+        (FilterOp::Gt, "x"),
+        (FilterOp::Gte, "x"),
+        (FilterOp::Lt, "x-1"),
+        (FilterOp::Lte, "x-1"),
+        (FilterOp::Lt, "x/y"),
+        (FilterOp::Lte, "x y"),
+    ];
+    for (op, bound) in checks {
+        let rows = db
+            .list(
+                "items".into(),
+                vec![Filter::new("tag".into(), op.clone(), json!(bound))],
+                vec![],
+                None,
+                vec![],
+                None,
+            )
+            .await
+            .unwrap();
+        let mut listed: Vec<&str> = rows.iter().filter_map(|row| row["tag"].as_str()).collect();
+        listed.sort_unstable();
+        let mut expected: Vec<&str> = tags
+            .into_iter()
+            .filter(|tag| match op {
+                FilterOp::Gt => *tag > bound,
+                FilterOp::Gte => *tag >= bound,
+                FilterOp::Lt => *tag < bound,
+                FilterOp::Lte => *tag <= bound,
+                _ => false,
+            })
+            .collect();
+        expected.sort_unstable();
+        assert_eq!(listed, expected, "tag {op:?} {bound:?}");
+    }
+
+    let disjoint = db
+        .list(
+            "items".into(),
+            vec![
+                Filter::new("tag".into(), FilterOp::Gt, json!("y")),
+                Filter::new("tag".into(), FilterOp::Lt, json!("x")),
+            ],
+            vec![],
+            None,
+            vec![],
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(disjoint.is_empty(), "y < tag < x listed {disjoint:?}");
+}
+
+#[tokio::test]
+async fn indexed_string_range_filter_lists_each_record_once() {
+    let tmp = TempDir::new().unwrap();
+    let db = Database::open_without_background_tasks(tmp.path())
+        .await
+        .unwrap();
+    db.add_index("items".into(), vec!["tag".into()])
+        .await
+        .unwrap();
+    db.create(
+        "items".into(),
+        json!({ "id": "r1", "tag": "x/y" }),
+        None,
+        None,
+        None,
+        &ScopeConfig::default(),
+    )
+    .await
+    .unwrap();
+
+    let rows = db
+        .list(
+            "items".into(),
+            vec![Filter::new("tag".into(), FilterOp::Lte, json!("x/y z"))],
+            vec![],
+            None,
+            vec![],
+            None,
+        )
+        .await
+        .unwrap();
+
+    let ids: Vec<&str> = rows.iter().filter_map(|row| row["id"].as_str()).collect();
+    assert_eq!(ids, vec!["r1"]);
+}
+
+#[tokio::test]
 async fn test_list_with_combined_range_filters() {
     let tmp = TempDir::new().unwrap();
     let db = Database::open_without_background_tasks(tmp.path())
