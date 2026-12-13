@@ -101,3 +101,72 @@ async fn indexed_numeric_ranges_match_the_unindexed_list() {
         assert_eq!(with_index, without_index, "{query:?}");
     }
 }
+
+async fn created(db: &Database, id: &str, tag: Value) -> bool {
+    db.create(
+        "items".into(),
+        json!({ "id": id, "tag": tag }),
+        None,
+        None,
+        None,
+        &ScopeConfig::default(),
+    )
+    .await
+    .is_ok()
+}
+
+#[tokio::test]
+async fn unique_large_integers_that_share_a_float_do_not_conflict() {
+    let tmp = TempDir::new().unwrap();
+    let db = Database::open_without_background_tasks(tmp.path())
+        .await
+        .unwrap();
+    db.add_unique_constraint("items".into(), vec!["tag".into()])
+        .await
+        .unwrap();
+    assert!(created(&db, "a", json!(9_007_199_254_740_992_i64)).await);
+    assert!(created(&db, "b", json!(9_007_199_254_740_993_i64)).await);
+    assert!(created(&db, "c", json!(1)).await);
+    assert!(created(&db, "d", json!(1.0)).await);
+    assert!(!created(&db, "e", json!(9_007_199_254_740_993_i64)).await);
+    assert!(!created(&db, "f", json!(1)).await);
+}
+
+#[tokio::test]
+async fn indexed_equality_on_numbers_matches_the_unindexed_list() {
+    let tags: Vec<Value> =
+        serde_json::from_str("[1, 1.0, 0, -0.0, 9007199254740992, 9007199254740993, 2.5]").unwrap();
+    let filters: Vec<Vec<Filter>> = tags
+        .iter()
+        .map(|bound| vec![tag(FilterOp::Eq, bound)])
+        .collect();
+    let indexed = listed(&tags, &filters, true).await;
+    let unindexed = listed(&tags, &filters, false).await;
+    assert_eq!(indexed, unindexed);
+    assert_eq!(indexed[0], vec!["r0".to_string()]);
+    assert_eq!(indexed[5], vec!["r5".to_string()]);
+}
+
+#[tokio::test]
+async fn large_integers_sharing_a_float_key_follow_the_float_range() {
+    let tags = [
+        json!(9_007_199_254_740_992_i64),
+        json!(9_007_199_254_740_993_i64),
+        json!(9_007_199_254_740_994_i64),
+    ];
+    let filters = [
+        vec![tag(FilterOp::Gte, &json!(9_007_199_254_740_993_i64))],
+        vec![tag(FilterOp::Gt, &json!(9_007_199_254_740_992_i64))],
+        vec![tag(FilterOp::Lte, &json!(9_007_199_254_740_993_i64))],
+    ];
+    let indexed = listed(&tags, &filters, true).await;
+    assert_eq!(indexed, listed(&tags, &filters, false).await);
+    assert_eq!(
+        indexed,
+        vec![
+            vec!["r0".to_string(), "r1".to_string(), "r2".to_string()],
+            vec!["r2".to_string()],
+            vec!["r0".to_string(), "r1".to_string()],
+        ]
+    );
+}

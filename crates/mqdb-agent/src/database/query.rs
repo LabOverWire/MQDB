@@ -7,13 +7,15 @@ use mqdb_core::entity::Entity;
 use mqdb_core::error::{Error, Result};
 use mqdb_core::index::IndexManager;
 use mqdb_core::keys;
-use mqdb_core::query::{NumericRange, compare_by_sort};
+use mqdb_core::query::{RangeBound, compare_by_sort};
 use mqdb_core::types::{Filter, FilterOp, MAX_FILTERS, MAX_SORT_FIELDS, Pagination, SortOrder};
 use serde_json::Value;
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
 use std::future::Future;
 use std::pin::Pin;
+
+type RangeBounds = (String, Option<RangeBound>, Option<RangeBound>);
 
 struct RankedRow<'a> {
     sort: &'a [SortOrder],
@@ -384,12 +386,16 @@ impl Database {
             }
         }
 
-        if let Some(field) = filters
-            .iter()
-            .find(|f| f.op.is_range() && index_manager.is_field_indexed(entity_name, &f.field))
-            .map(|f| f.field.as_str())
+        if let Some((field, lower, upper)) =
+            Self::collect_range_bounds(filters, |f| index_manager.is_field_indexed(entity_name, f))?
         {
-            let ids = self.range_index_ids(&index_manager, entity_name, field, filters)?;
+            let ids = index_manager.lookup_by_range(
+                &self.storage,
+                entity_name,
+                &field,
+                lower.as_ref().map(|(v, inc)| (v.as_slice(), *inc)),
+                upper.as_ref().map(|(v, inc)| (v.as_slice(), *inc)),
+            )?;
             if !ids.is_empty() {
                 return self
                     .list_from_index_ids(entity_name, &ids, filters, sink, scope, &index_manager)
@@ -400,29 +406,22 @@ impl Database {
         self.collect_rows(entity_name, filters, sink, scope)
     }
 
-    fn range_index_ids(
-        &self,
-        index_manager: &IndexManager,
-        entity_name: &str,
-        field: &str,
+    fn collect_range_bounds(
         filters: &[Filter],
-    ) -> Result<Vec<String>> {
-        if let Some(range) = NumericRange::from_filters(filters, field) {
-            return index_manager.lookup_by_numeric_range(
-                &self.storage,
-                entity_name,
-                field,
-                &range,
-            );
-        }
-        let (lower, upper, _) = mqdb_core::query::collect_range_bounds(filters, field)?;
-        index_manager.lookup_by_range(
-            &self.storage,
-            entity_name,
-            field,
-            lower.as_ref().map(|(v, inc)| (v.as_slice(), *inc)),
-            upper.as_ref().map(|(v, inc)| (v.as_slice(), *inc)),
-        )
+        is_indexed: impl Fn(&str) -> bool,
+    ) -> Result<Option<RangeBounds>> {
+        let range_field = filters
+            .iter()
+            .find(|f| f.op.is_range() && is_indexed(&f.field))
+            .map(|f| f.field.clone());
+
+        let Some(field) = range_field else {
+            return Ok(None);
+        };
+
+        let (lower, upper, _) = mqdb_core::query::collect_range_bounds(filters, &field)?;
+
+        Ok(Some((field, lower, upper)))
     }
 
     async fn list_from_index_ids(
@@ -1015,5 +1014,100 @@ mod stale_index_tests {
             "stray entry must remain when row exists (race-safe)",
         );
         drop(tmp);
+    }
+}
+
+#[cfg(test)]
+mod numeric_index_migration_tests {
+    use super::Database;
+    use mqdb_core::keys;
+    use mqdb_core::types::{Filter, FilterOp, ScopeConfig};
+    use serde_json::{Value, json};
+    use tempfile::TempDir;
+
+    async fn ids(db: &Database, filters: Vec<Filter>) -> Vec<String> {
+        let rows = db
+            .list("items".into(), filters, vec![], None, vec![], None)
+            .await
+            .unwrap();
+        let mut ids: Vec<String> = rows
+            .iter()
+            .filter_map(|r| r["id"].as_str().map(String::from))
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    #[tokio::test]
+    async fn opening_a_database_with_legacy_numeric_keys_rewrites_them() {
+        let tmp = TempDir::new().unwrap();
+        let tags: Vec<Value> = serde_json::from_str("[1, 0.5, -0.0, 3, \"x\", 1.5]").unwrap();
+        {
+            let db = Database::open_without_background_tasks(tmp.path())
+                .await
+                .unwrap();
+            db.add_index("items".into(), vec!["tag".into()])
+                .await
+                .unwrap();
+            let mut batch = db.storage.batch();
+            for (i, tag) in tags.iter().enumerate() {
+                let id = format!("r{i}");
+                db.create(
+                    "items".into(),
+                    json!({ "id": id, "tag": tag }),
+                    None,
+                    None,
+                    None,
+                    &ScopeConfig::default(),
+                )
+                .await
+                .unwrap();
+                let current = keys::encode_value_for_index(tag).unwrap();
+                let legacy = keys::encode_value_exact(tag).unwrap();
+                batch.remove(keys::encode_index_key("items", "tag", &current, &id));
+                batch.insert(
+                    keys::encode_index_key("items", "tag", &legacy, &id),
+                    Vec::new(),
+                );
+            }
+            batch.remove(keys::encode_meta_key("numeric_index_keys"));
+            batch.commit().unwrap();
+            assert_eq!(
+                ids(
+                    &db,
+                    vec![
+                        Filter::new("tag".into(), FilterOp::Gte, json!(0.75)),
+                        Filter::new("tag".into(), FilterOp::Lte, json!(2)),
+                    ],
+                )
+                .await,
+                vec!["r5"]
+            );
+        }
+
+        let db = Database::open_without_background_tasks(tmp.path())
+            .await
+            .unwrap();
+        let filters = || {
+            vec![
+                Filter::new("tag".into(), FilterOp::Gte, json!(-0.0)),
+                Filter::new("tag".into(), FilterOp::Lt, json!(3.5)),
+            ]
+        };
+        assert_eq!(
+            ids(&db, filters()).await,
+            vec!["r0", "r1", "r2", "r3", "r5"]
+        );
+        assert_eq!(
+            ids(
+                &db,
+                vec![
+                    Filter::new("tag".into(), FilterOp::Gte, json!(0.75)),
+                    Filter::new("tag".into(), FilterOp::Lte, json!(2)),
+                ],
+            )
+            .await,
+            vec!["r0", "r5"]
+        );
     }
 }

@@ -6,7 +6,9 @@ use super::{
 };
 use crate::query::index_candidates;
 use crate::types::WasmBatch;
-use mqdb_core::keys::{WASM_INDEX_PREFIX, encode_constraint_key, encode_index_definition_key};
+use mqdb_core::keys::{
+    WASM_INDEX_PREFIX, encode_constraint_key, encode_index_definition_key, encode_value_exact,
+};
 use mqdb_core::query::index_field_prefix;
 
 fn reject_incompatible_set_null(
@@ -482,6 +484,9 @@ impl WasmDatabase {
                     index_field_prefix(WASM_INDEX_PREFIX, entity, &constraint_fields);
                 let encoded = Self::unique_value(&index_prefix, &field_prefix)?;
                 let verify_each = self.has_nested_index(entity, &constraint_fields)?;
+                let numeric = constraint_fields
+                    .iter()
+                    .any(|f| value.get(f).is_some_and(serde_json::Value::is_number));
                 let matches = self.storage.prefix_scan(&index_prefix).await?;
 
                 for candidate in
@@ -490,12 +495,13 @@ impl WasmDatabase {
                     if Some(candidate.id()) == current_id {
                         continue;
                     }
-                    if candidate.needs_record() {
+                    if candidate.needs_record() || numeric {
                         let data = self.storage.get(&candidate.data_key(entity)).await?;
-                        if candidate
-                            .record(entity, &constraint_fields, data)?
-                            .is_none()
-                        {
+                        let Some(record) = candidate.record(entity, &constraint_fields, data)?
+                        else {
+                            continue;
+                        };
+                        if !Self::holds_exact_values(&record, value, &constraint_fields) {
                             continue;
                         }
                     }
@@ -675,6 +681,9 @@ impl WasmDatabase {
                     index_field_prefix(WASM_INDEX_PREFIX, entity, &constraint_fields);
                 let encoded = Self::unique_value(&index_prefix, &field_prefix)?;
                 let verify_each = self.has_nested_index(entity, &constraint_fields)?;
+                let numeric = constraint_fields
+                    .iter()
+                    .any(|f| value.get(f).is_some_and(serde_json::Value::is_number));
                 let matches = self.storage.prefix_scan_sync(&index_prefix)?;
 
                 for candidate in
@@ -683,12 +692,13 @@ impl WasmDatabase {
                     if Some(candidate.id()) == current_id {
                         continue;
                     }
-                    if candidate.needs_record() {
+                    if candidate.needs_record() || numeric {
                         let data = self.storage.get_sync(&candidate.data_key(entity))?;
-                        if candidate
-                            .record(entity, &constraint_fields, data)?
-                            .is_none()
-                        {
+                        let Some(record) = candidate.record(entity, &constraint_fields, data)?
+                        else {
+                            continue;
+                        };
+                        if !Self::holds_exact_values(&record, value, &constraint_fields) {
                             continue;
                         }
                     }
@@ -908,6 +918,20 @@ impl WasmDatabase {
             .ok_or_else(|| JsValue::from_str("missing field for unique check"))
     }
 
+    fn holds_exact_values(
+        record: &serde_json::Value,
+        value: &serde_json::Value,
+        fields: &[String],
+    ) -> bool {
+        fields.iter().all(|f| {
+            let exact = |v: Option<&serde_json::Value>| v.map(encode_value_exact);
+            match (exact(record.get(f)), exact(value.get(f))) {
+                (Some(Ok(stored)), Some(Ok(wanted))) => stored == wanted,
+                _ => false,
+            }
+        })
+    }
+
     fn unique_value<'p>(index_prefix: &'p [u8], field_prefix: &[u8]) -> Result<&'p [u8], JsValue> {
         index_prefix
             .strip_prefix(field_prefix)
@@ -927,5 +951,31 @@ impl WasmDatabase {
     ) -> Result<Option<Vec<u8>>, JsValue> {
         mqdb_core::query::build_index_key(entity, id, fields, value, WASM_INDEX_PREFIX)
             .map_err(|e| JsValue::from_str(&e.to_string()))
+    }
+}
+
+#[cfg(test)]
+mod exact_value_tests {
+    use super::WasmDatabase;
+    use serde_json::{Value, json};
+
+    #[test]
+    fn exact_values_tell_numbers_that_share_an_index_key_apart() {
+        let fields = ["tag".to_string()];
+        let holds = |stored: &str, wanted: &str| {
+            let stored: Value = serde_json::from_str(stored).unwrap();
+            let wanted: Value = serde_json::from_str(wanted).unwrap();
+            WasmDatabase::holds_exact_values(
+                &json!({ "tag": stored }),
+                &json!({ "tag": wanted }),
+                &fields,
+            )
+        };
+        assert!(holds("9007199254740993", "9007199254740993"));
+        assert!(!holds("9007199254740992", "9007199254740993"));
+        assert!(holds("1", "1"));
+        assert!(!holds("1", "1.0"));
+        assert!(!holds("0", "-0.0"));
+        assert!(holds("\"a\"", "\"a\""));
     }
 }

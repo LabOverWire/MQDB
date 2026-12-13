@@ -5,12 +5,14 @@ use crate::entity::Entity;
 use crate::error::Result;
 use crate::keys;
 use crate::query::{
-    IndexKeyIds, NumericRange, build_range_keys, index_key_ids, index_value_in_range, nests_under,
+    IndexKeyIds, build_range_keys, index_key_ids, index_value_in_range, nests_under,
     upper_bound_ranges,
 };
 use crate::storage::{BatchWriter, Storage};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+
+const NUMERIC_INDEX_MARKER: &str = "numeric_index_keys";
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct IndexDefinition {
@@ -155,6 +157,36 @@ impl IndexManager {
         )
     }
 
+    /// # Errors
+    /// Returns an error if the value cannot be encoded, or a storage scan or record read fails.
+    pub fn ids_with_exact_value(
+        storage: &Storage,
+        entity: &str,
+        field: &str,
+        value: &serde_json::Value,
+        indexed_fields: &[String],
+    ) -> Result<Vec<String>> {
+        let indexed = keys::encode_value_for_index(value)?;
+        let ids = Self::ids_for_value(storage, entity, field, &indexed, indexed_fields)?;
+        if !value.is_number() {
+            return Ok(ids);
+        }
+        let exact = keys::encode_value_exact(value)?;
+        let mut holders = Vec::with_capacity(ids.len());
+        for id in ids {
+            let Some(data) = storage.get(&keys::encode_data_key(entity, &id))? else {
+                continue;
+            };
+            let record = Entity::deserialize(entity.to_string(), id.clone(), &data)?;
+            if record.get_field(field).is_some_and(|stored| {
+                keys::encode_value_exact(stored).ok().as_ref() == Some(&exact)
+            }) {
+                holders.push(id);
+            }
+        }
+        Ok(holders)
+    }
+
     fn has_nested_field(field: &str, indexed_fields: &[String]) -> bool {
         indexed_fields
             .iter()
@@ -196,6 +228,49 @@ impl IndexManager {
     }
 
     /// # Errors
+    /// Returns an error if reading or writing storage fails.
+    pub fn migrate_numeric_index_keys(&self, storage: &Storage) -> Result<()> {
+        let marker = keys::encode_meta_key(NUMERIC_INDEX_MARKER);
+        if storage.get(&marker)?.is_some() {
+            return Ok(());
+        }
+        let mut batch = storage.batch();
+        for definition in self.indexes.values() {
+            let prefix = keys::encode_data_key(&definition.entity, "");
+            for (key, data) in storage.prefix_scan(&prefix)? {
+                let (_, id) = keys::decode_data_key(&key)?;
+                let Ok(record) = Entity::deserialize(definition.entity.clone(), id, &data) else {
+                    continue;
+                };
+                for (legacy, current) in Self::numeric_key_rewrites(&record, &definition.fields)? {
+                    batch.remove(legacy);
+                    batch.insert(current, Vec::new());
+                }
+            }
+        }
+        batch.insert(marker, b"1".to_vec());
+        batch.commit()
+    }
+
+    fn numeric_key_rewrites(record: &Entity, fields: &[String]) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        let mut rewrites = Vec::new();
+        for field in fields {
+            let Some(value) = record.get_field(field).filter(|value| value.is_number()) else {
+                continue;
+            };
+            let legacy = keys::encode_value_exact(value)?;
+            let current = keys::encode_value_for_index(value)?;
+            if legacy != current {
+                rewrites.push((
+                    keys::encode_index_key(&record.name, field, &legacy, &record.id),
+                    keys::encode_index_key(&record.name, field, &current, &record.id),
+                ));
+            }
+        }
+        Ok(rewrites)
+    }
+
+    /// # Errors
     /// Returns an error if reading or deserializing index definitions fails.
     pub fn load_indexes(&mut self, storage: &Storage) -> Result<()> {
         let prefix = b"meta/index/";
@@ -224,59 +299,22 @@ impl IndexManager {
         for (from, to) in upper_bound_ranges(entity, field, lower, upper, keys::INDEX_PREFIX) {
             items.extend(storage.range_scan(&from, &to)?);
         }
-        self.resolve_range_ids(storage, entity, field, items, |key, field_prefix, id| {
-            index_value_in_range(key, field_prefix, id, lower, upper)
-        })
-    }
-
-    /// # Errors
-    /// Returns an error if a storage range scan fails.
-    pub fn lookup_by_numeric_range(
-        &self,
-        storage: &crate::storage::Storage,
-        entity: &str,
-        field: &str,
-        range: &NumericRange,
-    ) -> Result<Vec<String>> {
-        let mut items = Vec::new();
-        for (from, to) in range
-            .scan_ranges(entity, field, keys::INDEX_PREFIX)
-            .into_iter()
-            .flatten()
-        {
-            items.extend(storage.range_scan(&from, &to)?);
-        }
-        self.resolve_range_ids(storage, entity, field, items, |key, field_prefix, id| {
-            range.holds_key(key, field_prefix, id)
-        })
-    }
-
-    fn resolve_range_ids(
-        &self,
-        storage: &Storage,
-        entity: &str,
-        field: &str,
-        mut items: Vec<(Vec<u8>, Vec<u8>)>,
-        in_range: impl Fn(&[u8], &[u8], &str) -> bool,
-    ) -> Result<Vec<String>> {
         items.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         items.dedup_by(|a, b| a.0 == b.0);
         let indexed_fields = self
             .get_indexed_fields(entity)
             .map_or(&[][..], Vec::as_slice);
         let field_prefix = Self::field_prefix(entity, field);
+        let in_range =
+            |key: &[u8], id: &str| index_value_in_range(key, &field_prefix, id, lower, upper);
         Self::resolve_ids(
             storage,
             entity,
             field,
             |key| match index_key_ids(key, &field_prefix, None)? {
-                IndexKeyIds::Exact(id) => {
-                    in_range(key, &field_prefix, &id).then_some(IndexKeyIds::Exact(id))
-                }
+                IndexKeyIds::Exact(id) => in_range(key, &id).then_some(IndexKeyIds::Exact(id)),
                 IndexKeyIds::Ambiguous(ids) => Some(IndexKeyIds::Ambiguous(
-                    ids.into_iter()
-                        .filter(|id| in_range(key, &field_prefix, id))
-                        .collect(),
+                    ids.into_iter().filter(|id| in_range(key, id)).collect(),
                 )),
             },
             Self::has_nested_field(field, indexed_fields),
@@ -348,7 +386,6 @@ impl Default for IndexManager {
 mod tests {
     use super::*;
     use crate::storage::Storage;
-    use crate::types::{Filter, FilterOp};
     use serde_json::json;
 
     #[test]
@@ -677,70 +714,123 @@ mod tests {
         assert_eq!(ids, vec!["c"]);
     }
 
-    fn numeric_range(bounds: &[(FilterOp, serde_json::Value)]) -> NumericRange {
-        let filters: Vec<Filter> = bounds
-            .iter()
-            .map(|(op, bound)| Filter::new("tag".into(), op.clone(), bound.clone()))
-            .collect();
-        NumericRange::from_filters(&filters, "tag").unwrap()
-    }
-
     #[test]
-    fn numeric_range_lookup_finds_both_number_encodings_in_at_most_two_scans() {
-        let (backend, storage) = counting_storage();
-        let records: Vec<(String, serde_json::Value)> =
-            [json!(1), json!(0.5), json!(3), json!(2.5)]
-                .into_iter()
-                .enumerate()
-                .map(|(i, tag)| (format!("r{i}"), tag))
-                .collect();
-        let mgr = store_tags_in(&storage, &records);
-        let lookup = |bounds: &[(FilterOp, serde_json::Value)]| {
-            backend.reset();
-            let range = numeric_range(bounds);
-            let ids = mgr
-                .lookup_by_numeric_range(&storage, "items", "tag", &range)
-                .unwrap();
-            let scans = backend.scans.load(std::sync::atomic::Ordering::SeqCst);
-            let matching = ids
-                .into_iter()
-                .filter(|id| {
-                    records
-                        .iter()
-                        .any(|(stored, tag)| stored == id && range.matches(&json!({ "tag": tag })))
-                })
-                .collect();
-            (sorted(matching), scans)
-        };
-
-        assert_eq!(
-            lookup(&[(FilterOp::Gt, json!(-2)), (FilterOp::Lte, json!(2))]),
-            (vec!["r0".to_string(), "r1".to_string()], 1)
-        );
-        assert_eq!(
-            lookup(&[(FilterOp::Gte, json!(0.75)), (FilterOp::Lt, json!(2.75))]),
-            (vec!["r0".to_string(), "r3".to_string()], 2)
-        );
-        assert_eq!(
-            lookup(&[(FilterOp::Gt, json!(0.25)), (FilterOp::Lt, json!(0.75))]),
-            (vec!["r1".to_string()], 1)
-        );
-    }
-
-    #[test]
-    fn numeric_range_integer_edges_follow_the_float_comparison() {
-        let range = numeric_range(&[
-            (FilterOp::Gte, json!(1_152_921_504_606_846_976_i64)),
-            (FilterOp::Lt, json!(1_152_921_504_606_847_232_i64)),
+    fn numeric_range_lookup_finds_integers_and_floats_from_any_bound() {
+        let (storage, mgr) = store_tagged(&[
+            ("r0", json!(1)),
+            ("r1", json!(0.5)),
+            ("r2", json!(3)),
+            ("r3", json!(-0.0)),
         ]);
-        let in_range = |n: i64| {
-            let key = keys::encode_index_key("items", "tag", &keys::encode_i64_sortable(n), "r");
-            range.holds_key(&key, &IndexManager::field_prefix("items", "tag"), "r")
+        let range = |lower: serde_json::Value, upper: serde_json::Value| {
+            let lower = keys::encode_value_for_index(&lower).unwrap();
+            let upper = keys::encode_value_for_index(&upper).unwrap();
+            sorted(
+                mgr.lookup_by_range(
+                    &storage,
+                    "items",
+                    "tag",
+                    Some((&lower, true)),
+                    Some((&upper, true)),
+                )
+                .unwrap(),
+            )
         };
-        assert!(!in_range(1_152_921_504_606_846_911));
-        assert!(in_range(1_152_921_504_606_846_912));
-        assert!(in_range(1_152_921_504_606_847_104));
-        assert!(!in_range(1_152_921_504_606_847_105));
+        assert_eq!(range(json!(0), json!(2)), vec!["r0", "r1", "r3"]);
+        assert_eq!(range(json!(0.25), json!(1.0)), vec!["r0", "r1"]);
+        assert_eq!(range(json!(-0.0), json!(0)), vec!["r3"]);
+    }
+
+    fn store_legacy_tags(storage: &Storage, records: &[(&str, serde_json::Value)]) -> IndexManager {
+        let mut mgr = IndexManager::new();
+        mgr.add_index(IndexDefinition::new("items".into(), vec!["tag".into()]));
+        for (id, tag) in records {
+            let entity = Entity::new("items".into(), (*id).into(), json!({ "tag": tag }));
+            let legacy = keys::encode_value_exact(tag).unwrap();
+            let mut batch = storage.batch();
+            batch.insert(entity.key(), entity.serialize().unwrap());
+            batch.insert(
+                keys::encode_index_key("items", "tag", &legacy, id),
+                Vec::new(),
+            );
+            batch.commit().unwrap();
+        }
+        mgr
+    }
+
+    #[test]
+    fn numeric_index_migration_rewrites_legacy_keys_once() {
+        let storage = Storage::memory();
+        let mgr = store_legacy_tags(
+            &storage,
+            &[
+                ("r0", json!(1)),
+                ("r1", json!(0.5)),
+                ("r2", json!("x")),
+                ("r3", json!(-0.0)),
+            ],
+        );
+        let in_range = |lower: serde_json::Value, upper: serde_json::Value| {
+            let lower = keys::encode_value_for_index(&lower).unwrap();
+            let upper = keys::encode_value_for_index(&upper).unwrap();
+            sorted(
+                mgr.lookup_by_range(
+                    &storage,
+                    "items",
+                    "tag",
+                    Some((&lower, true)),
+                    Some((&upper, true)),
+                )
+                .unwrap(),
+            )
+        };
+        assert!(in_range(json!(0.75), json!(2)).is_empty());
+        assert!(in_range(json!(0), json!(0)).is_empty());
+
+        mgr.migrate_numeric_index_keys(&storage).unwrap();
+        assert_eq!(in_range(json!(0.75), json!(2)), vec!["r0"]);
+        assert_eq!(in_range(json!(0), json!(0)), vec!["r3"]);
+        let index_keys = storage.prefix_scan(b"idx/items/tag/").unwrap().len();
+        assert_eq!(index_keys, 4);
+
+        let legacy = keys::encode_value_exact(&json!(5)).unwrap();
+        let entity = Entity::new("items".into(), "r4".into(), json!({ "tag": 5 }));
+        let mut batch = storage.batch();
+        batch.insert(entity.key(), entity.serialize().unwrap());
+        batch.insert(
+            keys::encode_index_key("items", "tag", &legacy, "r4"),
+            Vec::new(),
+        );
+        batch.commit().unwrap();
+        mgr.migrate_numeric_index_keys(&storage).unwrap();
+        assert!(
+            storage
+                .get(&keys::encode_index_key("items", "tag", &legacy, "r4"))
+                .unwrap()
+                .is_some(),
+            "the migration runs once"
+        );
+    }
+
+    #[test]
+    fn exact_value_lookup_tells_large_integers_and_floats_apart() {
+        let (storage, mgr) = store_tagged(&[
+            ("r0", json!(9_007_199_254_740_992_i64)),
+            ("r1", json!(9_007_199_254_740_993_i64)),
+            ("r2", json!(1)),
+            ("r3", json!(1.0)),
+        ]);
+        let fields = mgr.get_indexed_fields("items").unwrap().clone();
+        let holders = |value: serde_json::Value| {
+            sorted(
+                IndexManager::ids_with_exact_value(&storage, "items", "tag", &value, &fields)
+                    .unwrap(),
+            )
+        };
+        assert_eq!(holders(json!(9_007_199_254_740_993_i64)), vec!["r1"]);
+        assert_eq!(holders(json!(9_007_199_254_740_992_i64)), vec!["r0"]);
+        assert_eq!(holders(json!(1)), vec!["r2"]);
+        assert_eq!(holders(json!(1.0)), vec!["r3"]);
     }
 
     #[test]
