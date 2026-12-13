@@ -1016,3 +1016,98 @@ mod stale_index_tests {
         drop(tmp);
     }
 }
+
+#[cfg(test)]
+mod numeric_index_migration_tests {
+    use super::Database;
+    use mqdb_core::keys;
+    use mqdb_core::types::{Filter, FilterOp, ScopeConfig};
+    use serde_json::{Value, json};
+    use tempfile::TempDir;
+
+    async fn ids(db: &Database, filters: Vec<Filter>) -> Vec<String> {
+        let rows = db
+            .list("items".into(), filters, vec![], None, vec![], None)
+            .await
+            .unwrap();
+        let mut ids: Vec<String> = rows
+            .iter()
+            .filter_map(|r| r["id"].as_str().map(String::from))
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    #[tokio::test]
+    async fn opening_a_database_with_legacy_numeric_keys_rewrites_them() {
+        let tmp = TempDir::new().unwrap();
+        let tags: Vec<Value> = serde_json::from_str("[1, 0.5, -0.0, 3, \"x\", 1.5]").unwrap();
+        {
+            let db = Database::open_without_background_tasks(tmp.path())
+                .await
+                .unwrap();
+            db.add_index("items".into(), vec!["tag".into()])
+                .await
+                .unwrap();
+            let mut batch = db.storage.batch();
+            for (i, tag) in tags.iter().enumerate() {
+                let id = format!("r{i}");
+                db.create(
+                    "items".into(),
+                    json!({ "id": id, "tag": tag }),
+                    None,
+                    None,
+                    None,
+                    &ScopeConfig::default(),
+                )
+                .await
+                .unwrap();
+                let current = keys::encode_value_for_index(tag).unwrap();
+                let legacy = keys::encode_value_exact(tag).unwrap();
+                batch.remove(keys::encode_index_key("items", "tag", &current, &id));
+                batch.insert(
+                    keys::encode_index_key("items", "tag", &legacy, &id),
+                    Vec::new(),
+                );
+            }
+            batch.remove(keys::encode_meta_key("numeric_index_keys"));
+            batch.commit().unwrap();
+            assert_eq!(
+                ids(
+                    &db,
+                    vec![
+                        Filter::new("tag".into(), FilterOp::Gte, json!(0.75)),
+                        Filter::new("tag".into(), FilterOp::Lte, json!(2)),
+                    ],
+                )
+                .await,
+                vec!["r5"]
+            );
+        }
+
+        let db = Database::open_without_background_tasks(tmp.path())
+            .await
+            .unwrap();
+        let filters = || {
+            vec![
+                Filter::new("tag".into(), FilterOp::Gte, json!(-0.0)),
+                Filter::new("tag".into(), FilterOp::Lt, json!(3.5)),
+            ]
+        };
+        assert_eq!(
+            ids(&db, filters()).await,
+            vec!["r0", "r1", "r2", "r3", "r5"]
+        );
+        assert_eq!(
+            ids(
+                &db,
+                vec![
+                    Filter::new("tag".into(), FilterOp::Gte, json!(0.75)),
+                    Filter::new("tag".into(), FilterOp::Lte, json!(2)),
+                ],
+            )
+            .await,
+            vec!["r0", "r5"]
+        );
+    }
+}

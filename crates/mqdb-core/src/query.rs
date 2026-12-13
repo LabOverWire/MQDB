@@ -310,12 +310,42 @@ pub fn build_index_key(
     value: &Value,
     prefix: &str,
 ) -> Result<Option<Vec<u8>>> {
+    index_key_with(
+        entity,
+        id,
+        fields,
+        value,
+        prefix,
+        keys::encode_value_for_index,
+    )
+}
+
+/// # Errors
+/// Returns an error if a field value cannot be encoded.
+pub fn build_exact_index_key(
+    entity: &str,
+    id: &str,
+    fields: &[String],
+    value: &Value,
+    prefix: &str,
+) -> Result<Option<Vec<u8>>> {
+    index_key_with(entity, id, fields, value, prefix, keys::encode_value_exact)
+}
+
+fn index_key_with(
+    entity: &str,
+    id: &str,
+    fields: &[String],
+    value: &Value,
+    prefix: &str,
+    encode: fn(&Value) -> Result<Vec<u8>>,
+) -> Result<Option<Vec<u8>>> {
     let mut encoded_values = Vec::new();
     for field in fields {
         let Some(v) = value.get(field) else {
             return Ok(None);
         };
-        let encoded = keys::encode_value_for_index(v)?;
+        let encoded = encode(v)?;
         if !encoded_values.is_empty() {
             encoded_values.push(0x00);
         }

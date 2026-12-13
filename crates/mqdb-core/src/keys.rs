@@ -183,6 +183,21 @@ fn encode_f64_sortable(val: f64) -> [u8; 8] {
 /// Returns an error if the value cannot be indexed.
 pub fn encode_value_for_index(value: &serde_json::Value) -> Result<Vec<u8>> {
     match value {
+        serde_json::Value::Number(n) => match n.as_f64() {
+            Some(f) if f.classify() == std::num::FpCategory::Zero => {
+                Ok(encode_f64_sortable(0.0).to_vec())
+            }
+            Some(f) => Ok(encode_f64_sortable(f).to_vec()),
+            None => Ok(n.to_string().into_bytes()),
+        },
+        other => encode_value_exact(other),
+    }
+}
+
+/// # Errors
+/// Returns an error if the value cannot be encoded.
+pub fn encode_value_exact(value: &serde_json::Value) -> Result<Vec<u8>> {
+    match value {
         serde_json::Value::Null => Ok(b"null".to_vec()),
         serde_json::Value::Bool(b) => {
             if *b {
@@ -311,6 +326,45 @@ mod tests {
         let pos = encode_value_for_index(&serde_json::json!(5)).unwrap();
         assert!(neg < zero);
         assert!(zero < pos);
+    }
+
+    #[test]
+    fn index_encoding_orders_integers_and_floats_together() {
+        let ordered: Vec<serde_json::Value> = serde_json::from_str(
+            "[-1e300, -9223372036854775808, -2, -1.5, -1, -5e-324, 0, 5e-324, 0.5, 1, 1.5, 2,
+              9007199254740993, 9223372036854775807, 18446744073709551615, 1e300]",
+        )
+        .unwrap();
+        let encoded: Vec<Vec<u8>> = ordered
+            .iter()
+            .map(|value| encode_value_for_index(value).unwrap())
+            .collect();
+        for (pair, values) in encoded.windows(2).zip(ordered.windows(2)) {
+            assert!(
+                pair[0] <= pair[1],
+                "{} should not sort after {}",
+                values[0],
+                values[1]
+            );
+        }
+    }
+
+    #[test]
+    fn index_encoding_equates_numbers_that_compare_equal() {
+        let encode =
+            |text: &str| encode_value_for_index(&serde_json::from_str(text).unwrap()).unwrap();
+        assert_eq!(encode("1"), encode("1.0"));
+        assert_eq!(encode("0"), encode("-0.0"));
+        assert_eq!(encode("0"), encode("-0"));
+        assert_eq!(encode("9007199254740992"), encode("9007199254740993"));
+    }
+
+    #[test]
+    fn exact_encoding_keeps_every_number_distinct() {
+        let encode = |text: &str| encode_value_exact(&serde_json::from_str(text).unwrap()).unwrap();
+        assert_ne!(encode("1"), encode("1.0"));
+        assert_ne!(encode("0"), encode("-0.0"));
+        assert_ne!(encode("9007199254740992"), encode("9007199254740993"));
     }
 
     fn composite(fields: &[&str], values: &[&[u8]]) -> Vec<u8> {

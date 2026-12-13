@@ -37,6 +37,36 @@ use types::{
 };
 use wasm_bindgen::prelude::*;
 
+const NUMERIC_INDEX_MARKER: &str = "numeric_index_keys";
+
+fn numeric_key_rewrites(
+    entity: &str,
+    id: &str,
+    definitions: &[Vec<String>],
+    record: &serde_json::Value,
+) -> Vec<(Vec<u8>, Vec<u8>)> {
+    definitions
+        .iter()
+        .filter(|fields| {
+            fields
+                .iter()
+                .any(|field| record.get(field).is_some_and(serde_json::Value::is_number))
+        })
+        .filter_map(|fields| {
+            let prefix = mqdb_core::keys::WASM_INDEX_PREFIX;
+            let legacy =
+                mqdb_core::query::build_exact_index_key(entity, id, fields, record, prefix);
+            let current = mqdb_core::query::build_index_key(entity, id, fields, record, prefix);
+            match (legacy, current) {
+                (Ok(Some(legacy)), Ok(Some(current))) if legacy != current => {
+                    Some((legacy, current))
+                }
+                _ => None,
+            }
+        })
+        .collect()
+}
+
 #[wasm_bindgen(start)]
 pub fn init() {
     console_error_panic_hook::set_once();
@@ -130,6 +160,7 @@ impl WasmDatabase {
         self.load_schemas().await?;
         self.load_constraints().await?;
         self.load_indexes().await?;
+        self.migrate_numeric_index_keys().await?;
         self.load_relationships().await?;
         self.recover_id_counters().await?;
         Ok(())
@@ -252,6 +283,32 @@ impl WasmDatabase {
             inner.indexes.insert(entity.to_string(), index_defs);
         }
         Ok(())
+    }
+
+    async fn migrate_numeric_index_keys(&self) -> Result<(), JsValue> {
+        let marker = mqdb_core::keys::encode_meta_key(NUMERIC_INDEX_MARKER);
+        if self.storage.get(&marker).await?.is_some() {
+            return Ok(());
+        }
+        let indexes = self.borrow_inner()?.indexes.clone();
+        let mut batch = self.storage.batch();
+        for (entity, definitions) in &indexes {
+            let prefix = format!("data/{entity}/");
+            for (key, data) in self.storage.prefix_scan(prefix.as_bytes()).await? {
+                let Some(id) = mqdb_core::query::extract_id_from_data_key(&key) else {
+                    continue;
+                };
+                let Ok(record) = serde_json::from_slice::<serde_json::Value>(&data) else {
+                    continue;
+                };
+                for (legacy, current) in numeric_key_rewrites(entity, &id, definitions, &record) {
+                    batch.remove(legacy);
+                    batch.insert(current, Vec::new());
+                }
+            }
+        }
+        batch.commit().await?;
+        self.storage.insert(&marker, b"1").await
     }
 
     async fn load_relationships(&self) -> Result<(), JsValue> {
