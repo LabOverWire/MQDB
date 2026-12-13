@@ -7,6 +7,7 @@ mod crypto;
 mod cursor;
 mod execute;
 mod indexeddb;
+mod migration;
 mod query;
 mod schema;
 mod subscriptions;
@@ -36,36 +37,6 @@ use types::{
     SubscriptionMode, deserialize_js, serialize_event, serialize_js,
 };
 use wasm_bindgen::prelude::*;
-
-const NUMERIC_INDEX_MARKER: &str = "numeric_index_keys";
-
-fn numeric_key_rewrites(
-    entity: &str,
-    id: &str,
-    definitions: &[Vec<String>],
-    record: &serde_json::Value,
-) -> Vec<(Vec<u8>, Vec<u8>)> {
-    definitions
-        .iter()
-        .filter(|fields| {
-            fields
-                .iter()
-                .any(|field| record.get(field).is_some_and(serde_json::Value::is_number))
-        })
-        .filter_map(|fields| {
-            let prefix = mqdb_core::keys::WASM_INDEX_PREFIX;
-            let legacy =
-                mqdb_core::query::build_exact_index_key(entity, id, fields, record, prefix);
-            let current = mqdb_core::query::build_index_key(entity, id, fields, record, prefix);
-            match (legacy, current) {
-                (Ok(Some(legacy)), Ok(Some(current))) if legacy != current => {
-                    Some((legacy, current))
-                }
-                _ => None,
-            }
-        })
-        .collect()
-}
 
 #[wasm_bindgen(start)]
 pub fn init() {
@@ -286,29 +257,61 @@ impl WasmDatabase {
     }
 
     async fn migrate_numeric_index_keys(&self) -> Result<(), JsValue> {
-        let marker = mqdb_core::keys::encode_meta_key(NUMERIC_INDEX_MARKER);
-        if self.storage.get(&marker).await?.is_some() {
+        use mqdb_core::keys;
+        let marker = keys::encode_meta_key(keys::INDEX_KEY_FORMAT_NAME);
+        let stored = self.storage.get(&marker).await?;
+        let format = keys::decode_index_key_format(stored.as_deref())
+            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        if format >= keys::INDEX_KEY_FORMAT {
             return Ok(());
         }
-        let indexes = self.borrow_inner()?.indexes.clone();
-        let mut batch = self.storage.batch();
-        for (entity, definitions) in &indexes {
-            let prefix = format!("data/{entity}/");
-            for (key, data) in self.storage.prefix_scan(prefix.as_bytes()).await? {
-                let Some(id) = mqdb_core::query::extract_id_from_data_key(&key) else {
+        let prefix = format!("{}/", keys::WASM_INDEX_PREFIX);
+        let mut after: Option<Vec<u8>> = None;
+        loop {
+            let page = self
+                .storage
+                .prefix_scan_keys_page(
+                    prefix.as_bytes(),
+                    keys::INDEX_KEY_MIGRATION_PAGE,
+                    after.as_deref(),
+                )
+                .await?;
+            let Some(last) = page.last() else {
+                break;
+            };
+            let next = last.clone();
+            let mut batch = self.storage.batch();
+            for key in page {
+                let mut current = false;
+                let mut rewrites = Vec::new();
+                for (entity, id) in migration::record_candidates(&key) {
+                    let data_key = keys::encode_data_key(&entity, &id);
+                    let Some(data) = self.storage.get(&data_key).await? else {
+                        continue;
+                    };
+                    let Ok(record) = serde_json::from_slice::<serde_json::Value>(&data) else {
+                        continue;
+                    };
+                    let reading = migration::read_key(&key, &entity, &id, &record);
+                    current |= reading.current;
+                    rewrites.extend(reading.rewrites);
+                }
+                if rewrites.is_empty() {
                     continue;
-                };
-                let Ok(record) = serde_json::from_slice::<serde_json::Value>(&data) else {
-                    continue;
-                };
-                for (legacy, current) in numeric_key_rewrites(entity, &id, definitions, &record) {
-                    batch.remove(legacy);
-                    batch.insert(current, Vec::new());
+                }
+                if !current {
+                    batch.remove(key);
+                }
+                for rewritten in rewrites {
+                    batch.insert(rewritten, Vec::new());
                 }
             }
+            batch.commit().await?;
+            after = Some(next);
         }
-        batch.commit().await?;
-        self.storage.insert(&marker, b"1").await
+        self.storage
+            .insert(&marker, &keys::encode_index_key_format())
+            .await
     }
 
     async fn load_relationships(&self) -> Result<(), JsValue> {

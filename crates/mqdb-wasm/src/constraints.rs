@@ -662,6 +662,21 @@ impl WasmDatabase {
         value: &serde_json::Value,
         current_id: Option<&str>,
     ) -> Result<(), JsValue> {
+        match self.unique_conflict_sync(entity, value, current_id)? {
+            Some(fields) => Err(JsValue::from_str(&format!(
+                "unique constraint violation: {entity}.{}",
+                fields.join(", ")
+            ))),
+            None => Ok(()),
+        }
+    }
+
+    pub(crate) fn unique_conflict_sync(
+        &self,
+        entity: &str,
+        value: &serde_json::Value,
+        current_id: Option<&str>,
+    ) -> Result<Option<Vec<String>>, JsValue> {
         let constraints: Option<Vec<Vec<String>>> = {
             let inner = self.borrow_inner()?;
             inner.unique_constraints.get(entity).cloned()
@@ -702,14 +717,11 @@ impl WasmDatabase {
                             continue;
                         }
                     }
-                    return Err(JsValue::from_str(&format!(
-                        "unique constraint violation: {entity}.{}",
-                        constraint_fields.join(", ")
-                    )));
+                    return Ok(Some(constraint_fields));
                 }
             }
         }
-        Ok(())
+        Ok(None)
     }
 
     pub(crate) fn validate_foreign_keys_sync(

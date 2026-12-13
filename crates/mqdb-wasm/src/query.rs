@@ -1069,6 +1069,122 @@ mod numeric_range_index_tests {
         assert_eq!(after, scanned);
     }
 
+    fn store_legacy(db: &WasmDatabase, fields: &[String], records: &[Value]) {
+        let mut batch = db.storage.batch();
+        for value in records {
+            let id = value["id"].as_str().unwrap();
+            let legacy = mqdb_core::query::build_exact_index_key(
+                "items",
+                id,
+                fields,
+                value,
+                mqdb_core::keys::WASM_INDEX_PREFIX,
+            )
+            .unwrap()
+            .unwrap();
+            batch.insert(
+                format!("data/items/{id}").into_bytes(),
+                serde_json::to_vec(value).unwrap(),
+            );
+            batch.insert(legacy, Vec::new());
+        }
+        batch.commit_sync().unwrap();
+    }
+
+    #[test]
+    fn a_unique_constraint_registered_after_open_sees_migrated_numeric_keys() {
+        let db = WasmDatabase::new();
+        let fields = vec!["code".to_string()];
+        store_legacy(&db, &fields, &[json!({ "id": "r0", "code": 5 })]);
+
+        ready(db.migrate_numeric_index_keys()).unwrap();
+        db.add_unique_constraint("items".into(), fields.clone())
+            .unwrap();
+
+        let duplicate = json!({ "id": "r1", "code": 5 });
+        assert_eq!(
+            db.unique_conflict_sync("items", &duplicate, None).ok(),
+            Some(Some(fields))
+        );
+        let filters = [FilterJs {
+            field: "code".into(),
+            op: "gte".into(),
+            value: json!(5),
+        }];
+        let (records, remaining) = db.try_index_scans_sync("items", &filters).unwrap().unwrap();
+        assert_eq!(
+            sorted_ids(&WasmDatabase::apply_remaining_filters(records, &remaining)),
+            vec!["r0"]
+        );
+    }
+
+    #[test]
+    fn the_numeric_key_migration_spans_pages_records_its_format_and_reruns_harmlessly() {
+        let db = WasmDatabase::new();
+        let fields = vec!["tag".to_string()];
+        let records: Vec<Value> = (0..2500)
+            .map(|i| json!({ "id": format!("r{i:04}"), "tag": i }))
+            .collect();
+        store_legacy(&db, &fields, &records);
+        db.borrow_inner_mut()
+            .unwrap()
+            .indexes
+            .insert("items".into(), vec![fields.clone()]);
+        let current_keys = |db: &WasmDatabase| {
+            records
+                .iter()
+                .filter(|value| {
+                    let id = value["id"].as_str().unwrap();
+                    let prefix = mqdb_core::keys::WASM_INDEX_PREFIX;
+                    let current =
+                        mqdb_core::query::build_index_key("items", id, &fields, value, prefix)
+                            .unwrap()
+                            .unwrap();
+                    db.storage.get_sync(&current).unwrap().is_some()
+                })
+                .count()
+        };
+        let in_range = |db: &WasmDatabase| {
+            let (indexed, scanned) =
+                indexed_and_scanned(db, &[("gte", &json!(0)), ("lte", &json!(2499))]);
+            assert_eq!(indexed, scanned);
+            indexed.len()
+        };
+        let index_keys =
+            |db: &WasmDatabase| db.storage.prefix_scan_sync(b"index/items/").unwrap().len();
+        let marker = mqdb_core::keys::encode_meta_key(mqdb_core::keys::INDEX_KEY_FORMAT_NAME);
+
+        ready(db.migrate_numeric_index_keys()).unwrap();
+        assert_eq!(current_keys(&db), 2500);
+        assert_eq!(in_range(&db), 2500);
+        assert_eq!(index_keys(&db), 2500);
+        assert_eq!(
+            db.storage.get_sync(&marker).unwrap(),
+            Some(mqdb_core::keys::encode_index_key_format())
+        );
+
+        let mut crashed = db.storage.batch();
+        crashed.remove(marker.clone());
+        for value in records.iter().skip(1200) {
+            let id = value["id"].as_str().unwrap();
+            let prefix = mqdb_core::keys::WASM_INDEX_PREFIX;
+            let current =
+                mqdb_core::query::build_index_key("items", id, &fields, value, prefix).unwrap();
+            let legacy =
+                mqdb_core::query::build_exact_index_key("items", id, &fields, value, prefix)
+                    .unwrap();
+            crashed.remove(current.unwrap());
+            crashed.insert(legacy.unwrap(), Vec::new());
+        }
+        crashed.commit_sync().unwrap();
+        assert_eq!(current_keys(&db), 1200);
+
+        ready(db.migrate_numeric_index_keys()).unwrap();
+        assert_eq!(current_keys(&db), 2500);
+        assert_eq!(in_range(&db), 2500);
+        assert_eq!(index_keys(&db), 2500);
+    }
+
     #[test]
     fn indexed_numeric_ranges_match_the_full_scan() {
         let tags: Vec<Value> = serde_json::from_str(TAGS).unwrap();

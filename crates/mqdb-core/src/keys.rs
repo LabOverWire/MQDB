@@ -13,6 +13,9 @@ pub const WASM_INDEX_PREFIX: &str = "index";
 pub const SUB_PREFIX: &[u8] = b"sub";
 pub const DEDUP_PREFIX: &[u8] = b"dedup";
 pub const META_PREFIX: &[u8] = b"meta";
+pub const INDEX_KEY_FORMAT_NAME: &str = "index_key_format";
+pub const INDEX_KEY_FORMAT: u32 = 1;
+pub const INDEX_KEY_MIGRATION_PAGE: usize = 1000;
 
 #[must_use]
 pub fn encode_data_key(entity: &str, id: &str) -> Vec<u8> {
@@ -155,6 +158,23 @@ pub fn encode_meta_key(key_name: &str) -> Vec<u8> {
     key.push(SEPARATOR);
     key.extend_from_slice(key_name.as_bytes());
     key
+}
+
+/// # Errors
+/// Returns an error if the stored index key format is not a decimal version number.
+pub fn decode_index_key_format(stored: Option<&[u8]>) -> Result<u32> {
+    let Some(bytes) = stored else {
+        return Ok(0);
+    };
+    std::str::from_utf8(bytes)
+        .ok()
+        .and_then(|text| text.parse().ok())
+        .ok_or_else(|| Error::InvalidKey(format!("invalid index key format: {bytes:?}")))
+}
+
+#[must_use]
+pub fn encode_index_key_format() -> Vec<u8> {
+    INDEX_KEY_FORMAT.to_string().into_bytes()
 }
 
 #[must_use]
@@ -326,6 +346,17 @@ mod tests {
         let pos = encode_value_for_index(&serde_json::json!(5)).unwrap();
         assert!(neg < zero);
         assert!(zero < pos);
+    }
+
+    #[test]
+    fn index_key_format_reads_back_what_is_written() {
+        assert_eq!(decode_index_key_format(None).unwrap(), 0);
+        assert_eq!(
+            decode_index_key_format(Some(&encode_index_key_format())).unwrap(),
+            INDEX_KEY_FORMAT
+        );
+        assert_eq!(decode_index_key_format(Some(b"7")).unwrap(), 7);
+        assert!(decode_index_key_format(Some(b"x")).is_err());
     }
 
     #[test]

@@ -1070,7 +1070,7 @@ mod numeric_index_migration_tests {
                     Vec::new(),
                 );
             }
-            batch.remove(keys::encode_meta_key("numeric_index_keys"));
+            batch.remove(keys::encode_meta_key(keys::INDEX_KEY_FORMAT_NAME));
             batch.commit().unwrap();
             assert_eq!(
                 ids(
@@ -1108,6 +1108,66 @@ mod numeric_index_migration_tests {
             )
             .await,
             vec!["r0", "r5"]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_lower_index_key_format_reruns_the_numeric_key_migration_on_open() {
+        let tmp = TempDir::new().unwrap();
+        {
+            let db = Database::open_without_background_tasks(tmp.path())
+                .await
+                .unwrap();
+            db.add_index("items".into(), vec!["tag".into()])
+                .await
+                .unwrap();
+            for (id, tag) in [("r0", json!(1)), ("r2", json!(6))] {
+                db.create(
+                    "items".into(),
+                    json!({ "id": id, "tag": tag }),
+                    None,
+                    None,
+                    None,
+                    &ScopeConfig::default(),
+                )
+                .await
+                .unwrap();
+            }
+            let updated = mqdb_core::entity::Entity::new(
+                "items".into(),
+                "r0".into(),
+                json!({ "id": "r0", "tag": 7 }),
+            );
+            let mut batch = db.storage.batch();
+            batch.remove(keys::encode_index_key(
+                "items",
+                "tag",
+                &keys::encode_value_for_index(&json!(1)).unwrap(),
+                "r0",
+            ));
+            batch.insert(updated.key(), updated.serialize().unwrap());
+            batch.insert(
+                keys::encode_index_key(
+                    "items",
+                    "tag",
+                    &keys::encode_value_exact(&json!(7)).unwrap(),
+                    "r0",
+                ),
+                Vec::new(),
+            );
+            batch.insert(
+                keys::encode_meta_key(keys::INDEX_KEY_FORMAT_NAME),
+                b"0".to_vec(),
+            );
+            batch.commit().unwrap();
+        }
+
+        let db = Database::open_without_background_tasks(tmp.path())
+            .await
+            .unwrap();
+        assert_eq!(
+            ids(&db, vec![Filter::new("tag".into(), FilterOp::Gt, json!(5))]).await,
+            vec!["r0", "r2"]
         );
     }
 }
