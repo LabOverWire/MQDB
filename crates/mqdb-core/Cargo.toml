@@ -10,7 +10,7 @@ description = "Core types, storage, schema, and protocol for MQDB"
 [dependencies]
 crc32fast.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { version = "1.0.149", features = ["float_roundtrip"] }
 thiserror.workspace = true
 tracing.workspace = true
 uuid.workspace = true

@@ -32,6 +32,7 @@ Each entry lists the date and the crate versions that were released.
 
 ### Fixed
 
+- Numbers read back exactly as stored (#488). JSON parsing was not correctly rounded for every float, so some stored floats, such as `1.2634628963921549e-11`, came back one ulp off on read, in every mode. `mqdb-core` and `mqdb-wasm` now enable serde_json's `float_roundtrip` feature.
 - An update ignores an `id` field in its payload, in agent and cluster mode (#401). It was stored inside the record under the old key, where it disagreed with the key; the reply and later reads already showed the key. An update to a record that already holds such an `id` sets it back to the key.
 - **A restarted cluster node gets its peers' subscriptions back** (#367). A node that restarted lost the topic index entries of subscribers connected to other nodes, so their messages from that node stopped. Nodes now resync subscriptions and client locations from each peer at boot and every 5 minutes, and a client location ranks connections by connect order instead of arrival. A topic index or wildcard snapshot import keeps the importing node's own entries for its clients (#372, for those clients only).
 - **A cluster update that waits on a remote check no longer overwrites writes made during the wait** (#347). It re-reads the record when the check returns and writes only its own fields.
