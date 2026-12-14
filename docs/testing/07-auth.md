@@ -241,6 +241,7 @@ mosquitto_sub -h 127.0.0.1 -p 1883 -u admin -P admin123 -t '$DB/_idx/#' -C 1 -W 
 
 **Verification checklist:**
 - [ ] `_mqdb/#` blocked for all clients (including admin)
+- [ ] `$DB/_reply/#` blocked for all clients (including admin)
 - [ ] `$DB/_idx/#` blocked for all clients
 - [ ] `$DB/_unique/#` blocked for all clients
 - [ ] `$DB/_fk/#` blocked for all clients
@@ -399,6 +400,7 @@ Run through this checklist to verify topic protection:
 
 **BlockAll (Tier 0):**
 - [ ] `_mqdb/#` - cluster internal
+- [ ] `$DB/_reply/#` - replies to internal requests
 - [ ] `$DB/_idx/#` - secondary indexes
 - [ ] `$DB/_unique/#` - unique constraints
 - [ ] `$DB/_fk/#` - foreign keys
@@ -853,6 +855,7 @@ mosquitto_sub -V mqttv5 -u mallory -P "$PW" -t '$DB/clients/m1/#'
 - [ ] `mallory` is refused `$DB/+/create`, `$DB/notes/+`, `$DB/notes/#`, `$DB/+/#`, `$DB/#`, and each form with `$share/{group}/` in front, also with an ACL granting `$DB/#`
 - [ ] `root` keeps the literal-entity filters and `$DB/+/create`, and receives request payloads in agent mode
 - [ ] Nobody, `root` included, can subscribe to `$DB/_auth/#`, `$DB/_vault/#`, `$DB/#`, `$DB/+/#`, `$DB/+/+` or `$DB/+/unlock`, with or without `--ownership` and with or without `$share/{group}/`
+- [ ] Nobody, `root` included, can subscribe to `$DB/+/http/#`, `$DB/+/http/+`, `$DB/+/vault/#` or `$DB/+/vault/+`, with or without `$share/{group}/`; `root` keeps `$DB/+/events/#`
 - [ ] Publishing to `$DB/_auth/*` and `$DB/_vault/*` still gets a reply from the broker for `mallory` and `root`
 - [ ] `$share/{group}/$DB/_admin/#` is refused for `mallory` and allowed for `root`, and `$share/{group}/sensors/#` works for `mallory`
 - [ ] Without `--acl`, `$DB/_verify/#` is refused for `mallory` on subscribe and publish

@@ -1109,7 +1109,11 @@ pub async fn handle_unlink(state: &ServerState, headers: &HeaderMap, body: &[u8]
 
 async fn read_entity(client: &MqttClient, entity: &str, id: &str) -> Option<serde_json::Value> {
     let topic = format!("$DB/{entity}/{id}");
-    let response_topic = format!("_mqdb/http_resp/{}", uuid_v4());
+    let response_topic = format!(
+        "{}http/{}",
+        mqdb_core::protocol::INTERNAL_REPLY_PREFIX,
+        uuid_v4()
+    );
 
     let (tx, rx) = tokio::sync::oneshot::channel();
     let tx = Arc::new(tokio::sync::Mutex::new(Some(tx)));
@@ -1160,7 +1164,11 @@ async fn create_entity_with_response(
     data: &serde_json::Value,
 ) -> Option<serde_json::Value> {
     let topic = format!("$DB/{entity}/create");
-    let response_topic = format!("_mqdb/http_resp/{}", uuid_v4());
+    let response_topic = format!(
+        "{}http/{}",
+        mqdb_core::protocol::INTERNAL_REPLY_PREFIX,
+        uuid_v4()
+    );
 
     let (tx, rx) = tokio::sync::oneshot::channel();
     let tx = Arc::new(tokio::sync::Mutex::new(Some(tx)));
@@ -1296,7 +1304,11 @@ async fn list_entities(
     filter: &str,
 ) -> Option<Vec<serde_json::Value>> {
     let topic = format!("$DB/{entity}/list");
-    let response_topic = format!("_mqdb/http_resp/{}", uuid_v4());
+    let response_topic = format!(
+        "{}http/{}",
+        mqdb_core::protocol::INTERNAL_REPLY_PREFIX,
+        uuid_v4()
+    );
 
     let (tx, rx) = tokio::sync::oneshot::channel();
     let tx = Arc::new(tokio::sync::Mutex::new(Some(tx)));
@@ -1357,7 +1369,11 @@ async fn update_entity(
     data: &serde_json::Value,
 ) -> bool {
     let topic = format!("$DB/{entity}/{id}/update");
-    let response_topic = format!("_mqdb/http_resp/{}", uuid_v4());
+    let response_topic = format!(
+        "{}http/{}",
+        mqdb_core::protocol::INTERNAL_REPLY_PREFIX,
+        uuid_v4()
+    );
     let payload = serde_json::to_vec(data).unwrap_or_default();
 
     let (tx, rx) = tokio::sync::oneshot::channel::<Vec<u8>>();

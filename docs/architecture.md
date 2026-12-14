@@ -1701,6 +1701,7 @@ Located in `crates/mqdb-agent/src/topic_rules.rs`:
 | Pattern | Tier | Purpose |
 |---------|------|---------|
 | `_mqdb/#` | BlockAll | Cluster heartbeat, coordination |
+| `$DB/_reply/#` | BlockAll | Replies to internal requests (HTTP API, vault) |
 | `$DB/_idx/#` | BlockAll | Secondary index data |
 | `$DB/_unique/#` | BlockAll | Unique constraint enforcement |
 | `$DB/_fk/#` | BlockAll | Foreign key validation |

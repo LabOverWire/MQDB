@@ -521,7 +521,7 @@ MQDB enforces hardcoded protection on internal topics that cannot be overridden 
 
 | Tier | Topics | Behavior |
 |------|--------|----------|
-| BlockAll | `_mqdb/#`, `$DB/_idx/#`, `$DB/_unique/#`, `$DB/_fk/#`, `$DB/_query/#`, `$DB/p+/#` | All access denied |
+| BlockAll | `_mqdb/#`, `$DB/_reply/#`, `$DB/_idx/#`, `$DB/_unique/#`, `$DB/_fk/#`, `$DB/_query/#`, `$DB/p+/#` | All access denied |
 | ReadOnly | `$SYS/#`, `$DB/+/events/#`, `$DB/u/#`, and any topic under `$DB/{scope}/` with an `events` level with `--event-scope {scope}=...` | Subscribe allowed, publish denied. Subscribing to a scope's events is further limited, see Scoped event access |
 | WriteOnly | `$DB/_sub/#`, `$DB/_auth/#`, `$DB/_vault/#` | Publish allowed, subscribe denied for every client, admins included |
 | AdminRequired | `$DB/_admin/#`, `$DB/_verify/#` (see below), `$DB/_oauth_tokens/#`, `$DB/_identities/#`, `$DB/_identity_links/#` | Requires admin user or explicit ACL grant |
@@ -530,7 +530,7 @@ Entities starting with `_` (e.g., `_sessions`, `_mqtt_subs`) require admin acces
 
 Every tier applies the same way to a shared subscription: `$share/{group}/{filter}` is checked as `{filter}`.
 
-Filters that reach `$DB/_auth/*` or `$DB/_vault/*` through a wildcard, such as `$DB/#`, `$DB/+/#`, `$DB/+/+` and `$DB/+/unlock`, are refused for every client, admins included. Admins can subscribe to `$DB/{entity}/#` for each entity they need. A non-admin is also refused any filter with a wildcard entity level unless it has an `events` level, such as `$DB/+/create` or `$DB/+/+/update`, because it would reach internal entities and verification messages. `$DB/+/events/#` stays open. These checks do not depend on `--ownership`.
+Filters that reach `$DB/_auth/*` or `$DB/_vault/*` through a wildcard, such as `$DB/#`, `$DB/+/#`, `$DB/+/+` and `$DB/+/unlock`, are refused for every client, admins included. So are filters that reach `$DB/_reply/*` through a wildcard, such as `$DB/+/http/#` and `$DB/+/vault/+`. Admins can subscribe to `$DB/{entity}/#` for each entity they need. A non-admin is also refused any filter with a wildcard entity level unless it has an `events` level, such as `$DB/+/create` or `$DB/+/+/update`, because it would reach internal entities and verification messages. `$DB/+/events/#` stays open. These checks do not depend on `--ownership`.
 
 Client ids starting with `mqdb-` are reserved for MQDB's own clients, which connect as the internal service account. Any other user connecting with such an id is refused with `Client Identifier not valid`. The CLI's `mqdb-cli-` ids are the exception. With no authentication configured, there is no service account and the prefix is not reserved.
 

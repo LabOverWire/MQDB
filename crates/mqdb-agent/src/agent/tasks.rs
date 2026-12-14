@@ -108,6 +108,12 @@ impl MqdbAgent {
             let callback_tx = msg_tx.clone();
             if let Err(e) = client
                 .subscribe("$DB/#", move |message| {
+                    if message
+                        .topic
+                        .starts_with(mqdb_core::protocol::INTERNAL_REPLY_PREFIX)
+                    {
+                        return;
+                    }
                     if let Err(e) = callback_tx.try_send(message) {
                         let dropped = e.into_inner();
                         warn!(topic = %dropped.topic, "internal handler queue full, request dropped");

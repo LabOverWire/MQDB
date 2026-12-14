@@ -614,6 +614,34 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn internal_replies_pass_through_to_the_broker() {
+        let (handler, _, responses) = harness();
+        let mut actions = Vec::new();
+        for suffix in ["http/abc", "abc"] {
+            let action = handler
+                .on_client_publish(ClientPublishEvent {
+                    client_id: "mqdb-admin-1".into(),
+                    user_id: None,
+                    topic: format!("{}{suffix}", mqdb_core::protocol::INTERNAL_REPLY_PREFIX).into(),
+                    payload: b"{\"status\":\"ok\"}".to_vec().into(),
+                    qos: mqtt5::QoS::AtLeastOnce,
+                    retain: false,
+                    packet_id: Some(1),
+                    response_topic: None,
+                    correlation_data: None,
+                })
+                .await;
+            actions.push(matches!(
+                action,
+                mqtt5::broker::events::PublishAction::Continue
+            ));
+        }
+
+        assert_eq!(actions, vec![true, true]);
+        assert!(take(&responses).is_empty());
+    }
+
+    #[tokio::test]
     async fn crud_replies_carry_the_request_correlation_data() {
         let (handler, _, responses) = harness();
         let record = serde_json::json!({"id": "x1", "n": 1});
