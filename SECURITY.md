@@ -8,9 +8,9 @@ Only the latest released version of each crate receives security fixes. Current 
 
 | Crate        | Version |
 |--------------|---------|
-| mqdb-cli     | 0.8.71  |
+| mqdb-cli     | 0.8.72  |
 | mqdb-core    | 0.11.0  |
-| mqdb-cluster | 0.9.0   |
+| mqdb-cluster | 0.10.0  |
 | mqdb-agent   | 0.13.0  |
 | mqdb-wasm    | 0.7.0   |
 | mqdb-vault   | 0.5.0   |

@@ -4,9 +4,9 @@ All notable changes to this project will be documented in this file.
 
 Each entry lists the date and the crate versions that were released.
 
-## [Unreleased]
+## 2026-12-21 — mqdb-cluster 0.10.0, mqdb-cli 0.8.72
 
-### Upgrading
+### Upgrading from v0.8.71
 
 - In cluster mode, a client needs publish permission on the response topic of its `$DB/` and admin requests (ACL and topic protection), as in agent mode. A request whose response topic the sender may not publish to is dropped with a warning in the node's log and gets no reply; a create, update or delete sent that way is not applied.
 
