@@ -70,7 +70,7 @@ pub use db_protocol::{
 };
 pub use db_topic::{DbTopicOperation, ParsedDbTopic};
 pub use dedicated_executor::DedicatedExecutor;
-pub use event_handler::ClusterEventHandler;
+pub use event_handler::{ClusterEventHandler, ReplyAuthorizer};
 pub use heartbeat::{HeartbeatManager, NodeStatus};
 pub use idempotency_store::{
     IdempotencyCheck, IdempotencyError, IdempotencyRecord, IdempotencyStatus, IdempotencyStore,

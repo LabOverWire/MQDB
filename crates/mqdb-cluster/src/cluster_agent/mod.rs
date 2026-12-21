@@ -99,6 +99,8 @@ struct RunningBroker {
 #[derive(Debug)]
 struct AdminRequest {
     topic: String,
+    sender: Option<String>,
+    client_id: Option<String>,
     response_topic: Option<String>,
     correlation_data: Option<Vec<u8>>,
     payload: Vec<u8>,
@@ -182,6 +184,7 @@ pub struct ClusteredAgent {
     presence: bool,
     retained_echoes: Arc<RetainedEchoes>,
     broker_view: Arc<std::sync::OnceLock<BrokerView>>,
+    reply_authorizer: crate::cluster::ReplyAuthorizer,
     max_retained_message_size: usize,
     auth_providers: Option<Arc<ComprehensiveAuthProvider>>,
     vault_key_store: Arc<VaultKeyStore>,

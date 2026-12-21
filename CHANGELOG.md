@@ -4,6 +4,17 @@ All notable changes to this project will be documented in this file.
 
 Each entry lists the date and the crate versions that were released.
 
+## [Unreleased]
+
+### Upgrading
+
+- In cluster mode, a client needs publish permission on the response topic of its `$DB/` and admin requests (ACL and topic protection), as in agent mode. A request whose response topic the sender may not publish to is dropped with a warning in the node's log and gets no reply; a create, update or delete sent that way is not applied.
+
+### Changed
+
+- Cluster mode refuses a request whose response topic the sender may not publish to, as agent mode does. This covers `$DB/` requests and the admin, health, vault and `$SYS/mqdb/cluster/` requests.
+- A cluster node does not handle its own reply as a request when the reply arrives on a `$DB/` request topic.
+
 ## 2026-12-14 — mqdb-core 0.11.0, mqdb-agent 0.13.0, mqdb-cluster 0.9.0, mqdb-vault 0.5.0, mqdb-wasm 0.7.0, mqdb-cli 0.8.71
 
 ### Upgrading from v0.8.70

@@ -130,7 +130,8 @@ impl ClusteredAgent {
                 .with_vault_key_store(Arc::clone(&self.vault_key_store))
                 .with_presence(self.presence)
                 .with_retained_echoes(Arc::clone(&self.retained_echoes))
-                .with_broker_view(Arc::clone(&self.broker_view)),
+                .with_broker_view(Arc::clone(&self.broker_view))
+                .with_reply_authorizer(Arc::clone(&self.reply_authorizer)),
         );
         Ok(self.configure_broker_with_auth(
             event_handler,
@@ -301,6 +302,10 @@ impl ClusteredAgent {
                 admin_users = ?admin_users,
                 "topic protection enabled with admin users"
             );
+        }
+
+        if self.reply_authorizer.set(broker.auth_provider()).is_err() {
+            warn!("reply authorizer already set, keeping the first broker's provider");
         }
 
         Ok((broker, auth_providers))
@@ -570,8 +575,17 @@ pub(super) async fn subscribe_admin_topics(
         let tx = tx.clone();
         client
             .subscribe(topic, move |msg: Message| {
+                let injected = |key: &str| {
+                    msg.properties
+                        .user_properties
+                        .iter()
+                        .find(|(k, _)| k == key)
+                        .map(|(_, v)| v.clone())
+                };
                 let req = AdminRequest {
                     topic: msg.topic.clone(),
+                    sender: injected("x-mqtt-sender"),
+                    client_id: injected("x-mqtt-client-id"),
                     response_topic: msg.properties.response_topic.clone(),
                     correlation_data: msg.properties.correlation_data.clone(),
                     payload: msg.payload.clone(),

@@ -435,6 +435,12 @@ impl<T: ClusterTransport + 'static> BrokerEventHandler for ClusterEventHandler<T
                 ) {
                     return PublishAction::Continue;
                 }
+                if event.client_id.starts_with("mqdb-admin-")
+                    || event.client_id.starts_with("mqdb-node-")
+                {
+                    trace!("skipping a reply published by the node's own client");
+                    return PublishAction::Handled;
+                }
                 if let Some(uid) = event.user_id.as_deref() {
                     self.vault_key_store.read_fence(uid).await;
                 }

@@ -176,6 +176,24 @@ impl<T: ClusterTransport + 'static> ClusterEventHandler<T> {
         use super::super::db_handler::{DbPublishResult, MqttRequestContext};
 
         debug!(topic = %event.topic, "handling $DB/ request");
+        if let Some(response_topic) = event.response_topic.as_deref()
+            && let Some(authorizer) = self.reply_authorizer.get()
+            && !authorizer
+                .authorize_publish(
+                    event.client_id.as_ref(),
+                    event.user_id.as_deref(),
+                    response_topic,
+                )
+                .await
+        {
+            warn!(
+                topic = %event.topic,
+                response_topic,
+                client_id = %event.client_id,
+                "request refused: the sender may not publish to its response topic"
+            );
+            return;
+        }
         let start = std::time::Instant::now();
         let mut ctrl = self.controller.write().await;
         let t_lock = crate::cluster::node_controller::elapsed_micros(start);
@@ -639,6 +657,117 @@ mod tests {
 
         assert_eq!(actions, vec![true, true]);
         assert!(take(&responses).is_empty());
+    }
+
+    fn protected_harness() -> Harness {
+        let ctrl = setup_controller_all_partitions();
+        let responses = Arc::clone(&ctrl.transport().local_responses);
+        let node = ctrl.node_id();
+        let ctrl = Arc::new(RwLock::new(ctrl));
+        let authorizer: crate::cluster::ReplyAuthorizer = Arc::new(std::sync::OnceLock::new());
+        let protection = mqdb_agent::topic_protection::TopicProtectionAuthProvider::new(
+            Arc::new(mqtt5::broker::auth::AllowAllAuthProvider),
+            std::collections::HashSet::new(),
+        );
+        assert!(authorizer.set(Arc::new(protection)).is_ok());
+        let handler =
+            ClusterEventHandler::new(node, Arc::clone(&ctrl)).with_reply_authorizer(authorizer);
+        (handler, ctrl, responses)
+    }
+
+    async fn create_replying_on(
+        handler: &ClusterEventHandler<MockTransport>,
+        id: &str,
+        response_topic: &str,
+    ) {
+        handler
+            .on_client_publish(ClientPublishEvent {
+                client_id: "client-1".into(),
+                user_id: Some("alice".into()),
+                topic: "$DB/item/create".into(),
+                payload: serde_json::to_vec(&serde_json::json!({"id": id}))
+                    .unwrap()
+                    .into(),
+                qos: mqtt5::QoS::AtLeastOnce,
+                retain: false,
+                packet_id: Some(1),
+                response_topic: Some(response_topic.into()),
+                correlation_data: None,
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_request_whose_response_topic_the_sender_may_not_publish_to_is_refused() {
+        let (handler, ctrl, responses) = protected_harness();
+
+        create_replying_on(&handler, "x1", "$DB/_presence/bob").await;
+        create_replying_on(&handler, "x2", "_mqdb/cascade_ack/1/1").await;
+        create_replying_on(&handler, "x3", "_mqdb/scatter/1/1").await;
+        create_replying_on(&handler, "x4", RESPONSE_TOPIC).await;
+
+        let ctrl = ctrl.read().await;
+        assert_eq!(
+            ["x1", "x2", "x3", "x4"].map(|id| ctrl.db_get("item", id).is_some()),
+            [false, false, false, true]
+        );
+        assert_eq!(take(&responses), vec![(RESPONSE_TOPIC.to_string(), None)]);
+    }
+
+    async fn delete_sent_by(
+        handler: &ClusterEventHandler<MockTransport>,
+        client_id: &str,
+        id: &str,
+    ) {
+        handler
+            .on_client_publish(ClientPublishEvent {
+                client_id: client_id.into(),
+                user_id: Some("mqdb-internal-svc".into()),
+                topic: format!("$DB/item/{id}/delete").into(),
+                payload: br#"{"status":"ok","data":{"ready":true}}"#.to_vec().into(),
+                qos: mqtt5::QoS::AtLeastOnce,
+                retain: false,
+                packet_id: Some(1),
+                response_topic: None,
+                correlation_data: None,
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_reply_published_by_the_node_on_a_request_topic_is_not_run_as_a_request() {
+        let (handler, ctrl, _) = harness();
+        request(
+            &handler,
+            "$DB/item/create",
+            &serde_json::json!({"id": "kept"}),
+            b"c1",
+        )
+        .await;
+        request(
+            &handler,
+            "$DB/item/create",
+            &serde_json::json!({"id": "held"}),
+            b"c2",
+        )
+        .await;
+        request(
+            &handler,
+            "$DB/item/create",
+            &serde_json::json!({"id": "gone"}),
+            b"c3",
+        )
+        .await;
+
+        delete_sent_by(&handler, "mqdb-admin-1", "kept").await;
+        delete_sent_by(&handler, "mqdb-node-1", "held").await;
+        delete_sent_by(&handler, "client-1", "gone").await;
+
+        let ctrl = ctrl.read().await;
+        assert_eq!(
+            ["kept", "held", "gone"].map(|id| ctrl.db_get("item", id).is_some()),
+            [true, true, false]
+        );
     }
 
     #[tokio::test]
