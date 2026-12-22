@@ -10,22 +10,20 @@ Manual tests for password, SCRAM, and JWT authentication, ACLs, topic protection
 
 Interactive mode (prompts for password):
 ```bash
-mqdb passwd admin
-mqdb passwd readonly
+mqdb passwd admin -f passwd.txt
+mqdb passwd readonly -f passwd.txt
 ```
 
-Batch mode (password via command line):
+Batch mode (password via command line), adding or updating users in `passwd.txt`:
 ```bash
-mqdb passwd admin --batch secret123
-mqdb passwd readonly --batch viewer456
+mqdb passwd admin --batch secret123 -f passwd.txt
+mqdb passwd readonly --batch viewer456 -f passwd.txt
 ```
 
-Output to stdout instead of file:
+Without `-f`, or with `--stdout`, the hashed line is printed and no file is written:
 ```bash
 mqdb passwd admin --batch secret123 --stdout
 ```
-
-Creates/updates `passwd.txt` with hashed credentials.
 
 ### Connect with Credentials
 
