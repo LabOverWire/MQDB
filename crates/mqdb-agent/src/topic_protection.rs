@@ -148,6 +148,22 @@ fn filter_reaches_secret_request(filter: &str) -> bool {
         .any(|topic| topic_matches_filter(topic, filter))
 }
 
+const INTERNAL_REPLY_KINDS: [&str; 2] = ["http", "vault"];
+
+fn filter_reaches_internal_reply(filter: &str) -> bool {
+    let mut levels = filter.split('/');
+    if levels.next() != Some("$DB") {
+        return false;
+    }
+    match levels.next() {
+        Some("#") => true,
+        Some("+") => INTERNAL_REPLY_KINDS
+            .iter()
+            .any(|kind| filter_reaches_levels(levels.clone(), &[Some(*kind), Some("+")])),
+        _ => false,
+    }
+}
+
 fn filter_crosses_entities_outside_events(filter: &str) -> bool {
     let mut levels = filter.split('/');
     if levels.next() != Some("$DB") {
@@ -437,6 +453,15 @@ impl AuthProvider for TopicProtectionAuthProvider {
                     client_id = %client_id_owned,
                     topic_filter = %topic_filter,
                     "subscribe to auth or vault requests denied"
+                );
+                return false;
+            }
+
+            if filter_reaches_internal_reply(plain_filter) {
+                debug!(
+                    client_id = %client_id_owned,
+                    topic_filter = %topic_filter,
+                    "subscribe reaching internal replies denied"
                 );
                 return false;
             }
@@ -767,6 +792,38 @@ mod tests {
             .authorize_subscribe("client-1", Some("alice"), "$DB/_verify/challenges/email")
             .await;
         assert!(!result);
+    }
+
+    #[tokio::test]
+    async fn internal_replies_reach_no_client_subscription() {
+        let provider = create_test_provider_with_internal("mqdb-internal-abc123");
+        let admin = create_test_provider(std::iter::once("admin".to_string()).collect());
+        let reply = format!("{}http/abc", mqdb_core::protocol::INTERNAL_REPLY_PREFIX);
+        let mut client_grants = Vec::new();
+        for filter in ["$DB/_reply/#", reply.as_str(), "$DB/+/#", "$DB/#"] {
+            client_grants.push(
+                provider
+                    .authorize_subscribe("c", Some("alice"), filter)
+                    .await,
+            );
+        }
+        let routed_by_root_wildcards = ["#", "+/#", "+/_reply/#"]
+            .iter()
+            .any(|filter| mqtt5::validation::topic_matches_filter(&reply, filter));
+
+        let admin_access = (
+            admin.authorize_subscribe("c", Some("admin"), &reply).await,
+            admin.authorize_publish("c", Some("admin"), &reply).await,
+        );
+
+        assert_eq!(client_grants, vec![false; 4]);
+        assert!(!routed_by_root_wildcards);
+        assert_eq!(admin_access, (false, false));
+        assert!(
+            provider
+                .authorize_subscribe("c", Some("mqdb-internal-abc123"), &reply)
+                .await
+        );
     }
 
     #[tokio::test]
@@ -1680,6 +1737,44 @@ mod tests {
             for user in ["root", "mqdb-internal"] {
                 assert_subscribe(&provider, Some(user), filter, true).await;
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn wildcards_reaching_internal_replies_are_refused_to_every_client() {
+        let provider = request_protection_provider();
+        let replies = ["http", "vault"]
+            .map(|kind| format!("{}{kind}/abc", mqdb_core::protocol::INTERNAL_REPLY_PREFIX));
+        for filter in [
+            "$DB/#",
+            "$DB/+/#",
+            "$DB/+/+/#",
+            "$DB/+/+/+",
+            "$DB/+/http/#",
+            "$DB/+/http/+",
+            "$DB/+/http/+/#",
+            "$DB/+/vault/#",
+            "$DB/+/vault/+",
+        ] {
+            assert!(
+                replies
+                    .iter()
+                    .any(|reply| topic_matches_filter(reply, filter)),
+                "{filter} matches no internal reply"
+            );
+            for user in [Some("root"), Some("mallory"), None] {
+                assert_subscribe(&provider, user, filter, false).await;
+            }
+            assert_subscribe(&provider, Some("mqdb-internal"), filter, true).await;
+        }
+        for filter in ["$DB/+/n1/#", "$DB/+/+/share", "$DB/+/events/#"] {
+            assert!(
+                !replies
+                    .iter()
+                    .any(|reply| topic_matches_filter(reply, filter)),
+                "{filter} matches an internal reply"
+            );
+            assert_subscribe(&provider, Some("root"), filter, true).await;
         }
     }
 

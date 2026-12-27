@@ -255,7 +255,10 @@ impl<T: ClusterTransport + 'static> BrokerEventHandler for ClusterEventHandler<T
 
                 for sub in &event.subscriptions {
                     let topic = sub.topic_filter.as_ref();
-                    if topic.starts_with("_mqdb/") || topic.starts_with("$SYS/") {
+                    if topic.starts_with("_mqdb/")
+                        || topic.starts_with("$SYS/")
+                        || topic.starts_with(mqdb_core::protocol::INTERNAL_REPLY_PREFIX)
+                    {
                         trace!(topic, "skipping internal topic subscription");
                         continue;
                     }
@@ -346,7 +349,10 @@ impl<T: ClusterTransport + 'static> BrokerEventHandler for ClusterEventHandler<T
 
             for topic_filter in &event.topic_filters {
                 let topic = topic_filter.as_ref();
-                if topic.starts_with("_mqdb/") || topic.starts_with("$SYS/") {
+                if topic.starts_with("_mqdb/")
+                    || topic.starts_with("$SYS/")
+                    || topic.starts_with(mqdb_core::protocol::INTERNAL_REPLY_PREFIX)
+                {
                     trace!(topic, "skipping internal topic unsubscribe");
                     continue;
                 }
@@ -425,9 +431,15 @@ impl<T: ClusterTransport + 'static> BrokerEventHandler for ClusterEventHandler<T
                 let first_segment = rest.split('/').next().unwrap_or("");
                 if matches!(
                     first_segment,
-                    "_health" | "_admin" | "_sub" | "_resp" | "_presence"
+                    "_health" | "_admin" | "_sub" | "_resp" | "_reply" | "_presence"
                 ) {
                     return PublishAction::Continue;
+                }
+                if event.client_id.starts_with("mqdb-admin-")
+                    || event.client_id.starts_with("mqdb-node-")
+                {
+                    trace!("skipping a reply published by the node's own client");
+                    return PublishAction::Handled;
                 }
                 if let Some(uid) = event.user_id.as_deref() {
                     self.vault_key_store.read_fence(uid).await;

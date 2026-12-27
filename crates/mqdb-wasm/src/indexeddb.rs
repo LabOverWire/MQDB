@@ -334,6 +334,9 @@ impl AsyncStorageBackend for IndexedDbBackend {
     }
 
     async fn range_scan(&self, start: &[u8], end: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        if start >= end {
+            return Ok(Vec::new());
+        }
         let (_tx, store): (IdbTransaction, IdbObjectStore) =
             self.get_store(IdbTransactionMode::Readonly)?;
 

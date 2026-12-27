@@ -71,7 +71,7 @@ impl ParsedDbTopic {
             "_unique" => Self::parse_unique_topic(&parts),
             "_fk" => Self::parse_fk_topic(&parts),
             "_query" => Self::parse_query_topic(&parts),
-            "_health" | "_admin" | "_sub" | "_resp" => None,
+            "_health" | "_admin" | "_sub" | "_resp" | "_reply" => None,
             _ => Self::parse_json_topic(&parts),
         }
     }
@@ -262,6 +262,14 @@ impl ParsedDbTopic {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn internal_reply_topics_are_not_requests() {
+        let short = format!("{}abc", mqdb_core::protocol::INTERNAL_REPLY_PREFIX);
+        let reply = format!("{}http/abc", mqdb_core::protocol::INTERNAL_REPLY_PREFIX);
+        assert!(ParsedDbTopic::parse(&short).is_none());
+        assert!(ParsedDbTopic::parse(&reply).is_none());
+    }
 
     #[test]
     fn parse_create_topic() {

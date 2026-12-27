@@ -24,6 +24,23 @@ impl ClusteredAgent {
             warn!(topic = %req.topic, "admin request without response topic");
             return;
         };
+        if let Some(authorizer) = self.reply_authorizer.get()
+            && !authorizer
+                .authorize_publish(
+                    req.client_id.as_deref().unwrap_or_default(),
+                    req.sender.as_deref(),
+                    &response_topic,
+                )
+                .await
+        {
+            warn!(
+                topic = %req.topic,
+                response_topic,
+                client_id = req.client_id,
+                "admin request refused: the sender may not publish to its response topic"
+            );
+            return;
+        }
 
         let kind = parse_admin_topic(&req.topic).map_or(ReplyKind::Read, |op| ReplyKind::from(&op));
         let response = if req.topic == "$DB/_health" {
@@ -1196,6 +1213,228 @@ mod tests {
                 .unwrap();
             serde_json::from_slice(&reply).unwrap()
         }
+    }
+
+    async fn start_protected_broker(
+        protection: std::sync::Arc<mqdb_agent::topic_protection::TopicProtectionAuthProvider>,
+    ) -> String {
+        let storage = mqtt5::broker::config::StorageConfig {
+            backend: mqtt5::broker::config::StorageBackend::Memory,
+            ..Default::default()
+        };
+        let config = mqtt5::broker::BrokerConfig::default()
+            .with_bind_address(std::net::SocketAddr::from(([127, 0, 0, 1], 0)))
+            .with_storage(storage);
+        let mut broker = mqtt5::broker::MqttBroker::with_config(config)
+            .await
+            .unwrap()
+            .with_auth_provider(protection);
+        let port = broker.local_addr().unwrap().port();
+        let mut ready = broker.ready_receiver();
+        tokio::spawn(async move { broker.run().await });
+        ready.changed().await.unwrap();
+        format!("127.0.0.1:{port}")
+    }
+
+    struct OwnReplyTopicOnly;
+
+    impl mqtt5::broker::auth::AuthProvider for OwnReplyTopicOnly {
+        fn authenticate<'a>(
+            &'a self,
+            _: &'a mqtt5::packet::connect::ConnectPacket,
+            _: std::net::SocketAddr,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = mqtt5::Result<mqtt5::broker::auth::AuthResult>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async move { Ok(mqtt5::broker::auth::AuthResult::success()) })
+        }
+
+        fn authorize_publish<'a>(
+            &'a self,
+            _: &str,
+            user_id: Option<&'a str>,
+            topic: &'a str,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
+            Box::pin(async move {
+                topic == "$DB/_health"
+                    || user_id.is_some_and(|user| {
+                        topic
+                            .strip_prefix("resp/")
+                            .and_then(|rest| rest.split('/').next())
+                            == Some(user)
+                    })
+            })
+        }
+
+        fn authorize_subscribe<'a>(
+            &'a self,
+            _: &str,
+            _: Option<&'a str>,
+            _: &'a str,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
+            Box::pin(async move { true })
+        }
+    }
+
+    fn replying_on(response_topic: &str) -> mqtt5::PublishOptions {
+        mqtt5::PublishOptions {
+            qos: mqtt5::QoS::AtLeastOnce,
+            properties: mqtt5::types::PublishProperties {
+                response_topic: Some(response_topic.to_string()),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    struct ProtectedAdmin {
+        agent: ClusteredAgent,
+        address: String,
+        admin_client: mqtt5::MqttClient,
+        requests: flume::Receiver<AdminRequest>,
+    }
+
+    async fn connected_as(address: &str, client_id: String, user: &str) -> mqtt5::MqttClient {
+        let client = mqtt5::MqttClient::new(client_id.clone());
+        client
+            .connect_with_options(
+                address,
+                mqtt5::types::ConnectOptions::new(client_id).with_credentials(user, "pw"),
+            )
+            .await
+            .unwrap();
+        client
+    }
+
+    async fn topics_answered_for_a_health_request(
+        admin: &ProtectedAdmin,
+        response_topic: &str,
+        user: &str,
+    ) -> Vec<String> {
+        let address = admin.address.as_str();
+        let watcher = connected_as(address, format!("watcher-{user}"), "alice").await;
+        let (seen_tx, seen) = flume::unbounded::<String>();
+        watcher
+            .subscribe(response_topic, move |message| {
+                if seen_tx.send(message.topic.clone()).is_err() {
+                    tracing::debug!("watcher channel is closed");
+                }
+            })
+            .await
+            .unwrap();
+        let requester = connected_as(address, format!("requester-{user}"), user).await;
+        requester
+            .publish_with_options("$DB/_health", b"{}".to_vec(), replying_on(response_topic))
+            .await
+            .unwrap();
+        let request = tokio::time::timeout(Duration::from_secs(5), admin.requests.recv_async())
+            .await
+            .unwrap()
+            .unwrap();
+        admin
+            .agent
+            .handle_admin_request(&admin.admin_client, request)
+            .await;
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        seen.try_iter().collect()
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_admin_reply_is_not_published_where_the_sender_may_not_publish() {
+        let protection = std::sync::Arc::new(
+            mqdb_agent::topic_protection::TopicProtectionAuthProvider::new(
+                std::sync::Arc::new(OwnReplyTopicOnly),
+                std::collections::HashSet::new(),
+            )
+            .with_internal_service_username(Some("svc".to_string())),
+        );
+        let address = start_protected_broker(std::sync::Arc::clone(&protection)).await;
+        let data_dir = tempfile::tempdir().unwrap();
+        let agent = single_node_agent(data_dir.path());
+        assert!(agent.reply_authorizer.set(protection).is_ok());
+        let admin_client = mqtt5::MqttClient::new("mqdb-admin-1");
+        admin_client
+            .connect_with_options(
+                &address,
+                mqtt5::types::ConnectOptions::new("mqdb-admin-1").with_credentials("svc", "pw"),
+            )
+            .await
+            .unwrap();
+        let (tx, requests) = flume::bounded(4);
+        subscribe_admin_topics(&admin_client, &tx).await.unwrap();
+        let admin = ProtectedAdmin {
+            agent,
+            address,
+            admin_client,
+            requests,
+        };
+
+        let refused = topics_answered_for_a_health_request(&admin, "resp/alice/t", "bob").await;
+        let answered = topics_answered_for_a_health_request(&admin, "resp/alice/t", "alice").await;
+
+        assert_eq!(
+            (refused, answered),
+            (Vec::<String>::new(), vec!["resp/alice/t".to_string()])
+        );
+        tokio::task::spawn_blocking(move || drop(admin))
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_broker_a_node_builds_refuses_a_request_replying_where_the_sender_may_not_publish()
+    {
+        let data_dir = tempfile::tempdir().unwrap();
+        let config = ClusterConfig::new(1, data_dir.path().to_path_buf(), vec![])
+            .with_bind_address(std::net::SocketAddr::from(([127, 0, 0, 1], 0)));
+        let agent = ClusteredAgent::new(config).unwrap();
+        {
+            let mut ctrl = agent.controller.write().await;
+            for partition in crate::cluster::PartitionId::all() {
+                ctrl.become_primary(partition, crate::cluster::Epoch::new(1));
+            }
+        }
+        let (broker_config, auth) = agent
+            .configure_broker_with_event_handler(&[], false)
+            .await
+            .unwrap();
+        let (mut broker, _) = agent
+            .build_broker(
+                broker_config,
+                auth.needs_composite,
+                auth.service_username.as_ref(),
+                auth.service_password.as_ref(),
+                &auth.admin_users,
+            )
+            .await
+            .unwrap();
+        let address = format!("127.0.0.1:{}", broker.local_addr().unwrap().port());
+        let mut ready = broker.ready_receiver();
+        tokio::spawn(async move { broker.run().await });
+        ready.changed().await.unwrap();
+
+        let client = mqtt5::MqttClient::new("client-1");
+        client.connect(&address).await.unwrap();
+        for (id, response_topic) in [("x1", "$DB/_presence/bob"), ("x2", "resp/t")] {
+            let record = serde_json::to_vec(&serde_json::json!({"id": id})).unwrap();
+            client
+                .publish_with_options("$DB/item/create", record, replying_on(response_topic))
+                .await
+                .unwrap();
+        }
+
+        let created = {
+            let ctrl = agent.controller.read().await;
+            ["x1", "x2"].map(|id| ctrl.db_get("item", id).is_some())
+        };
+        assert_eq!(created, [false, true]);
+        tokio::task::spawn_blocking(move || drop(agent))
+            .await
+            .unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

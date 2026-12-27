@@ -283,6 +283,7 @@ impl ClusteredAgent {
             presence: config.presence,
             retained_echoes: Arc::new(RetainedEchoes::new()),
             broker_view: Arc::new(std::sync::OnceLock::new()),
+            reply_authorizer: Arc::new(std::sync::OnceLock::new()),
             max_retained_message_size: config.max_retained_message_size,
             auth_providers: None,
             vault_key_store,
