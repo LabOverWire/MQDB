@@ -10,6 +10,7 @@ use mqdb_core::query::{
     index_field_prefix, index_key_ids, index_value_in_range, nests_under, upper_bound_ranges,
 };
 use mqdb_core::{Filter, FilterOp};
+use std::collections::HashSet;
 
 const MAX_FILTERS: usize = mqdb_core::types::MAX_FILTERS;
 const MAX_SORT_FIELDS: usize = mqdb_core::types::MAX_SORT_FIELDS;
@@ -623,6 +624,7 @@ impl WasmDatabase {
         let field_prefix = index_field_prefix(WASM_INDEX_PREFIX, entity, &plan.field);
         let verify_each = self.has_nested_index(entity, &plan.field)?;
         let mut records = Vec::with_capacity(index_entries.len());
+        let mut admitted = HashSet::new();
         for candidate in index_candidates(&index_entries, &field_prefix, None, verify_each)
             .into_iter()
             .filter(|candidate| plan.admits_key(candidate, &field_prefix))
@@ -630,6 +632,7 @@ impl WasmDatabase {
             let data = self.storage.get(&candidate.data_key(entity)).await?;
             if let Some(record) = candidate.record(entity, &plan.field, data)?
                 && plan.admits_record(&record)
+                && admitted.insert(candidate.id().to_owned())
             {
                 records.push(record);
             }
@@ -651,6 +654,7 @@ impl WasmDatabase {
         let field_prefix = index_field_prefix(WASM_INDEX_PREFIX, entity, &plan.field);
         let verify_each = self.has_nested_index(entity, &plan.field)?;
         let mut records = Vec::with_capacity(index_entries.len());
+        let mut admitted = HashSet::new();
         for candidate in index_candidates(&index_entries, &field_prefix, None, verify_each)
             .into_iter()
             .filter(|candidate| plan.admits_key(candidate, &field_prefix))
@@ -658,6 +662,7 @@ impl WasmDatabase {
             let data = self.storage.get_sync(&candidate.data_key(entity))?;
             if let Some(record) = candidate.record(entity, &plan.field, data)?
                 && plan.admits_record(&record)
+                && admitted.insert(candidate.id().to_owned())
             {
                 records.push(record);
             }
@@ -1203,5 +1208,18 @@ mod numeric_range_index_tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_record_with_a_legacy_and_a_current_key_is_returned_once() {
+        let records = [
+            json!({ "id": "r0", "tag": 7 }),
+            json!({ "id": "r1", "tag": 2 }),
+        ];
+        let db = tagged(&[json!(7), json!(2)]);
+        store_legacy(&db, &["tag".to_string()], &records);
+        let (indexed, scanned) = indexed_and_scanned(&db, &[("gt", &json!(0))]);
+        assert_eq!(indexed, vec!["r0", "r1"]);
+        assert_eq!(indexed, scanned);
     }
 }

@@ -10,7 +10,7 @@ use crate::query::{
 };
 use crate::storage::{BatchWriter, Storage};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct IndexDefinition {
@@ -357,18 +357,19 @@ impl IndexManager {
         items: &[(Vec<u8>, Vec<u8>)],
     ) -> Result<Vec<String>> {
         let mut ids = Vec::new();
+        let mut seen = HashSet::new();
         for (key, _) in items {
-            let candidates = match decode(key) {
-                Some(IndexKeyIds::Exact(id)) if !verify_each => {
-                    ids.push(id);
-                    continue;
-                }
-                Some(IndexKeyIds::Exact(id)) => vec![id],
-                Some(IndexKeyIds::Ambiguous(candidates)) => candidates,
+            let (candidates, verify) = match decode(key) {
+                Some(IndexKeyIds::Exact(id)) => (vec![id], verify_each),
+                Some(IndexKeyIds::Ambiguous(candidates)) => (candidates, true),
                 None => continue,
             };
             for id in candidates {
-                if Self::record_holds_key(storage, entity, field, &id, key)? {
+                if seen.contains(&id) {
+                    continue;
+                }
+                if !verify || Self::record_holds_key(storage, entity, field, &id, key)? {
+                    seen.insert(id.clone());
                     ids.push(id);
                 }
             }

@@ -266,25 +266,13 @@ impl WasmDatabase {
             return Ok(());
         }
         let prefix = format!("{}/", keys::WASM_INDEX_PREFIX);
-        let mut after: Option<Vec<u8>> = None;
-        loop {
-            let page = self
-                .storage
-                .prefix_scan_keys_page(
-                    prefix.as_bytes(),
-                    keys::INDEX_KEY_MIGRATION_PAGE,
-                    after.as_deref(),
-                )
-                .await?;
-            let Some(last) = page.last() else {
-                break;
-            };
-            let next = last.clone();
+        let index_keys = self.storage.prefix_scan_keys(prefix.as_bytes()).await?;
+        for page in index_keys.chunks(keys::INDEX_KEY_MIGRATION_PAGE) {
             let mut batch = self.storage.batch();
             for key in page {
                 let mut current = false;
                 let mut rewrites = Vec::new();
-                for (entity, id) in migration::record_candidates(&key) {
+                for (entity, id) in migration::record_candidates(key) {
                     let data_key = keys::encode_data_key(&entity, &id);
                     let Some(data) = self.storage.get(&data_key).await? else {
                         continue;
@@ -292,7 +280,7 @@ impl WasmDatabase {
                     let Ok(record) = serde_json::from_slice::<serde_json::Value>(&data) else {
                         continue;
                     };
-                    let reading = migration::read_key(&key, &entity, &id, &record);
+                    let reading = migration::read_key(key, &entity, &id, &record);
                     current |= reading.current;
                     rewrites.extend(reading.rewrites);
                 }
@@ -300,14 +288,13 @@ impl WasmDatabase {
                     continue;
                 }
                 if !current {
-                    batch.remove(key);
+                    batch.remove(key.clone());
                 }
                 for rewritten in rewrites {
                     batch.insert(rewritten, Vec::new());
                 }
             }
             batch.commit().await?;
-            after = Some(next);
         }
         self.storage
             .insert(&marker, &keys::encode_index_key_format())

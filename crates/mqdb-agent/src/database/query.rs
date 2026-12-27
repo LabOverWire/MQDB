@@ -1170,4 +1170,50 @@ mod numeric_index_migration_tests {
             vec!["r0", "r2"]
         );
     }
+
+    #[tokio::test]
+    async fn legacy_keys_of_an_index_never_persisted_return_each_record_once() {
+        let tmp = TempDir::new().unwrap();
+        {
+            let db = Database::open_without_background_tasks(tmp.path())
+                .await
+                .unwrap();
+            for (id, tag) in [("r0", json!(7)), ("r1", json!(2))] {
+                db.create(
+                    "items".into(),
+                    json!({ "id": id, "tag": tag }),
+                    None,
+                    None,
+                    None,
+                    &ScopeConfig::default(),
+                )
+                .await
+                .unwrap();
+            }
+            let mut batch = db.storage.batch();
+            for (id, tag) in [("r0", json!(7)), ("r1", json!(2))] {
+                batch.insert(
+                    keys::encode_index_key(
+                        "items",
+                        "tag",
+                        &keys::encode_value_exact(&tag).unwrap(),
+                        id,
+                    ),
+                    Vec::new(),
+                );
+            }
+            batch.remove(keys::encode_meta_key(keys::INDEX_KEY_FORMAT_NAME));
+            batch.commit().unwrap();
+        }
+        let db = Database::open_without_background_tasks(tmp.path())
+            .await
+            .unwrap();
+        db.add_index("items".into(), vec!["tag".into()])
+            .await
+            .unwrap();
+        assert_eq!(
+            ids(&db, vec![Filter::new("tag".into(), FilterOp::Gt, json!(0))]).await,
+            vec!["r0", "r1"]
+        );
+    }
 }

@@ -133,22 +133,11 @@ impl StorageKind {
         }
     }
 
-    pub(crate) async fn prefix_scan_keys_page(
-        &self,
-        prefix: &[u8],
-        limit: usize,
-        after: Option<&[u8]>,
-    ) -> Result<Vec<Vec<u8>>, JsValue> {
-        let page = match &self.backend {
-            BackendKind::Memory(s) => s
-                .prefix_scan_batch(prefix, limit, after)
-                .map_err(err_to_js)?,
-            BackendKind::IndexedDb(s) => s
-                .prefix_scan_batch(prefix, limit, after)
-                .await
-                .map_err(err_to_js)?,
-        };
-        Ok(page.into_iter().map(|(key, _)| key).collect())
+    pub(crate) async fn prefix_scan_keys(&self, prefix: &[u8]) -> Result<Vec<Vec<u8>>, JsValue> {
+        match &self.backend {
+            BackendKind::Memory(s) => s.prefix_scan_keys(prefix).map_err(err_to_js),
+            BackendKind::IndexedDb(s) => s.prefix_scan_keys(prefix).await.map_err(err_to_js),
+        }
     }
 
     pub(crate) fn get_sync(&self, key: &[u8]) -> Result<Option<Vec<u8>>, JsValue> {
