@@ -1117,4 +1117,51 @@ mod tests {
             .await
             .expect("the value of a reaped record must be free to claim");
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_ttl_reap_queued_behind_a_unique_add_leaves_the_reaped_value_free() {
+        let db = Arc::new(open_memory_db(Arc::new(MemoryBackend::new())).await);
+        create_item(&db, "r1", json!({"code": "dup", "ttl_secs": 1}))
+            .await
+            .unwrap();
+        let after_expiry = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 100;
+
+        let held = db.constraint_manager.write().await;
+        let adder = {
+            let db = Arc::clone(&db);
+            tokio::spawn(async move {
+                db.add_unique_constraint("items".to_string(), vec!["code".to_string()])
+                    .await
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        let reaper = {
+            let db = Arc::clone(&db);
+            tokio::spawn(async move { db.ttl_cleanup_pass_for_test(after_expiry).await })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        drop(held);
+
+        let added = tokio::time::timeout(std::time::Duration::from_secs(5), adder)
+            .await
+            .expect("adder hung")
+            .unwrap();
+        let reaped = tokio::time::timeout(std::time::Duration::from_secs(5), reaper)
+            .await
+            .expect("reaper hung")
+            .unwrap();
+        added.unwrap();
+        assert_eq!(reaped, 1);
+        assert_eq!(db.entity_record_count("items"), 0);
+
+        let created = create_item(&db, "r2", json!({"code": "dup"})).await;
+        assert!(
+            created.is_ok(),
+            "the value of a reaped record must be free to claim, got {created:?}"
+        );
+    }
 }

@@ -261,12 +261,12 @@ impl TtlSweepCtx {
         batch.expect_value(key.to_vec(), value.to_vec());
         batch.remove(key.to_vec());
 
+        let constraint_mgr = self.constraint_manager.read().await;
         {
             let index_mgr = self.index_manager.read().await;
             index_mgr.remove_indexes(&mut batch, entity);
         }
 
-        let constraint_mgr = self.constraint_manager.read().await;
         if let Err(e) = constraint_mgr.release_unique_guards(entity, &mut batch) {
             tracing::warn!(
                 entity = %entity.name,
