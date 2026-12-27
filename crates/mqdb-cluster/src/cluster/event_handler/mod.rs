@@ -39,7 +39,10 @@ pub struct ClusterEventHandler<T: ClusterTransport + 'static> {
     share_rotation: Arc<Mutex<HashMap<ShareKey, usize>>>,
     broker_view: Arc<OnceLock<BrokerView>>,
     wills: will::LocalWills,
+    reply_authorizer: ReplyAuthorizer,
 }
+
+pub type ReplyAuthorizer = Arc<OnceLock<Arc<dyn mqtt5::broker::auth::AuthProvider>>>;
 
 impl<T: ClusterTransport + 'static> ClusterEventHandler<T> {
     pub fn new(node_id: NodeId, controller: Arc<RwLock<NodeController<T>>>) -> Self {
@@ -55,6 +58,7 @@ impl<T: ClusterTransport + 'static> ClusterEventHandler<T> {
             share_rotation: Arc::new(Mutex::new(HashMap::new())),
             broker_view: Arc::new(OnceLock::new()),
             wills: will::LocalWills::default(),
+            reply_authorizer: Arc::new(OnceLock::new()),
         }
     }
 
@@ -89,6 +93,12 @@ impl<T: ClusterTransport + 'static> ClusterEventHandler<T> {
     #[must_use]
     pub(crate) fn with_broker_view(mut self, broker_view: Arc<OnceLock<BrokerView>>) -> Self {
         self.broker_view = broker_view;
+        self
+    }
+
+    #[must_use]
+    pub fn with_reply_authorizer(mut self, authorizer: ReplyAuthorizer) -> Self {
+        self.reply_authorizer = authorizer;
         self
     }
 

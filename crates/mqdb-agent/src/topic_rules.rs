@@ -24,6 +24,10 @@ pub const PROTECTED_TOPICS: &[TopicRule] = &[
         tier: ProtectionTier::BlockAll,
     },
     TopicRule {
+        pattern: "$DB/_reply/#",
+        tier: ProtectionTier::BlockAll,
+    },
+    TopicRule {
         pattern: "$DB/_idx/#",
         tier: ProtectionTier::BlockAll,
     },

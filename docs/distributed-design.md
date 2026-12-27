@@ -398,7 +398,7 @@ Seven topic namespaces structure MQDB communication:
 | `_mqdb/repl/` | Partition replication | 1 |
 | `_mqdb/forward/` | Message forwarding to subscribers | 1 |
 | `_mqdb/scatter/` | Distributed query scatter responses | 1 |
-| `_mqdb/http_resp/` | HTTP handler request-response (local) | 1 |
+| `$DB/_reply/` | Internal request-response replies for the HTTP API and vault (local, clients blocked) | 1 |
 | `$DB/` | Database operations | 2 |
 | `$SYS/` | Admin operations (rebalance, status; AdminRequired for `$SYS/mqdb/cluster/#`) | 1 |
 
@@ -412,7 +412,8 @@ Seven topic namespaces structure MQDB communication:
 | `_mqdb/repl/p{partition}/seq{sequence}` | Replication write for partition at sequence |
 | `_mqdb/forward/{partition}` | Forward publish to clients on partition's node |
 | `_mqdb/scatter/{node_id}/{request_id}` | Distributed query scatter response to originator |
-| `_mqdb/http_resp/{uuid}` | HTTP handler MQTT request-response callback |
+| `$DB/_reply/http/{uuid}` | HTTP handler MQTT request-response callback |
+| `$DB/_reply/vault/{id}` | Vault helper MQTT request-response callback |
 
 **$DB/ topic patterns** - Two modes exist:
 
@@ -462,7 +463,8 @@ Seven topic namespaces structure MQDB communication:
 | `$DB/_admin/restore` | Not supported in cluster mode (returns an error) |
 | `$DB/_admin/consumer-groups` | List consumer groups |
 | `$DB/_admin/consumer-groups/{name}` | Get consumer group |
-| `_mqdb/http_resp/{uuid}` | HTTP handler response routing |
+| `$DB/_reply/http/{uuid}` | HTTP handler response routing |
+| `$DB/_reply/vault/{id}` | Vault helper response routing |
 
 ### A6.3 QUIC as Preferred Transport
 

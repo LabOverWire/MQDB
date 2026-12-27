@@ -453,9 +453,9 @@ async fn publish_unique_constraint(state: &ServerState, entity: &str, field: &st
     let payload_bytes = serde_json::to_vec(&payload).unwrap_or_default();
     let topic = format!("$DB/_admin/constraint/{entity}/add");
     let response_topic = format!(
-        "_mqdb/http_resp/constraint_{}_{}",
-        entity,
-        std::process::id()
+        "{}http/{}",
+        mqdb_core::protocol::INTERNAL_REPLY_PREFIX,
+        super::challenge_utils::uuid_v4()
     );
 
     let (tx, rx) = tokio::sync::oneshot::channel::<Vec<u8>>();

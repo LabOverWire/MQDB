@@ -77,14 +77,22 @@ pub async fn list_entities_db(
         .await
 }
 
-fn resp_topic() -> String {
+fn resp_topic() -> Option<String> {
     let rng = SystemRandom::new();
-    let mut bytes = [0u8; 16];
-    rng.fill(&mut bytes).expect("system RNG");
-    format!(
-        "_mqdb/vault_resp/{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-        bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7]
-    )
+    let mut bytes = [0u8; 8];
+    rng.fill(&mut bytes).ok()?;
+    Some(format!(
+        "{}vault/{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        mqdb_core::protocol::INTERNAL_REPLY_PREFIX,
+        bytes[0],
+        bytes[1],
+        bytes[2],
+        bytes[3],
+        bytes[4],
+        bytes[5],
+        bytes[6],
+        bytes[7]
+    ))
 }
 
 async fn mqtt_rr(
@@ -93,7 +101,7 @@ async fn mqtt_rr(
     payload: Vec<u8>,
     timeout: std::time::Duration,
 ) -> Option<Vec<u8>> {
-    let response_topic = resp_topic();
+    let response_topic = resp_topic()?;
     let (tx, rx) = tokio::sync::oneshot::channel();
     let tx = Arc::new(tokio::sync::Mutex::new(Some(tx)));
     if client
