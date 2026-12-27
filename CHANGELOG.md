@@ -4,6 +4,12 @@ All notable changes to this project will be documented in this file.
 
 Each entry lists the date and the crate versions that were released.
 
+## [Unreleased]
+
+### Fixed
+
+- In agent mode, a unique constraint added while creates, updates, deletes or TTL expiry run on the entity sees every one of those writes (#393). The add could answer ok while duplicate values were stored, leave a record created or updated during the add without a claim on its value, or keep a claim for a record deleted during the add, which refused that value from then on. The add now waits for writes already checked against the old constraints to land, and writes wait for the add to finish.
+
 ## 2026-12-21 — mqdb-cluster 0.10.0, mqdb-cli 0.8.72
 
 ### Upgrading from v0.8.71

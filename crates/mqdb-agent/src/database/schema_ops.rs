@@ -7,6 +7,7 @@ use mqdb_core::error::Result;
 use mqdb_core::keys;
 use mqdb_core::relationship::Relationship;
 use mqdb_core::schema::Schema;
+use std::collections::HashSet;
 
 impl Database {
     /// # Errors
@@ -132,21 +133,13 @@ impl Database {
         manager.get_constraints(entity).to_vec()
     }
 
-    async fn refuse_existing_constraint(
-        &self,
-        constraint: &mqdb_core::constraint::Constraint,
-    ) -> Result<()> {
-        let manager = self.constraint_manager.read().await;
-        refuse_conflicting(&manager, constraint)
-    }
-
     async fn commit_new_constraint(
         &self,
-        mut batch: mqdb_core::BatchWriter,
         constraint: mqdb_core::constraint::Constraint,
     ) -> Result<()> {
         let mut manager = self.constraint_manager.write().await;
         refuse_conflicting(&manager, &constraint)?;
+        let mut batch = self.storage.batch();
         manager.persist_constraint(&mut batch, &constraint)?;
         batch.commit()?;
         manager.add_constraint(constraint);
@@ -159,7 +152,6 @@ impl Database {
     pub async fn add_unique_constraint(&self, entity: String, fields: Vec<String>) -> Result<()> {
         use mqdb_core::constraint::{Constraint, UniqueConstraint};
         use mqdb_core::error::Error;
-        use std::collections::HashSet;
 
         if fields.is_empty() || fields.iter().any(String::is_empty) {
             return Err(Error::Validation(
@@ -168,17 +160,28 @@ impl Database {
         }
         let unique = UniqueConstraint::new(entity.clone(), fields.clone());
         let constraint = Constraint::Unique(unique.clone());
-        self.refuse_existing_constraint(&constraint).await?;
 
-        self.add_index(entity.clone(), fields).await?;
-
+        let mut manager = self.constraint_manager.write().await;
+        refuse_conflicting(&manager, &constraint)?;
+        self.add_index(entity, fields).await?;
         let mut batch = self.storage.batch();
+        self.stage_existing_unique_guards(&unique, &mut batch)?;
+        manager.persist_constraint(&mut batch, &constraint)?;
+        batch.commit()?;
+        manager.add_constraint(constraint);
+        Ok(())
+    }
 
-        let prefix = keys::encode_data_key(&entity, "");
+    fn stage_existing_unique_guards(
+        &self,
+        unique: &mqdb_core::constraint::UniqueConstraint,
+        batch: &mut mqdb_core::BatchWriter,
+    ) -> Result<()> {
+        let prefix = keys::encode_data_key(&unique.entity, "");
         let mut seen: HashSet<Vec<u8>> = HashSet::new();
         for (key, value) in self.storage.prefix_scan(&prefix)? {
             let (_, id) = keys::decode_data_key(&key)?;
-            let record = Entity::deserialize(entity.clone(), id, &value)?;
+            let record = Entity::deserialize(unique.entity.clone(), id, &value)?;
             if let Some(values) = unique.encoded_values(&record)? {
                 let guard = unique.guard_key_for(&values);
                 if !seen.insert(guard.clone()) {
@@ -187,8 +190,7 @@ impl Database {
                 batch.insert(guard, record.id.as_bytes().to_vec());
             }
         }
-
-        self.commit_new_constraint(batch, constraint).await
+        Ok(())
     }
 
     /// # Errors
@@ -203,8 +205,7 @@ impl Database {
 
         let constraint = Constraint::NotNull(NotNullConstraint::new(entity, field));
 
-        self.commit_new_constraint(self.storage.batch(), constraint)
-            .await
+        self.commit_new_constraint(constraint).await
     }
 
     /// # Errors
@@ -259,8 +260,7 @@ impl Database {
             on_delete,
         ));
 
-        self.commit_new_constraint(self.storage.batch(), constraint)
-            .await
+        self.commit_new_constraint(constraint).await
     }
 }
 
@@ -318,13 +318,22 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Mutex, mpsc};
 
-    struct FailingBackend {
-        inner: MemoryBackend,
-        fail_commit: Arc<AtomicBool>,
+    struct CommitPause {
+        entered: mpsc::Sender<()>,
+        release: mpsc::Receiver<()>,
     }
 
-    impl StorageBackend for FailingBackend {
+    type PauseSlot = Arc<Mutex<Option<CommitPause>>>;
+
+    struct ControlledBackend {
+        inner: MemoryBackend,
+        fail_commit: Arc<AtomicBool>,
+        pause_next_commit: PauseSlot,
+    }
+
+    impl StorageBackend for ControlledBackend {
         fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
             self.inner.get(key)
         }
@@ -355,9 +364,10 @@ mod tests {
             self.inner.range_scan(start, end)
         }
         fn batch(&self) -> Box<dyn BatchOperations> {
-            Box::new(FailingBatch {
+            Box::new(ControlledBatch {
                 inner: self.inner.batch(),
                 fail_commit: Arc::clone(&self.fail_commit),
+                pause_next_commit: Arc::clone(&self.pause_next_commit),
             })
         }
         fn flush(&self) -> Result<()> {
@@ -365,12 +375,13 @@ mod tests {
         }
     }
 
-    struct FailingBatch {
+    struct ControlledBatch {
         inner: Box<dyn BatchOperations>,
         fail_commit: Arc<AtomicBool>,
+        pause_next_commit: PauseSlot,
     }
 
-    impl BatchOperations for FailingBatch {
+    impl BatchOperations for ControlledBatch {
         fn insert(&mut self, key: Vec<u8>, value: Vec<u8>) {
             self.inner.insert(key, value);
         }
@@ -384,6 +395,11 @@ mod tests {
             self.inner.expect_absent(key);
         }
         fn commit(self: Box<Self>) -> Result<()> {
+            let pause = self.pause_next_commit.lock().unwrap().take();
+            if let Some(pause) = pause {
+                pause.entered.send(()).unwrap();
+                pause.release.recv().unwrap();
+            }
             if self.fail_commit.load(Ordering::SeqCst) {
                 return Err(Error::Internal("injected commit failure".to_string()));
             }
@@ -394,9 +410,10 @@ mod tests {
     #[tokio::test]
     async fn add_index_commit_failure_leaves_registry_consistent() {
         let fail = Arc::new(AtomicBool::new(false));
-        let backend = Arc::new(FailingBackend {
+        let backend = Arc::new(ControlledBackend {
             inner: MemoryBackend::new(),
             fail_commit: Arc::clone(&fail),
+            pause_next_commit: PauseSlot::default(),
         });
         let config = DatabaseConfig::new(PathBuf::from("mem")).without_background_tasks();
         let db = Database::open_with_backend(backend, config).await.unwrap();
@@ -462,9 +479,10 @@ mod tests {
         use mqdb_core::index::IndexManager;
 
         let fail = Arc::new(AtomicBool::new(false));
-        let backend = Arc::new(FailingBackend {
+        let backend = Arc::new(ControlledBackend {
             inner: MemoryBackend::new(),
             fail_commit: Arc::clone(&fail),
+            pause_next_commit: PauseSlot::default(),
         });
         let config = DatabaseConfig::new(PathBuf::from("mem")).without_background_tasks();
         let db = Database::open_with_backend(backend, config).await.unwrap();
@@ -888,5 +906,215 @@ mod tests {
                 vec!["a_b".to_string()],
             ]
         );
+    }
+
+    async fn open_pausable_db() -> (Arc<Database>, PauseSlot) {
+        let pause_next_commit = PauseSlot::default();
+        let backend = Arc::new(ControlledBackend {
+            inner: MemoryBackend::new(),
+            fail_commit: Arc::new(AtomicBool::new(false)),
+            pause_next_commit: Arc::clone(&pause_next_commit),
+        });
+        let config = DatabaseConfig::new(PathBuf::from("mem")).without_background_tasks();
+        let db = Database::open_with_backend(backend, config).await.unwrap();
+        (Arc::new(db), pause_next_commit)
+    }
+
+    async fn create_item(db: &Database, id: &str, data: serde_json::Value) -> Result<()> {
+        let mut record = data;
+        record["id"] = json!(id);
+        db.create(
+            "items".to_string(),
+            record,
+            None,
+            None,
+            None,
+            &ScopeConfig::default(),
+        )
+        .await
+        .map(drop)
+    }
+
+    async fn add_unique_code_while_a_write_commits<T: Send + 'static>(
+        db: &Arc<Database>,
+        pause_next_commit: &PauseSlot,
+        write: impl std::future::Future<Output = T> + Send + 'static,
+    ) -> (Result<()>, T) {
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        *pause_next_commit.lock().unwrap() = Some(CommitPause {
+            entered: entered_tx,
+            release: release_rx,
+        });
+        let writer = tokio::spawn(write);
+        tokio::task::spawn_blocking(move || entered_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+
+        let adder = {
+            let db = Arc::clone(db);
+            tokio::spawn(async move {
+                db.add_unique_constraint("items".to_string(), vec!["code".to_string()])
+                    .await
+            })
+        };
+        while !adder.is_finished() && db.constraint_manager.try_read().is_ok() {
+            tokio::task::yield_now().await;
+        }
+        release_tx.send(()).unwrap();
+
+        let written = writer.await.unwrap();
+        (adder.await.unwrap(), written)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn a_unique_constraint_added_during_creates_never_holds_over_duplicates() {
+        use tokio::sync::Barrier;
+
+        const ROUNDS: usize = 60;
+        const CREATES: usize = 4;
+
+        let db = Arc::new(open_memory_db(Arc::new(MemoryBackend::new())).await);
+        let mut violations = Vec::new();
+        for round in 0..ROUNDS {
+            let entity = format!("items{round}");
+            let barrier = Arc::new(Barrier::new(CREATES + 1));
+            let adder = {
+                let (db, barrier, entity) = (Arc::clone(&db), Arc::clone(&barrier), entity.clone());
+                tokio::spawn(async move {
+                    barrier.wait().await;
+                    db.add_unique_constraint(entity, vec!["code".to_string()])
+                        .await
+                        .is_ok()
+                })
+            };
+            let creators: Vec<_> = (0..CREATES)
+                .map(|creator| {
+                    let (db, barrier, entity) =
+                        (Arc::clone(&db), Arc::clone(&barrier), entity.clone());
+                    tokio::spawn(async move {
+                        barrier.wait().await;
+                        for _ in 0..(creator * (round % 5)) {
+                            tokio::task::yield_now().await;
+                        }
+                        db.create(
+                            entity,
+                            json!({"id": format!("r{creator}"), "code": "dup"}),
+                            None,
+                            None,
+                            None,
+                            &ScopeConfig::default(),
+                        )
+                        .await
+                        .is_ok()
+                    })
+                })
+                .collect();
+            let added = adder.await.unwrap();
+            for creator in creators {
+                creator.await.unwrap();
+            }
+            let stored = db.entity_record_count(&entity);
+            if added && !db.list_constraints(&entity).await.is_empty() && stored > 1 {
+                violations.push((round, stored));
+            }
+        }
+        assert_eq!(
+            violations,
+            Vec::<(usize, usize)>::new(),
+            "rounds (round, stored records) where a unique constraint was added over duplicate values"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_unique_constraint_added_during_an_update_sees_the_updated_value() {
+        let (db, pause) = open_pausable_db().await;
+        create_item(&db, "r1", json!({"code": "a"})).await.unwrap();
+        create_item(&db, "r2", json!({"code": "dup"}))
+            .await
+            .unwrap();
+
+        let racing = Arc::clone(&db);
+        let (added, updated) = add_unique_code_while_a_write_commits(&db, &pause, async move {
+            let scope = ScopeConfig::default();
+            let caller = super::super::CallerContext {
+                sender: None,
+                client_id: None,
+                scope_config: &scope,
+            };
+            racing
+                .update(
+                    "items".to_string(),
+                    "r1".to_string(),
+                    json!({"code": "dup"}),
+                    None,
+                    &caller,
+                )
+                .await
+                .map(drop)
+        })
+        .await;
+        updated.unwrap();
+
+        assert!(
+            matches!(added, Err(Error::UniqueViolation { .. })),
+            "the add must see both records holding the same value, got {added:?}"
+        );
+        assert!(db.list_constraints("items").await.is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_unique_constraint_added_during_a_delete_leaves_the_deleted_value_free() {
+        let (db, pause) = open_pausable_db().await;
+        create_item(&db, "r1", json!({"code": "dup"}))
+            .await
+            .unwrap();
+
+        let racing = Arc::clone(&db);
+        let (added, deleted) = add_unique_code_while_a_write_commits(&db, &pause, async move {
+            racing
+                .delete(
+                    "items".to_string(),
+                    "r1".to_string(),
+                    None,
+                    None,
+                    &ScopeConfig::default(),
+                    &mqdb_core::types::OwnershipConfig::default(),
+                )
+                .await
+        })
+        .await;
+        deleted.unwrap();
+        added.unwrap();
+
+        create_item(&db, "r2", json!({"code": "dup"}))
+            .await
+            .expect("the value of a deleted record must be free to claim");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_unique_constraint_added_during_a_ttl_reap_leaves_the_reaped_value_free() {
+        let (db, pause) = open_pausable_db().await;
+        create_item(&db, "r1", json!({"code": "dup", "ttl_secs": 1}))
+            .await
+            .unwrap();
+        let after_expiry = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+            + 100;
+
+        let racing = Arc::clone(&db);
+        let (added, reaped) = add_unique_code_while_a_write_commits(&db, &pause, async move {
+            racing.ttl_cleanup_pass_for_test(after_expiry).await
+        })
+        .await;
+        assert_eq!(reaped, 1);
+        added.unwrap();
+
+        create_item(&db, "r2", json!({"code": "dup"}))
+            .await
+            .expect("the value of a reaped record must be free to claim");
     }
 }

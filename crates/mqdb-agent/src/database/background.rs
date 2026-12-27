@@ -266,17 +266,15 @@ impl TtlSweepCtx {
             index_mgr.remove_indexes(&mut batch, entity);
         }
 
-        {
-            let constraint_mgr = self.constraint_manager.read().await;
-            if let Err(e) = constraint_mgr.release_unique_guards(entity, &mut batch) {
-                tracing::warn!(
-                    entity = %entity.name,
-                    id = %entity.id,
-                    err = %e,
-                    "TTL cleanup: release_unique_guards failed, skipping"
-                );
-                return false;
-            }
+        let constraint_mgr = self.constraint_manager.read().await;
+        if let Err(e) = constraint_mgr.release_unique_guards(entity, &mut batch) {
+            tracing::warn!(
+                entity = %entity.name,
+                id = %entity.id,
+                err = %e,
+                "TTL cleanup: release_unique_guards failed, skipping"
+            );
+            return false;
         }
 
         let event =
@@ -284,7 +282,9 @@ impl TtlSweepCtx {
         self.outbox
             .enqueue_events(&mut batch, &operation_id, std::slice::from_ref(&event));
 
-        match batch.commit() {
+        let committed = batch.commit();
+        drop(constraint_mgr);
+        match committed {
             Ok(()) => {
                 let _ = self.dispatcher.dispatch(event).await;
                 if let Err(e) = self.outbox.mark_delivered(&operation_id) {
