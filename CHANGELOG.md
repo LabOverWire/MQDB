@@ -4,6 +4,20 @@ All notable changes to this project will be documented in this file.
 
 Each entry lists the date and the crate versions that were released.
 
+## [Unreleased]
+
+### Upgrading from v0.8.72
+
+- The first open of an agent database, or of a persistent mqdb-wasm database, rewrites the index entries of numeric values into the new numeric index encoding (#484), then stores the index key format version (`meta/index_key_format`, now `1`) so the rewrite runs once and a later format change can add its own step. mqdb-wasm rewrites every index entry whose record it finds, so indexes and unique constraints registered after open with `addIndex` or `addUniqueConstraint` are covered too. This is one-way: an older version opening the database afterwards misses those records in indexed range and equality filters on numbers, and in mqdb-wasm unique checks on numbers. Entries an older version writes after the upgrade are not rewritten when this version opens the database again, so those records are missed the same way. Unique guard keys do not change. Cluster nodes do not use these index entries and are unaffected.
+
+### Fixed
+
+- An indexed range filter on a numeric field returns integers and floats alike, in agent mode and mqdb-wasm (#484). Integer bounds missed floats such as `0.5` and float bounds missed integers, since the index stored the two kinds in different encodings; mqdb-wasm could also return a value the bounds exclude. Index keys now hold every number in one encoding ordered as filters compare numbers.
+
+### Breaking changes
+
+- `mqdb-core` (#484): `keys::encode_value_for_index` encodes every number as its 64-bit float, with `-0` as `0`, so integers above 2^53 that round to the same float share an index value. New `keys::encode_value_exact` (the previous encoding, still used for unique guard keys), `query::build_exact_index_key`, `IndexManager::ids_with_exact_value` and `IndexManager::migrate_numeric_index_keys` (rewrites in pages of `keys::INDEX_KEY_MIGRATION_PAGE` records and stores the format only after the rewrites are synced), and `keys::INDEX_KEY_FORMAT_NAME`, `keys::INDEX_KEY_FORMAT`, `keys::decode_index_key_format` and `keys::encode_index_key_format` for the stored format version.
+
 ## 2026-12-21 — mqdb-cluster 0.10.0, mqdb-cli 0.8.72
 
 ### Upgrading from v0.8.71

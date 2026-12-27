@@ -133,6 +133,13 @@ impl StorageKind {
         }
     }
 
+    pub(crate) async fn prefix_scan_keys(&self, prefix: &[u8]) -> Result<Vec<Vec<u8>>, JsValue> {
+        match &self.backend {
+            BackendKind::Memory(s) => s.prefix_scan_keys(prefix).map_err(err_to_js),
+            BackendKind::IndexedDb(s) => s.prefix_scan_keys(prefix).await.map_err(err_to_js),
+        }
+    }
+
     pub(crate) fn get_sync(&self, key: &[u8]) -> Result<Option<Vec<u8>>, JsValue> {
         if self.crypto.is_some() {
             return Err(JsValue::from_str(
