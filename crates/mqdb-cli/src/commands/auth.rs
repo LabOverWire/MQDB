@@ -51,6 +51,31 @@ fn write_user_lines(path: &Path, lines: &[&str]) -> Result<(), String> {
     std::fs::write(path, contents).map_err(|e| format!("cannot write {}: {e}", path.display()))
 }
 
+fn replace_user_line<'a>(
+    contents: &'a str,
+    line: &'a str,
+    names_the_user: impl Fn(&str) -> bool,
+) -> (Vec<&'a str>, bool) {
+    let mut found = false;
+    let mut lines: Vec<&str> = contents
+        .lines()
+        .filter_map(|existing| {
+            if !names_the_user(existing) {
+                Some(existing)
+            } else if found {
+                None
+            } else {
+                found = true;
+                Some(line)
+            }
+        })
+        .collect();
+    if !found {
+        lines.push(line);
+    }
+    (lines, found)
+}
+
 pub(crate) fn cmd_passwd(
     username: &str,
     batch: Option<String>,
@@ -90,23 +115,8 @@ pub(crate) fn cmd_passwd(
     };
 
     let contents = read_user_file(&path)?;
-    let mut found = false;
-    let mut lines: Vec<&str> = contents
-        .lines()
-        .filter_map(|existing| {
-            if !names_user(existing, username) {
-                Some(existing)
-            } else if found {
-                None
-            } else {
-                found = true;
-                Some(line.as_str())
-            }
-        })
-        .collect();
-    if !found {
-        lines.push(&line);
-    }
+    let (lines, found) =
+        replace_user_line(&contents, &line, |existing| names_user(existing, username));
     write_user_lines(&path, &lines)?;
     eprintln!(
         "{} the user in {}",
@@ -128,7 +138,6 @@ pub(crate) fn cmd_scram(
     use mqtt5::broker::auth_mechanisms::{
         generate_scram_credential_line, generate_scram_credential_line_with_iterations,
     };
-    use std::collections::HashMap;
 
     check_username(username)?;
     if username.contains(',') {
@@ -170,39 +179,16 @@ pub(crate) fn cmd_scram(
         println!("{line}");
         return Ok(());
     };
-    let mut users: HashMap<String, String> = HashMap::new();
-
-    {
-        let contents = read_user_file(&path)?;
-        for file_line in contents.lines() {
-            let trimmed = file_line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                continue;
-            }
-            if let Some(uname) = trimmed.split(':').next() {
-                users.insert(uname.to_string(), trimmed.to_string());
-            }
-        }
-    }
-
-    let action = if users.contains_key(username) {
-        "Updated"
-    } else {
-        "Added"
-    };
-    users.insert(username.to_string(), line);
-
-    let mut sorted_names: Vec<&String> = users.keys().collect();
-    sorted_names.sort();
-    let mut output = String::new();
-    for name in sorted_names {
-        if let Some(l) = users.get(name) {
-            output.push_str(l);
-            output.push('\n');
-        }
-    }
-    std::fs::write(&path, &output).map_err(|e| format!("cannot write {}: {e}", path.display()))?;
-    eprintln!("{action} the user in {}", path.display());
+    let contents = read_user_file(&path)?;
+    let (lines, found) = replace_user_line(&contents, &line, |existing| {
+        names_scram_user(existing, username)
+    });
+    write_user_lines(&path, &lines)?;
+    eprintln!(
+        "{} the user in {}",
+        if found { "Updated" } else { "Added" },
+        path.display()
+    );
 
     Ok(())
 }
@@ -308,6 +294,58 @@ mod tests {
             std::fs::read_to_string(&path)?,
             "alice :s:1:k:k\nbob:s:1:k:k\n"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn scram_add_keeps_every_line_of_other_users() -> Result<(), Box<dyn Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("scram.txt");
+        let others = "# admins\nbob:s:1:k:k\nbob:malformed\n";
+        std::fs::write(&path, others)?;
+        cmd_scram(
+            "alice",
+            Some("pw".into()),
+            false,
+            false,
+            Some(path.clone()),
+            10000,
+        )?;
+        let contents = std::fs::read_to_string(&path)?;
+        assert!(contents.starts_with(others), "{contents}");
+        assert_eq!(
+            contents
+                .lines()
+                .filter(|line| line.starts_with("alice:"))
+                .count(),
+            1
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn scram_update_replaces_the_user_lines_in_place() -> Result<(), Box<dyn Error>> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("scram.txt");
+        std::fs::write(
+            &path,
+            "bob:s:1:k:k\nalice:OLD\ncarol:s:1:k:k\nalice:OLDER\n",
+        )?;
+        cmd_scram(
+            "alice",
+            Some("pw".into()),
+            false,
+            false,
+            Some(path.clone()),
+            10000,
+        )?;
+        let contents = std::fs::read_to_string(&path)?;
+        let names: Vec<&str> = contents
+            .lines()
+            .map(|line| line.split(':').next().unwrap_or(line))
+            .collect();
+        assert_eq!(names, ["bob", "alice", "carol"]);
+        assert!(!contents.contains("OLD"), "{contents}");
         Ok(())
     }
 
