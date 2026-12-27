@@ -69,7 +69,7 @@ impl UniqueConstraint {
             .map(|field| {
                 entity
                     .get_field(field)
-                    .map(keys::encode_value_for_index)
+                    .map(keys::encode_value_exact)
                     .transpose()
             })
             .collect::<Result<Vec<_>>>()?;
@@ -827,9 +827,17 @@ impl ConstraintManager {
             return Ok(());
         };
         let mut holders: Option<Vec<String>> = None;
-        for (field, value) in constraint.fields.iter().zip(&values) {
-            let ids =
-                IndexManager::ids_for_value(storage, &entity.name, field, value, indexed_fields)?;
+        for field in &constraint.fields {
+            let Some(value) = entity.get_field(field) else {
+                return Ok(());
+            };
+            let ids = IndexManager::ids_with_exact_value(
+                storage,
+                &entity.name,
+                field,
+                value,
+                indexed_fields,
+            )?;
             let matching: Vec<String> = match holders {
                 None => ids,
                 Some(previous) => previous.into_iter().filter(|id| ids.contains(id)).collect(),

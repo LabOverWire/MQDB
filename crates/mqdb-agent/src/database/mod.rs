@@ -106,6 +106,7 @@ impl Database {
         let outbox = Arc::new(Outbox::new(Arc::clone(&storage)));
         let mut index_manager = IndexManager::new();
         index_manager.load_indexes(&storage)?;
+        index_manager.migrate_numeric_index_keys(&storage)?;
         let index_manager = Arc::new(RwLock::new(index_manager));
         let relationship_registry = Arc::new(RwLock::new(RelationshipRegistry::new()));
 

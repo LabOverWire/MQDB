@@ -7,6 +7,7 @@ mod crypto;
 mod cursor;
 mod execute;
 mod indexeddb;
+mod migration;
 mod query;
 mod schema;
 mod subscriptions;
@@ -130,6 +131,7 @@ impl WasmDatabase {
         self.load_schemas().await?;
         self.load_constraints().await?;
         self.load_indexes().await?;
+        self.migrate_numeric_index_keys().await?;
         self.load_relationships().await?;
         self.recover_id_counters().await?;
         Ok(())
@@ -252,6 +254,51 @@ impl WasmDatabase {
             inner.indexes.insert(entity.to_string(), index_defs);
         }
         Ok(())
+    }
+
+    async fn migrate_numeric_index_keys(&self) -> Result<(), JsValue> {
+        use mqdb_core::keys;
+        let marker = keys::encode_meta_key(keys::INDEX_KEY_FORMAT_NAME);
+        let stored = self.storage.get(&marker).await?;
+        let format = keys::decode_index_key_format(stored.as_deref())
+            .map_err(|e| JsValue::from_str(&e.to_string()))?;
+        if format >= keys::INDEX_KEY_FORMAT {
+            return Ok(());
+        }
+        let prefix = format!("{}/", keys::WASM_INDEX_PREFIX);
+        let index_keys = self.storage.prefix_scan_keys(prefix.as_bytes()).await?;
+        for page in index_keys.chunks(keys::INDEX_KEY_MIGRATION_PAGE) {
+            let mut batch = self.storage.batch();
+            for key in page {
+                let mut current = false;
+                let mut rewrites = Vec::new();
+                for (entity, id) in migration::record_candidates(key) {
+                    let data_key = keys::encode_data_key(&entity, &id);
+                    let Some(data) = self.storage.get(&data_key).await? else {
+                        continue;
+                    };
+                    let Ok(record) = serde_json::from_slice::<serde_json::Value>(&data) else {
+                        continue;
+                    };
+                    let reading = migration::read_key(key, &entity, &id, &record);
+                    current |= reading.current;
+                    rewrites.extend(reading.rewrites);
+                }
+                if rewrites.is_empty() {
+                    continue;
+                }
+                if !current {
+                    batch.remove(key.clone());
+                }
+                for rewritten in rewrites {
+                    batch.insert(rewritten, Vec::new());
+                }
+            }
+            batch.commit().await?;
+        }
+        self.storage
+            .insert(&marker, &keys::encode_index_key_format())
+            .await
     }
 
     async fn load_relationships(&self) -> Result<(), JsValue> {
