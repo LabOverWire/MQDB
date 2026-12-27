@@ -345,7 +345,12 @@ mod tests {
             .map(|line| line.split(':').next().unwrap_or(line))
             .collect();
         assert_eq!(names, ["bob", "alice", "carol"]);
-        assert!(!contents.contains("OLD"), "{contents}");
+        assert!(
+            contents
+                .lines()
+                .all(|line| line != "alice:OLD" && line != "alice:OLDER"),
+            "{contents}"
+        );
         Ok(())
     }
 

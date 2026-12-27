@@ -14,7 +14,7 @@ Each entry lists the date and the crate versions that were released.
 
 ### Fixed
 
-- **`mqdb passwd` and `mqdb scram` keep the user file intact** (#331). `passwd` refuses to rewrite a file it cannot read instead of replacing it, update and delete find a user written with spaces around the name, `scram --delete` removes only the lines the broker loads as that user, neither leaves a blank line behind, and both name the file when it cannot be read or written. `scram` add and update keep every other line as it was, comments and order included, and replace the user's line in place; they sorted the file, dropped comments and kept only the last line for each name, even a malformed one.
+- **`mqdb passwd` and `mqdb scram` keep the user file intact** (#331). `passwd` refuses to rewrite a file it cannot read instead of replacing it, update and delete find a user written with spaces around the name, `scram --delete` removes only the lines the broker loads as that user, neither leaves a blank line behind, and both name the file when it cannot be read or written. `scram` add and update keep every other non-blank line, comments and order included, and replace the user's line in place, writing LF line endings; they sorted the file, dropped comments and kept only the last line for each name, even a malformed one.
 
 ## 2026-12-21 — mqdb-cluster 0.10.0, mqdb-cli 0.8.72
 
