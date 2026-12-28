@@ -4,11 +4,12 @@ All notable changes to this project will be documented in this file.
 
 Each entry lists the date and the crate versions that were released.
 
-## [Unreleased]
+## 2026-12-27 — mqdb-core 0.12.0, mqdb-agent 0.14.0, mqdb-cluster 0.11.0, mqdb-vault 0.6.0, mqdb-wasm 0.8.0, mqdb-cli 0.8.73
 
 ### Upgrading from v0.8.72
 
 - The first open of an agent database, or of a persistent mqdb-wasm database, rewrites the index entries of numeric values into the new numeric index encoding (#484), then stores the index key format version (`meta/index_key_format`, now `1`) so the rewrite runs once and a later format change can add its own step. mqdb-wasm rewrites every index entry whose record it finds, so indexes and unique constraints registered after open with `addIndex` or `addUniqueConstraint` are covered too. This is one-way: an older version opening the database afterwards misses those records in indexed range and equality filters on numbers, and in mqdb-wasm unique checks on numbers. Entries an older version writes after the upgrade are not rewritten when this version opens the database again, so those records are missed the same way. Unique guard keys do not change. Cluster nodes do not use these index entries and are unaffected.
+- In a cluster, the changes to wills below take effect on each node as it is upgraded, for the clients connected to that node.
 
 ### Fixed
 
