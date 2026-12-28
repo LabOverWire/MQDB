@@ -226,7 +226,6 @@ impl Database {
             &mut batch,
             &self.storage,
         )?;
-        drop(constraint_manager);
 
         batch.insert(entity.key(), entity.serialize()?);
 
@@ -246,6 +245,7 @@ impl Database {
         batch
             .commit()
             .map_err(|err| map_create_conflict(err, &entity, guards))?;
+        drop(constraint_manager);
 
         self.dispatcher.dispatch(event).await?;
         self.outbox.mark_delivered(&operation_id)?;
@@ -451,7 +451,6 @@ impl Database {
             &mut batch,
             &self.storage,
         )?;
-        drop(constraint_manager);
 
         batch.expect_value(key, existing_data);
         batch.insert(updated_entity.key(), updated_entity.serialize()?);
@@ -475,6 +474,7 @@ impl Database {
         self.outbox.enqueue_event(&mut batch, &operation_id, &event);
 
         batch.commit().map_err(|err| guards.conflict(err))?;
+        drop(constraint_manager);
 
         self.dispatcher.dispatch(event).await?;
         self.outbox.mark_delivered(&operation_id)?;
@@ -662,8 +662,6 @@ impl Database {
             }
         }
 
-        drop(constraint_manager);
-
         let primary_scope = scope_config.resolve_scope(entity_name, &existing_entity.data);
         let mut events = vec![
             ChangeEvent::delete(
@@ -723,6 +721,7 @@ impl Database {
             .enqueue_events(&mut batch, &operation_id, &events);
 
         batch.commit()?;
+        drop(constraint_manager);
 
         for event in events {
             self.dispatcher.dispatch(event).await?;
