@@ -431,7 +431,7 @@ A record's id is its key and cannot be changed. An update ignores an `id` field 
 
 #### Sharing Operations
 
-A create from a non-admin sets the owner field to the sender when the payload leaves it out, and a create that carries any other value gets a 403 (`the ownership field 'x' must match the sender`) and stores nothing, in agent and cluster mode. A value equal to the sender is accepted. A non-admin's create whose payload is not a JSON object gets a 400 (`validation error: create payload must be a JSON object`) and stores nothing. Admins and the internal service can still create a record with any owner or none.
+A create from a non-admin sets the owner field to the sender when the payload leaves it out, and a create that carries any other value gets a 403 (`the ownership field 'x' must match the sender`) and stores nothing, in agent and cluster mode. A value equal to the sender is accepted. A non-admin's create whose payload is not a JSON object gets a 400 (`validation error: create payload must be a JSON object`; in cluster mode an empty payload gets `invalid JSON payload`) and stores nothing. Admins and the internal service can still create a record with any owner or none.
 
 An update can't change a record's owner field unless it comes from an admin: an owner or `edit` grantee gets a 403 and nothing is applied, while a value equal to the stored one is allowed. In agent mode an admin with an unlocked vault gets the 403 too, and an `edit` grantee with an unlocked vault gets a 400 for any update.
 
