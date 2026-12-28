@@ -14,10 +14,17 @@ Each entry lists the date and the crate versions that were released.
 
 - An indexed range filter on a numeric field returns integers and floats alike, in agent mode and mqdb-wasm (#484). Integer bounds missed floats such as `0.5` and float bounds missed integers, since the index stored the two kinds in different encodings; mqdb-wasm could also return a value the bounds exclude. Index keys now hold every number in one encoding ordered as filters compare numbers.
 - In agent mode, a unique constraint added while creates, updates, deletes or TTL expiry run on the entity sees every one of those writes (#393). The add could answer ok while duplicate values were stored, leave a record created or updated during the add without a claim on its value, or keep a claim for a record deleted during the add, which refused that value from then on. The add now waits for writes already checked against the old constraints to land, and writes wait for the add to finish.
+- A cluster node forwards a client's will to other nodes only when the client may publish to the will topic, as the node it was connected to already requires for its own subscribers.
+- In a cluster, each new will of a resumed session reaches the subscribers on other nodes. Only the first will of the session did.
+- A cluster node that starts no longer sends out wills it finds in stored sessions. It sent them even when the client was still connected. A crash while a will is being forwarded still loses that will, as before.
+- In a cluster, a will is sent with the content, user and permission of the connection that set it, also when the client has reconnected or moved to another node meanwhile.
+- In a cluster, a client that reconnects to the same node while its previous disconnect is being handled keeps its new session and subscriptions.
+- In a cluster, a client that was connected with session expiry 0 no longer keeps the old subscriptions when it connects to the same node again, without clean start, before the node has cleaned up.
 
 ### Breaking changes
 
 - `mqdb-core` (#484): `keys::encode_value_for_index` encodes every number as its 64-bit float, with `-0` as `0`, so integers above 2^53 that round to the same float share an index value. New `keys::encode_value_exact` (the previous encoding, still used for unique guard keys), `query::build_exact_index_key`, `IndexManager::ids_with_exact_value` and `IndexManager::migrate_numeric_index_keys` (rewrites in pages of `keys::INDEX_KEY_MIGRATION_PAGE` records and stores the format only after the rewrites are synced), and `keys::INDEX_KEY_FORMAT_NAME`, `keys::INDEX_KEY_FORMAT`, `keys::decode_index_key_format` and `keys::encode_index_key_format` for the stored format version.
+- `mqdb-cluster` no longer exports `LwtPublisher`, `LwtPrepared`, `LwtAction`, `LwtError`, `determine_lwt_action` and `generate_lwt_token`, nor the methods of `SessionData` and `SessionStore` that track whether a will was sent, nor `ForwardedPublish::with_share_groups` (use `with_share`). `ReplyAuthorizer` is now `PublishAuthorizer`, and `with_reply_authorizer` is `with_publish_authorizer`.
 
 ## 2026-12-21 — mqdb-cluster 0.10.0, mqdb-cli 0.8.72
 

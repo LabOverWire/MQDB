@@ -182,11 +182,6 @@ impl ForwardedPublish {
     }
 
     #[must_use]
-    pub fn with_share_groups(self, groups: Vec<String>) -> Self {
-        self.with_share(groups, PublishProperties::default())
-    }
-
-    #[must_use]
     pub fn with_share(mut self, groups: Vec<String>, properties: PublishProperties) -> Self {
         self.share = Some(ShareForward { groups, properties });
         self

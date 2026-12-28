@@ -7,11 +7,12 @@ use super::super::entity;
 use super::super::protocol::{Operation, ReplicationWrite};
 use super::super::session::session_partition;
 use super::super::transport::ClusterTransport;
+use super::will::ConnectedWill;
 use super::{
-    ClusterEventHandler, RETAINED_SET_PROCESSED, RETAINED_SET_SKIPPED, RETAINED_SET_TOTAL,
-    SubAckReasonCodeExt, broadcast_or_warn, clear_client_subscriptions, collect_pending_retained,
-    current_time_ms, deliver_retained_messages, handle_clean_session_cleanup, qos_to_u8,
-    remove_session, unsubscribe_topic,
+    ClusterEventHandler, LocalConnection, RETAINED_SET_PROCESSED, RETAINED_SET_SKIPPED,
+    RETAINED_SET_TOTAL, SubAckReasonCodeExt, broadcast_or_warn, clear_client_subscriptions,
+    collect_pending_retained, current_time_ms, deliver_retained_messages,
+    handle_clean_session_cleanup, qos_to_u8, remove_session, unsubscribe_topic,
 };
 use bebytes::BeBytes;
 use mqdb_agent::topic_protection::is_reserved_client_id;
@@ -23,6 +24,7 @@ use mqtt5::broker::events::{
 };
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::sync::atomic::Ordering as AtomicOrdering;
 use tracing::{debug, trace, warn};
 
@@ -38,8 +40,11 @@ impl<T: ClusterTransport + 'static> BrokerEventHandler for ClusterEventHandler<T
             }
 
             self.live_connections.register(&event.client_id);
-            let will = self.stored_will(&event.client_id).await;
-            self.wills.connected(&event.client_id, will);
+            let stored = self.stored_session(&event.client_id).await;
+            let connection = Arc::new(LocalConnection {
+                user_id: event.user_id.clone(),
+                will: ConnectedWill::of(&event, stored.as_ref()),
+            });
             self.update_local_shares(|shares| {
                 shares.connected(&event.client_id, event.clean_start);
             });
@@ -64,9 +69,23 @@ impl<T: ClusterTransport + 'static> BrokerEventHandler for ClusterEventHandler<T
 
             let mut ctrl = self.controller.write().await;
             let client_id = event.client_id.as_ref();
+            self.connections.opened(client_id, Arc::clone(&connection));
 
-            if event.clean_start && ctrl.stores().sessions.get(client_id).is_some() {
-                debug!(client_id, "clean_start=true, clearing old session state");
+            if ctrl
+                .stores()
+                .sessions
+                .get(client_id)
+                .is_some_and(|session| {
+                    event.clean_start
+                        || (session.is_clean_session()
+                            && session.connected_node == self.node_id.get())
+                })
+            {
+                debug!(
+                    client_id,
+                    clean_start = event.clean_start,
+                    "clearing old session state"
+                );
                 clear_client_subscriptions(&mut ctrl, client_id).await;
                 remove_session(&ctrl, client_id);
             }
@@ -78,26 +97,12 @@ impl<T: ClusterTransport + 'static> BrokerEventHandler for ClusterEventHandler<T
                 return;
             }
 
-            let will = event.will_topic.as_ref().map(|topic| {
-                (
-                    qos_to_u8(event.will_qos.unwrap_or(QoS::AtMostOnce)),
-                    event.will_retain.unwrap_or(false),
-                    topic.as_ref(),
-                    event
-                        .will_payload
-                        .as_ref()
-                        .map(|b| b.to_vec())
-                        .unwrap_or_default(),
-                )
-            });
             let connected_at = current_time_ms();
             let result = ctrl.stores_mut().update_session_replicated(client_id, |s| {
                 s.set_connected(true, self.node_id, connected_at);
                 s.set_clean_session(event.session_expiry_interval == 0);
-                match &will {
-                    Some((qos, retain, topic, payload)) => {
-                        s.set_will(*qos, *retain, topic, payload)
-                    }
+                match &connection.will {
+                    Some(will) => s.set_will(will.qos, will.retain, &will.topic, &will.payload),
                     None => s.clear_will(),
                 }
             });
@@ -136,12 +141,8 @@ impl<T: ClusterTransport + 'static> BrokerEventHandler for ClusterEventHandler<T
                 return;
             }
 
+            let connection = self.connections.current(&event.client_id);
             let last_connection = self.live_connections.is_last(&event.client_id);
-            let will = if last_connection {
-                self.wills.disconnected(&event.client_id)
-            } else {
-                None
-            };
             if self.presence
                 && last_connection
                 && !self.client_is_live_elsewhere(&event.client_id).await
@@ -168,14 +169,25 @@ impl<T: ClusterTransport + 'static> BrokerEventHandler for ClusterEventHandler<T
 
             self.reconcile_local_shares(&event.client_id, false).await;
 
-            let will_shares = if event.unexpected {
-                self.will_shares(&event.client_id).await
-            } else {
-                Vec::new()
+            let will = connection
+                .as_ref()
+                .and_then(|connection| connection.will.as_ref())
+                .filter(|_| event.unexpected);
+            let will_shares = match will {
+                Some(will) => self.held_local_shares(&will.topic).await,
+                None => Vec::new(),
             };
 
             let mut ctrl = self.controller.write().await;
             let client_id = event.client_id.as_ref();
+            if !self.connections.is_current(client_id, connection.as_ref()) {
+                debug!(client_id, "client already reconnected, keeping its session");
+                if event.unexpected {
+                    self.forward_will(ctrl, client_id, connection.as_ref(), &will_shares)
+                        .await;
+                }
+                return;
+            }
             let timestamp = current_time_ms();
 
             let result = ctrl.stores_mut().update_session_replicated(client_id, |s| {
@@ -205,17 +217,12 @@ impl<T: ClusterTransport + 'static> BrokerEventHandler for ClusterEventHandler<T
 
             if !event.unexpected {
                 handle_clean_session_cleanup(&mut ctrl, client_id).await;
+                self.connections.close(client_id);
                 return;
             }
 
-            self.publish_will(
-                ctrl,
-                client_id,
-                event.user_id.as_deref(),
-                will.as_ref(),
-                &will_shares,
-            )
-            .await;
+            self.publish_will(ctrl, client_id, connection.as_ref(), &will_shares)
+                .await;
         })
     }
 
