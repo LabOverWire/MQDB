@@ -437,7 +437,7 @@ user's identity. When `--ownership entity=field` is configured, the broker:
 - **Read:** Allowed when `record.data.field == sender` or with a `view` or `edit` share grant; otherwise 403
 - **Update:** Allowed when `record.data.field == sender` or with an `edit` share grant; otherwise 403. An update from either of them that would change `field` also gets 403 and nothing is applied; a value equal to the stored one is allowed. An admin can change `field`, except an agent admin with an unlocked vault, who gets the 403. An agent `edit` grantee with an unlocked vault gets 400 `forbidden` for any update
 - **Delete:** Allowed only when `record.data.field == sender`; otherwise 403
-- **Create:** A non-admin's create gets `field = sender` when the payload leaves `field` out; a create that carries any other value, `null` included, gets 403 (`the ownership field 'field' must match the sender`) and stores nothing. A value equal to the sender is accepted. An admin can create with any owner or none
+- **Create:** A non-admin's create gets `field = sender` when the payload leaves `field` out; a create that carries any other value, `null` included, gets 403 (`the ownership field 'field' must match the sender`) and stores nothing. A value equal to the sender is accepted. A payload that is not a JSON object, empty included, gets 400 (`validation error: create payload must be a JSON object`; cluster mode answers an empty payload with `invalid JSON payload`) and stores nothing. An admin can create with any owner or none
 - **No sender (internal):** Bypasses all ownership checks (for replication, outbox, etc.)
 
 ### Prerequisites

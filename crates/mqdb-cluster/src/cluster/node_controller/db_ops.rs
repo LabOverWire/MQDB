@@ -1830,7 +1830,12 @@ impl<T: ClusterTransport> NodeController<T> {
                 sender: uid,
             } => match claim_owner_on_create(parsed, owner_field, uid) {
                 Ok(claimed) => claimed,
-                Err(message) => return (Self::json_error(403, &message), None),
+                Err(refusal) => {
+                    return (
+                        Self::json_error(refusal.code().as_u16(), &refusal.message()),
+                        None,
+                    );
+                }
             },
             _ => parsed,
         };

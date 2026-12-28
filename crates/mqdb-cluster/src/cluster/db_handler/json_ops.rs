@@ -624,7 +624,12 @@ impl DbRequestHandler {
         {
             data = match claim_owner_on_create(data, owner_field, uid) {
                 Ok(claimed) => claimed,
-                Err(message) => return JsonOpResult::Response(Self::json_error(403, &message)),
+                Err(refusal) => {
+                    return JsonOpResult::Response(Self::json_error(
+                        refusal.code().as_u16(),
+                        &refusal.message(),
+                    ));
+                }
             };
         }
 

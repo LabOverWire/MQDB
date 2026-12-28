@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 
 const REFUSAL: &str = "the ownership field 'userId' must match the sender";
+const NOT_AN_OBJECT: &str = "validation error: create payload must be a JSON object";
 
 fn node(id: u16) -> NodeId {
     NodeId::validated(id).unwrap()
@@ -27,12 +28,21 @@ async fn publish(
     payload: &Value,
     sender: &str,
 ) -> DbPublishResult {
+    publish_raw(ctrl, topic, &serde_json::to_vec(payload).unwrap(), sender).await
+}
+
+async fn publish_raw(
+    ctrl: &mut NodeController<MockTransport>,
+    topic: &str,
+    payload: &[u8],
+    sender: &str,
+) -> DbPublishResult {
     DbRequestHandler::new(ctrl.node_id())
         .with_ownership(ownership())
         .handle_publish(
             ctrl,
             topic,
-            &serde_json::to_vec(payload).unwrap(),
+            payload,
             &MqttRequestContext {
                 response_topic: Some("resp/client"),
                 correlation_data: None,
@@ -88,11 +98,19 @@ async fn answer_forwarded(
     primary: &mut NodeController<MockTransport>,
     request: &JsonDbRequest,
 ) -> Value {
-    let already = primary.transport().sent_messages().len();
     let fields: Value = serde_json::from_slice(&request.payload).unwrap();
     let id = fields["id"].as_str().unwrap();
+    answer_forwarded_on(primary, data_partition("docs", id), request).await
+}
+
+async fn answer_forwarded_on(
+    primary: &mut NodeController<MockTransport>,
+    partition: PartitionId,
+    request: &JsonDbRequest,
+) -> Value {
+    let already = primary.transport().sent_messages().len();
     primary
-        .handle_json_db_request(node(2), data_partition("docs", id), request)
+        .handle_json_db_request(node(2), partition, request)
         .await;
     primary
         .transport()
@@ -288,4 +306,70 @@ async fn the_receiving_node_checks_the_owner_before_it_forwards() {
     };
     let fields: Value = serde_json::from_slice(&request.payload).unwrap();
     assert_eq!(fields["userId"], "alice", "{fields}");
+}
+
+async fn raw_answers_on_every_path(
+    primary: &mut NodeController<MockTransport>,
+    payload: &[u8],
+) -> [Value; 3] {
+    let DbPublishResult::Response(local) =
+        publish_raw(primary, "$DB/docs/create", payload, "alice").await
+    else {
+        panic!("the create was not answered on the primary");
+    };
+    let local = serde_json::from_slice(&local.payload).unwrap();
+
+    let mut receiver = receiver_of_another_primary();
+    let forwarded = match publish_raw(&mut receiver, "$DB/docs/create", payload, "alice").await {
+        DbPublishResult::Response(response) => serde_json::from_slice(&response.payload).unwrap(),
+        _ => {
+            let sent = receiver.transport().sent_messages();
+            let (_, message) = sent.last().unwrap().clone();
+            let ClusterMessage::JsonDbRequest { partition, request } = message else {
+                panic!("the receiver did not forward: {message:?}");
+            };
+            let request = JsonDbRequest::from_bytes(&request.to_bytes().unwrap()).unwrap();
+            answer_forwarded_on(primary, partition, &request).await
+        }
+    };
+
+    let unchecked = JsonDbRequest {
+        request_id: 1,
+        op: JsonDbOp::Create,
+        entity: "docs".to_string(),
+        id: None,
+        payload: payload.to_vec(),
+        response_topic: "resp/client".to_string(),
+        correlation_data: None,
+        sender: Some("alice".to_string()),
+        client_id: None,
+        requested_owner: None,
+    };
+    let unchecked = answer_forwarded_on(primary, data_partition("docs", "x"), &unchecked).await;
+    [local, forwarded, unchecked]
+}
+
+#[tokio::test]
+async fn a_create_payload_that_is_not_an_object_is_refused_on_every_path() {
+    let mut primary = primary();
+    let events_before = events(&primary);
+
+    for payload in [&b"[1,2]"[..], b"\"text\"", b"5", b"", b"null"] {
+        let shown = String::from_utf8_lossy(payload);
+        for answer in raw_answers_on_every_path(&mut primary, payload).await {
+            assert_eq!(answer["code"], 400, "{shown}: {answer}");
+            if !payload.is_empty() {
+                assert_eq!(answer["message"], NOT_AN_OBJECT, "{shown}: {answer}");
+            }
+        }
+    }
+
+    assert_eq!(events(&primary), events_before);
+    let DbPublishResult::Response(listed) =
+        publish(&mut primary, "$DB/docs/list", &json!({}), "root").await
+    else {
+        panic!("the list was not answered");
+    };
+    let listed: Value = serde_json::from_slice(&listed.payload).unwrap();
+    assert_eq!(listed["data"], json!([]), "{listed}");
 }

@@ -80,8 +80,8 @@ impl Database {
                             });
                         match claimed {
                             Ok(claimed) => claimed,
-                            Err(message) => {
-                                return mqdb_core::error::Error::OwnerChangeRefused(message).into();
+                            Err(refusal) => {
+                                return Response::error(refusal.code(), refusal.message());
                             }
                         }
                     }

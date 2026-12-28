@@ -1,6 +1,7 @@
 // Copyright 2025-2026 LabOverWire. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
+use crate::transport::ErrorCode;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -231,15 +232,43 @@ pub fn owner_change_refusal(
         .then(|| format!("the ownership field '{owner_field}' cannot be changed"))
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CreateOwnerRefusal {
+    NotAnObject,
+    OtherOwner { owner_field: String },
+}
+
+impl CreateOwnerRefusal {
+    #[must_use]
+    pub fn code(&self) -> ErrorCode {
+        match self {
+            CreateOwnerRefusal::NotAnObject => ErrorCode::BadRequest,
+            CreateOwnerRefusal::OtherOwner { .. } => ErrorCode::Forbidden,
+        }
+    }
+
+    #[must_use]
+    pub fn message(&self) -> String {
+        match self {
+            CreateOwnerRefusal::NotAnObject => {
+                "validation error: create payload must be a JSON object".to_string()
+            }
+            CreateOwnerRefusal::OtherOwner { owner_field } => {
+                format!("the ownership field '{owner_field}' must match the sender")
+            }
+        }
+    }
+}
+
 /// # Errors
-/// Returns the refusal message when the create carries an owner other than the sender.
+/// Refuses a payload that is not a JSON object, and one whose owner is not the sender.
 pub fn claim_owner_on_create(
     data: Value,
     owner_field: &str,
     sender: &str,
-) -> Result<Value, String> {
+) -> Result<Value, CreateOwnerRefusal> {
     let Value::Object(mut fields) = data else {
-        return Ok(data);
+        return Err(CreateOwnerRefusal::NotAnObject);
     };
     match fields.get(owner_field) {
         None => {
@@ -247,9 +276,9 @@ pub fn claim_owner_on_create(
             Ok(Value::Object(fields))
         }
         Some(Value::String(owner)) if owner == sender => Ok(Value::Object(fields)),
-        Some(_) => Err(format!(
-            "the ownership field '{owner_field}' must match the sender"
-        )),
+        Some(_) => Err(CreateOwnerRefusal::OtherOwner {
+            owner_field: owner_field.to_string(),
+        }),
     }
 }
 

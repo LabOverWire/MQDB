@@ -11,6 +11,7 @@ use std::collections::HashSet;
 use tempfile::TempDir;
 
 const REFUSAL: &str = "the ownership field 'userId' must match the sender";
+const NOT_AN_OBJECT: &str = "validation error: create payload must be a JSON object";
 
 fn ownership() -> OwnershipConfig {
     OwnershipConfig::parse("docs=userId")
@@ -27,8 +28,12 @@ async fn open() -> (TempDir, Database) {
 }
 
 async fn publish(db: &Database, topic: &str, payload: &Value, sender: &str) -> Response {
+    publish_raw(db, topic, &serde_json::to_vec(payload).unwrap(), sender).await
+}
+
+async fn publish_raw(db: &Database, topic: &str, payload: &[u8], sender: &str) -> Response {
     let op = parse_db_topic(topic).unwrap();
-    let request = build_request(op, &serde_json::to_vec(payload).unwrap()).unwrap();
+    let request = build_request(op, payload).unwrap();
     db.execute_with_sender(
         request,
         Some(sender),
@@ -174,4 +179,28 @@ async fn the_sender_also_reaches_the_vault_constraint_data() {
         .await;
     assert_eq!(ok_data(answer)["userId"], "alice");
     assert_eq!(stored(&db, "d1").await.unwrap()["userId"], "alice");
+}
+
+#[tokio::test]
+async fn a_create_payload_that_is_not_an_object_is_refused() {
+    let (_tmp, db) = open().await;
+    let mut events = db.event_receiver();
+
+    for payload in [&b"[1,2]"[..], b"\"text\"", b"5", b"", b"null"] {
+        let shown = String::from_utf8_lossy(payload);
+        match publish_raw(&db, "$DB/docs/create", payload, "alice").await {
+            Response::Error { code, message } => {
+                assert_eq!(code, 400, "{shown}: {message}");
+                assert_eq!(message, NOT_AN_OBJECT, "{shown}");
+            }
+            Response::Ok { data } => panic!("create of {shown} answered ok: {data}"),
+        }
+    }
+
+    assert!(
+        events.try_recv().is_err(),
+        "a refused create emitted an event"
+    );
+    let listed = ok_data(publish(&db, "$DB/docs/list", &json!({}), "root").await);
+    assert_eq!(listed, json!([]));
 }
