@@ -597,6 +597,11 @@ impl ConstraintManager {
             ownership_ctx,
         )?;
 
+        all_operations.retain(|operation| match operation {
+            DeleteOperation::SetNull(op) => !visited.contains(&format!("{}/{}", op.entity, op.id)),
+            DeleteOperation::Cascade(_) => true,
+        });
+
         for operation in &all_operations {
             if let DeleteOperation::SetNull(op) = operation
                 && Self::set_null_violates_schema(schema_registry, &op.entity, &op.field)
