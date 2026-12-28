@@ -6,8 +6,15 @@ Each entry lists the date and the crate versions that were released.
 
 ## [Unreleased]
 
+### Upgrading from v0.8.73
+
+- With `RUST_LOG` unset, `mqdb agent start` and `mqdb cluster start` now log warnings and errors; before, they logged errors only, as other commands still do, and a set `RUST_LOG` replaces the default (#331). The cluster's per-10000 write and retained-set counter lines are now logged at debug instead of warn.
+- `mqdb passwd --stdout` prints the hashed line and no longer writes the `-f` file, as `mqdb scram --stdout` already did (#331). The status line both commands print on stderr no longer repeats the username.
+- `mqdb passwd` and `mqdb scram` refuse a username that is empty, contains `:` or a control character, starts with `#` or has surrounding whitespace; `mqdb scram` also refuses `,` (#331).
+
 ### Fixed
 
+- **`mqdb passwd` and `mqdb scram` keep the user file intact** (#331). `passwd` refuses to rewrite a file it cannot read instead of replacing it, update and delete find a user written with spaces around the name, `scram --delete` removes only the lines that name that user, whether or not the broker can load them, neither leaves a blank line behind, and both name the file when it cannot be read or written. `scram` add and update keep every other line except empty ones, comments and order included, and replace the user's line in place, writing LF line endings; they sorted the file, dropped comments and kept only the last line for each name, even a malformed one.
 - In agent mode, a unique constraint added while creates, updates, deletes or TTL expiry run on the entity sees every one of those writes (#393). The add could answer ok while duplicate values were stored, leave a record created or updated during the add without a claim on its value, or keep a claim for a record deleted during the add, which refused that value from then on. The add now waits for writes already checked against the old constraints to land, and writes wait for the add to finish.
 
 ## 2026-12-27 — mqdb-core 0.12.0, mqdb-agent 0.14.0, mqdb-cluster 0.11.0, mqdb-vault 0.6.0, mqdb-wasm 0.8.0, mqdb-cli 0.8.73
