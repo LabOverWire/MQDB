@@ -123,15 +123,22 @@ impl Database {
         self.delete_grants(filters, actor, ownership).await
     }
 
-    pub(crate) async fn clear_all_resource_grants(
+    pub(crate) async fn clear_grants_of_removed(
         &self,
         entity: &str,
         id: &str,
         actor: Option<&str>,
         ownership: &OwnershipConfig,
-    ) -> Result<()> {
-        self.delete_grants(Self::resource_filters(entity, id), actor, ownership)
+    ) {
+        if ownership.owner_field(entity).is_none() {
+            return;
+        }
+        if let Err(e) = self
+            .delete_grants(Self::resource_filters(entity, id), actor, ownership)
             .await
+        {
+            tracing::warn!(error = %e, entity, id, "failed to clear shares after delete");
+        }
     }
 
     async fn write_grant(

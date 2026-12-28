@@ -22,9 +22,10 @@ mqdb agent start --db /tmp/mqdb-sharing --bind 127.0.0.1:1883 \
 In another terminal:
 ```bash
 mqdb constraint add docs --fk ref:docs:id:set_null --user admin --pass admin
+mqdb constraint add docs --fk parent:docs:id:cascade --user admin --pass admin
 ```
 
-The FK on `ref` is a self-reference, which is what a cascade follows. Every client command in the sections below that has a user comment is run with `--user <name> --pass <name>` for that user. Denials return `{"code":403,...}` and exit non-zero; the message is `forbidden` in agent mode and `permission denied` in cluster mode.
+The FK on `ref` is a self-reference, which is what a cascade follows. The FK on `parent` deletes a record with the record it points at. Every client command in the sections below that has a user comment is run with `--user <name> --pass <name>` for that user. Denials return `{"code":403,...}` and exit non-zero; the message is `forbidden` in agent mode and `permission denied` in cluster mode.
 
 ---
 
@@ -94,8 +95,17 @@ mqdb read docs d1                          # bob: 403
 mqdb share docs d1 bob                     # alice
 mqdb delete docs d1                        # alice
 mqdb create docs -d '{"id":"d1","userId":"alice","title":"D1 again"}'         # alice
-mqdb shares docs d1                        # alice: [] (the direct delete cleared the grants; in agent mode an FK cascade delete does not, #253)
+mqdb shares docs d1                        # alice: [] (the direct delete cleared the grants)
 mqdb read docs d1                          # bob: 403
+
+mqdb create docs -d '{"id":"p1","userId":"alice","title":"P1"}'               # alice
+mqdb create docs -d '{"id":"c1","userId":"alice","title":"C1","parent":"p1"}' # alice
+mqdb share docs c1 bob --no-cascade        # alice
+mqdb read docs c1                          # bob: ok
+mqdb delete docs p1                        # alice, the FK cascade also deletes c1
+mqdb create docs -d '{"id":"c1","userId":"alice","title":"C1 again"}'         # alice
+mqdb shares docs c1                        # alice: [] (the cascade delete cleared the grants)
+mqdb read docs c1                          # bob: 403
 ```
 
 `unshare` prints:
@@ -136,11 +146,12 @@ mqdb list notes                                                # carol: []
 
 ## 52. Cluster
 
-Stop the agent from the setup first (Ctrl-C in its terminal), because node 1 of the cluster binds 127.0.0.1:1883. Start a 3-node cluster with the same password file, which must contain `admin` (`dev start-cluster` adds `--admin-users admin`). Then add the FK constraint:
+Stop the agent from the setup first (Ctrl-C in its terminal), because node 1 of the cluster binds 127.0.0.1:1883. Start a 3-node cluster with the same password file, which must contain `admin` (`dev start-cluster` adds `--admin-users admin`). Then add the FK constraints:
 ```bash
 mqdb dev start-cluster --nodes 3 --clean --passwd passwd --ownership docs=userId --license /path/to/license.key
 sleep 5
 mqdb constraint add docs --fk ref:docs:id:set_null --broker 127.0.0.1:1883 --user admin --pass admin
+mqdb constraint add docs --fk parent:docs:id:cascade --broker 127.0.0.1:1883 --user admin --pass admin
 ```
 
 Run sections 49 and 50 with a different `--broker` per step, so requests are forwarded to the record's primary. For example, create and share on 1883, and read and update as bob on 1884 and 1885. **Expected:** the same results as in agent mode.
@@ -180,6 +191,6 @@ mqdb read docs "$D2" --broker 127.0.0.1:1884          # dave: ok
 - [ ] Cascade grants the referenced record; `--no-cascade` grants only the named record
 - [ ] Cascade skips a referenced record the sharer does not own (`resources_skipped`), unless the sharer is an admin; a non-admin's cascading unshare leaves its grants alone
 - [ ] Unshare revokes access (agent: across the cascade too)
-- [ ] A direct delete clears the record's grants
+- [ ] A direct delete clears the record's grants, and so does an FK cascade delete for each record it removes
 - [ ] Agent: a list of a derived child returns only the children the sender can read, with or without a projection
 - [ ] Cluster: the same results across nodes, with the differences shown in section 52 (the full list of cluster gaps is in the [repository README](../../README.md#sharing-operations))

@@ -246,38 +246,34 @@ impl Database {
                     }
                     OwnershipDecision::Allowed => {}
                 }
-                let id_clone = id.clone();
-                let shareable = ownership.owner_field(&entity).is_some();
-                let entity_clone = entity.clone();
                 let caller = CallerContext {
                     sender,
                     client_id,
                     scope_config,
                 };
                 match self
-                    .delete_with_expected(entity, id, &caller, ownership, expected_version)
+                    .delete_with_expected(
+                        entity.clone(),
+                        id.clone(),
+                        &caller,
+                        ownership,
+                        expected_version,
+                    )
                     .await
                 {
-                    Ok(()) => {
-                        if shareable
-                            && let Err(e) = self
-                                .clear_all_resource_grants(
-                                    &entity_clone,
-                                    &id_clone,
-                                    sender,
-                                    ownership,
-                                )
-                                .await
-                        {
-                            tracing::warn!(
-                                error = %e,
-                                entity = %entity_clone,
-                                id = %id_clone,
-                                "failed to clear shares after delete"
-                            );
+                    Ok(cascade_deleted) => {
+                        let removed = std::iter::once((entity, id.clone())).chain(cascade_deleted);
+                        for (removed_entity, removed_id) in removed {
+                            self.clear_grants_of_removed(
+                                &removed_entity,
+                                &removed_id,
+                                sender,
+                                ownership,
+                            )
+                            .await;
                         }
                         Response::ok(serde_json::json!({
-                            "id": id_clone,
+                            "id": id,
                             "deleted": true
                         }))
                     }

@@ -499,6 +499,7 @@ impl Database {
         };
         self.delete_with_expected(entity_name, id, &caller, ownership, None)
             .await
+            .map(drop)
     }
 
     pub async fn delete_with_expected(
@@ -508,7 +509,7 @@ impl Database {
         caller: &CallerContext<'_>,
         ownership: &OwnershipConfig,
         expected_version: Option<u64>,
-    ) -> Result<()> {
+    ) -> Result<Vec<(String, String)>> {
         let mut attempt = 1;
         loop {
             let result = self
@@ -530,7 +531,7 @@ impl Database {
         caller: &CallerContext<'_>,
         ownership: &OwnershipConfig,
         expected_version: Option<u64>,
-    ) -> Result<()> {
+    ) -> Result<Vec<(String, String)>> {
         use mqdb_core::constraint::{DeleteOperation, OwnershipContext};
 
         let sender = caller.sender;
@@ -662,6 +663,11 @@ impl Database {
             }
         }
 
+        let cascade_deleted: Vec<(String, String)> = deleted_entities
+            .iter()
+            .map(|(cascade_entity, cascade_id, _)| (cascade_entity.clone(), cascade_id.clone()))
+            .collect();
+
         let primary_scope = scope_config.resolve_scope(entity_name, &existing_entity.data);
         let mut events = vec![
             ChangeEvent::delete(
@@ -728,7 +734,7 @@ impl Database {
         }
         self.outbox.mark_delivered(&operation_id)?;
 
-        Ok(())
+        Ok(cascade_deleted)
     }
 
     pub fn is_owner(

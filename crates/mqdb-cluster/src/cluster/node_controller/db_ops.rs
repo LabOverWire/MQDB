@@ -346,6 +346,13 @@ impl<T: ClusterTransport> NodeController<T> {
         }
         self.release_unique_for_deleted_record(&event.entity, &event.id, data)
             .await;
+        if self.ownership.owner_field(&event.entity).is_some()
+            && let Err(e) = self
+                .clear_all_resource_grants(&event.entity, &event.id)
+                .await
+        {
+            tracing::warn!(entity = %event.entity, id = %event.id, %e, "grants of a deleted resource not removed");
+        }
         Ok(())
     }
 
@@ -1230,11 +1237,6 @@ impl<T: ClusterTransport> NodeController<T> {
         self.commit_delete_with_change_event(write, &event, &data, plan.cascade.as_ref())
             .await?;
         let ack_receivers = self.run_fk_delete_plan(plan, origin).await;
-        if self.ownership.owner_field(entity).is_some()
-            && let Err(e) = self.clear_all_resource_grants(entity, id).await
-        {
-            tracing::warn!(entity, id, %e, "grants of a deleted resource not removed");
-        }
         if let Some(cas) = plan.cascade.as_ref() {
             spawn_cascade_ack_waiter(
                 self.stores.cluster_outbox().cloned(),
