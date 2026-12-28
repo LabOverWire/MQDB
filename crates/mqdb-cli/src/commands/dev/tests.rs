@@ -1306,10 +1306,89 @@ fn run_test_ownership(options: &DevTestOptions, ports: &[u16]) -> u32 {
         "Delete as alice (owner)",
         alice_delete == Some(true),
     );
+    owner_create_checks(&exe, &entity, ports, &mut passed, &mut failed);
     request_subscribe_checks(&entity, ports, &mut passed, &mut failed);
 
     let stop_failures = cluster.finish();
     report(passed, failed + stop_failures)
+}
+
+fn owner_create_checks(
+    exe: &Path,
+    entity: &str,
+    ports: &[u16],
+    passed: &mut u32,
+    failed: &mut u32,
+) {
+    let created_owner = |out: &str| {
+        serde_json::from_str::<serde_json::Value>(out).unwrap_or_default()["data"]["userId"].clone()
+    };
+    for port in ports {
+        let broker = format!("127.0.0.1:{port}");
+        let (created, out) = run_as(
+            exe,
+            &broker,
+            "alice",
+            &["create", entity, "-d", r#"{"title": "No Owner"}"#],
+        );
+        record(
+            passed,
+            failed,
+            &format!("Create without an owner as alice via {port} (owned by alice)"),
+            created == Some(true) && created_owner(&out) == "alice",
+        );
+        for payload in [
+            r#"{"userId": "bob", "title": "Spoofed"}"#,
+            r#"{"userId": null, "title": "Null Owner"}"#,
+        ] {
+            let spoofed = run_as(exe, &broker, "alice", &["create", entity, "-d", payload]);
+            record(
+                passed,
+                failed,
+                &format!("Create {payload} as alice via {port} (refused)"),
+                denied(&spoofed),
+            );
+        }
+        let (by_admin, out) = run_as(
+            exe,
+            &broker,
+            "admin",
+            &[
+                "create",
+                entity,
+                "-d",
+                r#"{"userId": "bob", "title": "For Bob"}"#,
+            ],
+        );
+        record(
+            passed,
+            failed,
+            &format!("Create for bob as admin via {port}"),
+            by_admin == Some(true) && created_owner(&out) == "bob",
+        );
+    }
+    std::thread::sleep(Duration::from_millis(500));
+    let first_broker = format!("127.0.0.1:{}", ports[0]);
+    let alice_count = data_len(&run_as(exe, &first_broker, "alice", &["list", entity]).1);
+    record(
+        passed,
+        failed,
+        &format!(
+            "List as alice after creates (sees {} own, got {alice_count})",
+            ports.len()
+        ),
+        alice_count == ports.len(),
+    );
+    let bob_count = data_len(&run_as(exe, &first_broker, "bob", &["list", entity]).1);
+    record(
+        passed,
+        failed,
+        &format!(
+            "List as bob after creates (sees {} from admin, got {bob_count})",
+            ports.len()
+        ),
+        bob_count == ports.len(),
+    );
 }
 
 fn owner_field_checks(

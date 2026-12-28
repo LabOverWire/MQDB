@@ -17,7 +17,9 @@ use crate::cluster::transport::TransportError;
 use crate::cluster::{PublishRouter, RoutedPublish};
 use mqdb_agent::response_limit::{fit_write_reply, too_large_response};
 use mqdb_core::events::ChangeEvent;
-use mqdb_core::types::{AccessLevel, MAX_LIST_RESULTS, OwnershipDecision, owner_change_refusal};
+use mqdb_core::types::{
+    AccessLevel, MAX_LIST_RESULTS, OwnershipDecision, claim_owner_on_create, owner_change_refusal,
+};
 use serde_json::Value;
 use tokio::sync::oneshot;
 
@@ -1821,6 +1823,21 @@ impl<T: ClusterTransport> NodeController<T> {
         let parsed: serde_json::Value = match serde_json::from_slice(payload) {
             Ok(v) => v,
             Err(_) => return (Self::json_error(400, "invalid JSON payload"), None),
+        };
+        let parsed = match self.ownership.evaluate(entity, request.sender.as_deref()) {
+            OwnershipDecision::Check {
+                owner_field,
+                sender: uid,
+            } => match claim_owner_on_create(parsed, owner_field, uid) {
+                Ok(claimed) => claimed,
+                Err(refusal) => {
+                    return (
+                        Self::json_error(refusal.code().as_u16(), &refusal.message()),
+                        None,
+                    );
+                }
+            },
+            _ => parsed,
         };
 
         if let Some(message) = super::db::refused_create_message(entity, &parsed) {

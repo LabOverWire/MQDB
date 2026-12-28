@@ -430,14 +430,14 @@ Run through this checklist to verify topic protection:
 
 ## 22. Ownership Enforcement Testing
 
-Ownership enforcement restricts list, read, update, and delete operations based on the authenticated
+Ownership enforcement restricts create, list, read, update, and delete operations based on the authenticated
 user's identity. When `--ownership entity=field` is configured, the broker:
 
 - **List:** Injects a mandatory filter `field = sender` so users only see their own records
 - **Read:** Allowed when `record.data.field == sender` or with a `view` or `edit` share grant; otherwise 403
 - **Update:** Allowed when `record.data.field == sender` or with an `edit` share grant; otherwise 403. An update from either of them that would change `field` also gets 403 and nothing is applied; a value equal to the stored one is allowed. An admin can change `field`, except an agent admin with an unlocked vault, who gets the 403. An agent `edit` grantee with an unlocked vault gets 400 `forbidden` for any update
 - **Delete:** Allowed only when `record.data.field == sender`; otherwise 403
-- **Create:** Not restricted
+- **Create:** A non-admin's create gets `field = sender` when the payload leaves `field` out; a create that carries any other value, `null` included, gets 403 (`the ownership field 'field' must match the sender`) and stores nothing. A value equal to the sender is accepted. A payload that is not a JSON object, empty included, gets 400 (`validation error: create payload must be a JSON object`; cluster mode answers an empty payload with `invalid JSON payload`) and stores nothing. An admin can create with any owner or none
 - **No sender (internal):** Bypasses all ownership checks (for replication, outbox, etc.)
 
 ### Prerequisites
@@ -479,6 +479,10 @@ This command:
 | 11 | Update with `userId: "alice"` as alice and as bob, through every node | Success |
 | 12 | Set `userId` to `bob` and back to `alice` as admin, through every node | Success |
 | 13 | Delete alice's record as alice | Success (owner) |
+| 14 | Create without `userId` as alice, through every node | Success, `userId` is `alice` |
+| 15 | Create with `userId: "bob"` or `userId: null` as alice, through every node | Forbidden error |
+| 16 | Create with `userId: "bob"` as admin, through every node | Success, `userId` is `bob` |
+| 17 | List as alice and as bob | One record per node each |
 
 ### Manual Testing
 
