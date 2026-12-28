@@ -17,7 +17,6 @@ mod heartbeat;
 mod idempotency_store;
 mod inflight_store;
 mod local_delivery;
-mod lwt;
 mod message_processor;
 mod migration;
 #[cfg(feature = "mqtt-bridge")]
@@ -70,7 +69,7 @@ pub use db_protocol::{
 };
 pub use db_topic::{DbTopicOperation, ParsedDbTopic};
 pub use dedicated_executor::DedicatedExecutor;
-pub use event_handler::{ClusterEventHandler, ReplyAuthorizer};
+pub use event_handler::{ClusterEventHandler, PublishAuthorizer};
 pub use heartbeat::{HeartbeatManager, NodeStatus};
 pub use idempotency_store::{
     IdempotencyCheck, IdempotencyError, IdempotencyRecord, IdempotencyStatus, IdempotencyStore,
@@ -80,9 +79,6 @@ pub use inflight_store::{InflightMessage, InflightStore, InflightStoreError, inf
 pub(crate) use local_delivery::RoutedDeliveryLanes;
 #[cfg(test)]
 pub(crate) use local_delivery::subscribe_test_client;
-pub use lwt::{
-    LwtAction, LwtError, LwtPrepared, LwtPublisher, determine_lwt_action, generate_lwt_token,
-};
 pub use message_processor::{HeartbeatUpdate, MessageProcessor, ProcessingBatch};
 pub use migration::{
     MigrationCheckpoint, MigrationError, MigrationManager, MigrationPhase, MigrationState,
@@ -125,9 +121,7 @@ pub use retained_store::{
 };
 pub use retained_sync::{LocalRetainedWriter, RetainedEchoes};
 pub use session::{SessionData, SessionError, SessionStore, session_key, session_partition};
-pub(crate) use share_routing::{
-    BrokerView, LocalShare, RemoteForward, assign_share_groups, remote_forwards, share_members,
-};
+pub(crate) use share_routing::{BrokerView, LocalShare, RemoteForward, remote_forwards};
 pub use snapshot::{
     ChunkOutcome, SnapshotBuilder, SnapshotChunk, SnapshotComplete, SnapshotRequest,
     SnapshotSender, SnapshotStatus,

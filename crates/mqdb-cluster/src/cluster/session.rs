@@ -98,6 +98,8 @@ impl SessionData {
     pub fn set_will(&mut self, qos: u8, retain: bool, topic: &str, payload: &[u8]) {
         self.has_will = 1;
         self.lwt_published = 0;
+        self.lwt_token_present = 0;
+        self.lwt_token = [0u8; 16];
         self.will_qos = qos;
         self.will_retain = u8::from(retain);
         let topic_bytes = topic.as_bytes().to_vec();
@@ -118,44 +120,6 @@ impl SessionData {
         self.will_topic.clear();
         self.will_payload_len = 0;
         self.will_payload.clear();
-    }
-
-    pub fn mark_lwt_published(&mut self) {
-        self.lwt_published = 1;
-    }
-
-    #[must_use]
-    pub fn has_pending_lwt(&self) -> bool {
-        self.has_will != 0 && self.lwt_published == 0
-    }
-
-    pub fn set_lwt_token(&mut self, token: [u8; 16]) {
-        self.lwt_token_present = 1;
-        self.lwt_token = token;
-    }
-
-    #[must_use]
-    pub fn get_lwt_token(&self) -> Option<[u8; 16]> {
-        if self.lwt_token_present != 0 {
-            Some(self.lwt_token)
-        } else {
-            None
-        }
-    }
-
-    #[must_use]
-    pub fn has_lwt_token(&self) -> bool {
-        self.lwt_token_present != 0
-    }
-
-    #[must_use]
-    pub fn needs_lwt_publish(&self) -> bool {
-        self.has_will != 0 && self.lwt_published == 0 && self.lwt_token_present == 0
-    }
-
-    #[must_use]
-    pub fn lwt_in_progress(&self) -> bool {
-        self.has_will != 0 && self.lwt_published == 0 && self.lwt_token_present != 0
     }
 
     #[must_use]
@@ -343,19 +307,6 @@ impl SessionStore {
             .unwrap()
             .values()
             .filter(|s| s.connected_node == node_id.get())
-            .cloned()
-            .collect()
-    }
-
-    /// # Panics
-    /// Panics if the internal lock is poisoned.
-    #[must_use]
-    pub fn sessions_with_pending_lwt(&self) -> Vec<SessionData> {
-        self.sessions
-            .read()
-            .unwrap()
-            .values()
-            .filter(|s| s.has_pending_lwt())
             .cloned()
             .collect()
     }
@@ -723,29 +674,6 @@ mod tests {
         let session = store.get("client1").unwrap();
         assert!(session.is_connected());
         assert_eq!(session.last_seen, 2000);
-    }
-
-    #[test]
-    fn session_store_lwt_tracking() {
-        let store = SessionStore::new(node(1));
-        store.create_session("client1").unwrap();
-
-        store
-            .update("client1", |s| {
-                s.set_will(1, false, "lwt/topic", b"client died");
-            })
-            .unwrap();
-
-        let pending = store.sessions_with_pending_lwt();
-        assert_eq!(pending.len(), 1);
-        assert_eq!(pending[0].client_id_str(), "client1");
-
-        store
-            .update("client1", SessionData::mark_lwt_published)
-            .unwrap();
-
-        let pending = store.sessions_with_pending_lwt();
-        assert!(pending.is_empty());
     }
 
     #[test]

@@ -3643,6 +3643,9 @@ async fn disconnect_of_a_taken_over_connection_keeps_the_new_one_routable() {
         .on_client_connect(session_connect("tablet", false, 0))
         .await;
     handler
+        .on_client_subscribe(session_subscribe("tablet", "plant/temp"))
+        .await;
+    handler
         .on_client_disconnect(session_disconnect("tablet"))
         .await;
 

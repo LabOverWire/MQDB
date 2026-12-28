@@ -145,7 +145,6 @@ impl ClusteredAgent {
         #[cfg(not(feature = "http-api"))]
         let _ = (service_username, service_password);
 
-        self.recover_pending_lwts().await;
         self.controller.write().await.load_stored_change_events();
         self.recover_pending_outbox().await;
 
@@ -778,79 +777,6 @@ impl ClusteredAgent {
             .await
             .replay_cascade_entries(&cascade_entries)
             .await;
-    }
-
-    async fn recover_pending_lwts(&self) {
-        use crate::cluster::{ForwardTarget, ForwardedPublish, LwtPublisher, PublishRouter};
-
-        let ctrl = self.controller.read().await;
-        let lwt_publisher = LwtPublisher::new(&ctrl.stores().sessions);
-        let pending = lwt_publisher.recover_pending_lwts();
-
-        if pending.is_empty() {
-            return;
-        }
-
-        info!(
-            count = pending.len(),
-            "recovering pending LWTs from previous crash"
-        );
-
-        let router = PublishRouter::new(&ctrl.stores().topics);
-        let transport = ctrl.transport().clone();
-        let node_id = self.node_id;
-
-        for lwt in pending {
-            let wildcards = ctrl.stores().wildcards.match_topic(&lwt.topic);
-            let route = router.route_with_wildcards(&lwt.topic, &wildcards);
-
-            let remote_nodes = ctrl.remote_targets(
-                route
-                    .targets
-                    .into_iter()
-                    .map(|target| ForwardTarget::new(target.client_id, target.qos)),
-            );
-            let members = crate::cluster::share_members(
-                &ctrl.stores().topics,
-                &ctrl.stores().wildcards,
-                &lwt.topic,
-            );
-            let share_nodes = crate::cluster::assign_share_groups(
-                &members,
-                &std::collections::HashSet::new(),
-                |client_id| {
-                    ctrl.connected_node(client_id)
-                        .filter(|node| *node != node_id)
-                },
-                |_| true,
-                |_| 0,
-            );
-
-            for (target_node, forward) in crate::cluster::remote_forwards(remote_nodes, share_nodes)
-            {
-                let fwd = ForwardedPublish::new(
-                    node_id,
-                    lwt.topic.clone(),
-                    lwt.qos,
-                    lwt.retain,
-                    lwt.payload.clone(),
-                    forward.targets,
-                )
-                .with_share_groups(forward.share_groups);
-                let fwd_msg = ClusterMessage::ForwardedPublish(fwd);
-                if let Err(e) = transport.send(target_node, fwd_msg).await {
-                    warn!(target = target_node.get(), error = %e, "failed to forward recovered LWT");
-                } else {
-                    debug!(target = target_node.get(), topic = %lwt.topic, "forwarded recovered LWT to node");
-                }
-            }
-
-            if let Err(e) = lwt_publisher.complete_lwt(&lwt.client_id, lwt.token) {
-                warn!(client_id = %lwt.client_id, error = %e, "failed to mark recovered LWT as published");
-            } else {
-                info!(client_id = %lwt.client_id, topic = %lwt.topic, "recovered and published pending LWT");
-            }
-        }
     }
 }
 

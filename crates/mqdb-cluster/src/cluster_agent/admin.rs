@@ -24,7 +24,7 @@ impl ClusteredAgent {
             warn!(topic = %req.topic, "admin request without response topic");
             return;
         };
-        if let Some(authorizer) = self.reply_authorizer.get()
+        if let Some(authorizer) = self.publish_authorizer.get()
             && !authorizer
                 .authorize_publish(
                     req.client_id.as_deref().unwrap_or_default(),
@@ -1355,7 +1355,7 @@ mod tests {
         let address = start_protected_broker(std::sync::Arc::clone(&protection)).await;
         let data_dir = tempfile::tempdir().unwrap();
         let agent = single_node_agent(data_dir.path());
-        assert!(agent.reply_authorizer.set(protection).is_ok());
+        assert!(agent.publish_authorizer.set(protection).is_ok());
         let admin_client = mqtt5::MqttClient::new("mqdb-admin-1");
         admin_client
             .connect_with_options(

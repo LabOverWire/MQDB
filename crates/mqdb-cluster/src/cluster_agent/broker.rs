@@ -131,7 +131,7 @@ impl ClusteredAgent {
                 .with_presence(self.presence)
                 .with_retained_echoes(Arc::clone(&self.retained_echoes))
                 .with_broker_view(Arc::clone(&self.broker_view))
-                .with_reply_authorizer(Arc::clone(&self.reply_authorizer)),
+                .with_publish_authorizer(Arc::clone(&self.publish_authorizer)),
         );
         Ok(self.configure_broker_with_auth(
             event_handler,
@@ -304,8 +304,8 @@ impl ClusteredAgent {
             );
         }
 
-        if self.reply_authorizer.set(broker.auth_provider()).is_err() {
-            warn!("reply authorizer already set, keeping the first broker's provider");
+        if self.publish_authorizer.set(broker.auth_provider()).is_err() {
+            warn!("publish authorizer already set, keeping the first broker's provider");
         }
 
         Ok((broker, auth_providers))
