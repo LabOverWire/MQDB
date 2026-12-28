@@ -2,33 +2,43 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use super::super::PublishProperties;
-use mqtt5::WillProperties;
+use super::qos_to_u8;
+use mqtt5::broker::events::ClientConnectEvent;
 use mqtt5::broker::storage::ClientSession;
-use std::collections::HashMap;
-use std::sync::{Mutex, PoisonError};
+use mqtt5::{QoS, WillProperties};
 
 const SENDER_PROPERTY: &str = "x-mqtt-sender";
 const CLIENT_ID_PROPERTY: &str = "x-mqtt-client-id";
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(super) struct ConnectedWill {
-    topic: String,
-    payload: Vec<u8>,
+    pub(super) topic: String,
+    pub(super) payload: Vec<u8>,
+    pub(super) qos: u8,
+    pub(super) retain: bool,
     properties: WillProperties,
 }
 
 impl ConnectedWill {
-    pub(super) fn from_session(session: &ClientSession) -> Option<Self> {
-        let will = session.will_message.as_ref()?;
+    pub(super) fn of(event: &ClientConnectEvent, stored: Option<&ClientSession>) -> Option<Self> {
+        let topic = event.will_topic.as_ref()?.to_string();
+        let payload = event
+            .will_payload
+            .as_ref()
+            .map(|payload| payload.to_vec())
+            .unwrap_or_default();
+        let properties = stored
+            .and_then(|session| session.will_message.as_ref())
+            .filter(|will| will.topic == topic && will.payload == payload)
+            .map(|will| will.properties.clone())
+            .unwrap_or_default();
         Some(Self {
-            topic: will.topic.clone(),
-            payload: will.payload.clone(),
-            properties: will.properties.clone(),
+            topic,
+            payload,
+            qos: qos_to_u8(event.will_qos.unwrap_or(QoS::AtMostOnce)),
+            retain: event.will_retain.unwrap_or(false),
+            properties,
         })
-    }
-
-    pub(super) fn is_for(&self, topic: &str, payload: &[u8]) -> bool {
-        self.topic == topic && self.payload == payload
     }
 
     pub(super) fn publish_properties(&self) -> PublishProperties {
@@ -61,31 +71,6 @@ impl ConnectedWill {
     }
 }
 
-#[derive(Debug, Default)]
-pub(super) struct LocalWills {
-    connected: Mutex<HashMap<String, ConnectedWill>>,
-}
-
-impl LocalWills {
-    pub(super) fn connected(&self, client_id: &str, will: Option<ConnectedWill>) {
-        let mut connected = self
-            .connected
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        match will {
-            Some(will) => connected.insert(client_id.to_string(), will),
-            None => connected.remove(client_id),
-        };
-    }
-
-    pub(super) fn disconnected(&self, client_id: &str) -> Option<ConnectedWill> {
-        self.connected
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(client_id)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::super::ClusterEventHandler;
@@ -93,11 +78,19 @@ mod tests {
     use crate::cluster::share_routing::BrokerView;
     use crate::cluster::transport::ClusterMessage;
     use crate::cluster::{ForwardedPublish, NodeId, PartitionId};
-    use mqtt5::broker::events::{BrokerEventHandler, ClientConnectEvent, ClientDisconnectEvent};
+    use mqtt5::broker::acl::{AclManager, AclRule, Permission};
+    use mqtt5::broker::auth::{AuthProvider, ComprehensiveAuthProvider, PasswordAuthProvider};
+    use mqtt5::broker::events::{
+        BrokerEventHandler, ClientConnectEvent, ClientDisconnectEvent, ClientSubscribeEvent,
+        SubAckReasonCode, SubscriptionInfo,
+    };
     use mqtt5::broker::router::MessageRouter;
     use mqtt5::broker::storage::{ClientSession, DynamicStorage, MemoryBackend, StorageBackend};
     use mqtt5::{QoS, WillMessage, WillProperties};
+    use std::future::Future;
+    use std::pin::Pin;
     use std::sync::{Arc, Mutex, OnceLock};
+    use std::task::Poll;
 
     const HOLDER: &str = "holder";
     const WILL_TOPIC: &str = "allowed/will-b";
@@ -165,7 +158,7 @@ mod tests {
         }
     }
 
-    async fn connect(harness: &Harness) {
+    async fn connect(harness: &Harness, user: &str) {
         harness
             .storage
             .store_session(ClientSession::new_with_will(
@@ -180,7 +173,7 @@ mod tests {
             .handler
             .on_client_connect(ClientConnectEvent {
                 client_id: HOLDER.into(),
-                user_id: Some("alice".into()),
+                user_id: Some(user.into()),
                 clean_start: false,
                 session_expiry_interval: 300,
                 will_topic: Some(WILL_TOPIC.into()),
@@ -191,12 +184,12 @@ mod tests {
             .await;
     }
 
-    async fn drop_connection(harness: &Harness) {
+    async fn drop_connection(harness: &Harness, user: &str) {
         harness
             .handler
             .on_client_disconnect(ClientDisconnectEvent {
                 client_id: HOLDER.into(),
-                user_id: Some("alice".into()),
+                user_id: Some(user.into()),
                 reason: mqtt5::types::ReasonCode::UnspecifiedError,
                 unexpected: true,
             })
@@ -220,8 +213,8 @@ mod tests {
     #[tokio::test]
     async fn a_will_forwarded_to_another_node_keeps_its_properties_and_sender() {
         let harness = harness();
-        connect(&harness).await;
-        drop_connection(&harness).await;
+        connect(&harness, "alice").await;
+        drop_connection(&harness, "alice").await;
 
         let forwarded = forwarded_wills(&harness.outbox);
         assert_eq!(forwarded.len(), 1, "{forwarded:?}");
@@ -249,6 +242,364 @@ mod tests {
         let decoded = ForwardedPublish::from_bytes(&fwd.to_bytes()).unwrap();
         assert_eq!(decoded.properties(), fwd.properties());
         assert_eq!(decoded.user_properties, fwd.user_properties);
+    }
+
+    fn clean_connect(user: &str, payload: &'static [u8]) -> ClientConnectEvent {
+        ClientConnectEvent {
+            client_id: HOLDER.into(),
+            user_id: Some(user.into()),
+            clean_start: true,
+            session_expiry_interval: 0,
+            will_topic: Some(WILL_TOPIC.into()),
+            will_payload: Some(payload.into()),
+            will_qos: Some(QoS::AtLeastOnce),
+            will_retain: Some(false),
+        }
+    }
+
+    fn unexpected_drop(user: &str) -> ClientDisconnectEvent {
+        ClientDisconnectEvent {
+            client_id: HOLDER.into(),
+            user_id: Some(user.into()),
+            reason: mqtt5::types::ReasonCode::UnspecifiedError,
+            unexpected: true,
+        }
+    }
+
+    async fn queues_on_the_lock<F: Future + ?Sized>(future: &mut Pin<Box<F>>) -> bool {
+        std::future::poll_fn(|context| Poll::Ready(future.as_mut().poll(context).is_pending()))
+            .await
+    }
+
+    async fn held_session(harness: &Harness) -> Option<(bool, Vec<u8>)> {
+        let ctrl = harness.handler.controller.read().await;
+        let session = ctrl.stores().sessions.get(HOLDER)?;
+        Some((session.is_connected(), session.will_payload.clone()))
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_client_that_reconnects_while_its_will_is_sent_keeps_its_new_session() {
+        let harness = harness();
+        let handler = &harness.handler;
+        handler
+            .on_client_connect(clean_connect("alice", b"first"))
+            .await;
+        let connection = handler.connections.current(HOLDER);
+
+        let mut ctrl = handler.controller.write().await;
+        ctrl.stores().sessions.mark_disconnected(HOLDER, 1).unwrap();
+        ctrl.stores().client_locations.disconnect_here(HOLDER);
+        ctrl.forget_local_connect(HOLDER);
+        let mut reconnect = handler.on_client_connect(clean_connect("alice", b"second"));
+        let queued = queues_on_the_lock(&mut reconnect).await;
+        tokio::join!(
+            handler.publish_will(ctrl, HOLDER, connection.as_ref(), &[]),
+            reconnect
+        );
+
+        assert_eq!(
+            (
+                queued,
+                forwarded_wills(&harness.outbox).len(),
+                held_session(&harness).await,
+            ),
+            (true, 1, Some((true, b"second".to_vec())))
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_client_that_reconnects_and_drops_while_its_will_is_sent_keeps_its_stored_session() {
+        let harness = harness();
+        let handler = &harness.handler;
+        handler
+            .on_client_connect(clean_connect("alice", b"first"))
+            .await;
+        let connection = handler.connections.current(HOLDER);
+
+        let mut ctrl = handler.controller.write().await;
+        ctrl.stores().sessions.mark_disconnected(HOLDER, 1).unwrap();
+        ctrl.stores().client_locations.disconnect_here(HOLDER);
+        ctrl.forget_local_connect(HOLDER);
+        let mut persistent = handler.on_client_connect(ClientConnectEvent {
+            session_expiry_interval: 300,
+            ..clean_connect("alice", b"second")
+        });
+        let reconnect_queued = queues_on_the_lock(&mut persistent).await;
+        let mut second_drop: Pin<Box<dyn Future<Output = ()> + '_>> = Box::pin(async {
+            let mut ctrl = handler.controller.write().await;
+            ctrl.stores().sessions.mark_disconnected(HOLDER, 2).unwrap();
+            ctrl.stores().client_locations.disconnect_here(HOLDER);
+            ctrl.forget_local_connect(HOLDER);
+        });
+        let drop_queued = queues_on_the_lock(&mut second_drop).await;
+        tokio::join!(
+            handler.publish_will(ctrl, HOLDER, connection.as_ref(), &[]),
+            persistent,
+            second_drop
+        );
+
+        assert_eq!(
+            (reconnect_queued, drop_queued, held_session(&harness).await,),
+            (true, true, Some((false, b"second".to_vec())))
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_late_disconnect_leaves_the_will_of_the_next_connection_alone() {
+        let mut harness = harness();
+        let authorizer = Arc::new(OnceLock::new());
+        assert!(
+            authorizer
+                .set(only_alice_may_publish_the_will().await)
+                .is_ok()
+        );
+        harness.handler = harness.handler.with_publish_authorizer(authorizer);
+        let handler = &harness.handler;
+        handler
+            .on_client_connect(clean_connect("alice", b"first"))
+            .await;
+
+        let guard = handler.controller.write().await;
+        let mut late = handler.on_client_disconnect(unexpected_drop("alice"));
+        let late_queued = queues_on_the_lock(&mut late).await;
+        let mut next = handler.on_client_connect(clean_connect("bob", b"second"));
+        let next_queued = queues_on_the_lock(&mut next).await;
+        drop(guard);
+        tokio::join!(next, late);
+
+        assert_eq!(
+            (
+                late_queued,
+                next_queued,
+                forwarded_wills(&harness.outbox)
+                    .into_iter()
+                    .filter(|(_, will)| will.payload == b"second")
+                    .count(),
+                held_session(&harness).await,
+            ),
+            (true, true, 0, Some((true, b"second".to_vec())))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_will_is_checked_and_sent_for_the_user_of_the_connection_that_set_it() {
+        let mut senders = Vec::new();
+        for (first, second) in [("alice", "bob"), ("bob", "alice")] {
+            let mut harness = harness();
+            let authorizer = Arc::new(OnceLock::new());
+            assert!(
+                authorizer
+                    .set(only_alice_may_publish_the_will().await)
+                    .is_ok()
+            );
+            harness.handler = harness.handler.with_publish_authorizer(authorizer);
+            connect(&harness, first).await;
+            connect(&harness, second).await;
+            drop_connection(&harness, second).await;
+            drop_connection(&harness, first).await;
+            senders.push(
+                forwarded_wills(&harness.outbox)
+                    .into_iter()
+                    .flat_map(|(_, will)| will.user_properties)
+                    .filter(|(key, _)| key == "x-mqtt-sender")
+                    .map(|(_, sender)| sender)
+                    .collect::<Vec<_>>(),
+            );
+        }
+        assert_eq!(senders, vec![Vec::new(), vec!["alice".to_string()]]);
+    }
+
+    #[tokio::test]
+    async fn a_connection_sends_its_own_will_whatever_another_node_wrote_to_the_session() {
+        let mut sent = Vec::new();
+        for replaced_will in [None, Some(b"other".as_slice())] {
+            let harness = harness();
+            connect(&harness, "alice").await;
+            harness
+                .handler
+                .controller
+                .write()
+                .await
+                .stores()
+                .sessions
+                .update(HOLDER, |session| {
+                    session.set_connected(false, node(2), 1);
+                    if let Some(payload) = replaced_will {
+                        session.set_will(1, false, WILL_TOPIC, payload);
+                    }
+                })
+                .unwrap();
+            drop_connection(&harness, "alice").await;
+            sent.push(
+                forwarded_wills(&harness.outbox)
+                    .into_iter()
+                    .map(|(_, will)| will.payload)
+                    .collect::<Vec<_>>(),
+            );
+        }
+        assert_eq!(sent, vec![vec![b"gone".to_vec()], vec![b"gone".to_vec()]]);
+    }
+
+    #[tokio::test]
+    async fn each_new_will_of_a_resumed_session_is_forwarded() {
+        let harness = harness();
+        for payload in [b"first".as_slice(), b"second"] {
+            harness
+                .handler
+                .on_client_connect(ClientConnectEvent {
+                    clean_start: false,
+                    session_expiry_interval: 300,
+                    ..clean_connect("alice", payload)
+                })
+                .await;
+            drop_connection(&harness, "alice").await;
+        }
+        assert_eq!(
+            forwarded_wills(&harness.outbox)
+                .into_iter()
+                .map(|(_, will)| will.payload)
+                .collect::<Vec<_>>(),
+            vec![b"first".to_vec(), b"second".to_vec()]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_session_that_ends_is_removed_and_only_an_unexpected_end_sends_its_will() {
+        let mut outcomes = Vec::new();
+        for unexpected in [false, true] {
+            let harness = harness();
+            harness
+                .handler
+                .on_client_connect(clean_connect("alice", b"gone"))
+                .await;
+            harness
+                .handler
+                .on_client_disconnect(ClientDisconnectEvent {
+                    unexpected,
+                    ..unexpected_drop("alice")
+                })
+                .await;
+            outcomes.push((
+                forwarded_wills(&harness.outbox).len(),
+                held_session(&harness).await,
+                harness.handler.connections.current(HOLDER).is_none(),
+            ));
+        }
+        assert_eq!(outcomes, vec![(0, None, true), (1, None, true)]);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_client_that_connects_to_another_node_while_its_will_is_sent_keeps_its_session() {
+        let harness = harness();
+        let handler = &harness.handler;
+        handler
+            .on_client_connect(clean_connect("alice", b"first"))
+            .await;
+        let connection = handler.connections.current(HOLDER);
+
+        let ctrl = handler.controller.write().await;
+        ctrl.stores().sessions.mark_disconnected(HOLDER, 1).unwrap();
+        let mut moved: Pin<Box<dyn Future<Output = ()> + '_>> = Box::pin(async {
+            let ctrl = handler.controller.write().await;
+            ctrl.stores()
+                .sessions
+                .update(HOLDER, |session| {
+                    session.set_connected(true, node(2), 2);
+                    session.set_will(1, false, WILL_TOPIC, b"second");
+                })
+                .unwrap();
+        });
+        let queued = queues_on_the_lock(&mut moved).await;
+        tokio::join!(
+            handler.publish_will(ctrl, HOLDER, connection.as_ref(), &[]),
+            moved
+        );
+
+        assert_eq!(
+            (queued, held_session(&harness).await),
+            (true, Some((true, b"second".to_vec())))
+        );
+    }
+
+    async fn subscriptions_after_reconnecting(session_held_by: NodeId) -> usize {
+        let harness = harness();
+        let handler = &harness.handler;
+        handler
+            .on_client_connect(clean_connect("alice", b"first"))
+            .await;
+        handler
+            .on_client_subscribe(ClientSubscribeEvent {
+                client_id: HOLDER.into(),
+                subscriptions: vec![SubscriptionInfo {
+                    topic_filter: "news/a".into(),
+                    qos: QoS::AtLeastOnce,
+                    result: SubAckReasonCode::GrantedQoS1,
+                }],
+            })
+            .await;
+        handler
+            .controller
+            .write()
+            .await
+            .stores()
+            .sessions
+            .update(HOLDER, |session| {
+                session.set_connected(false, session_held_by, 1);
+            })
+            .unwrap();
+        handler
+            .on_client_connect(ClientConnectEvent {
+                clean_start: false,
+                session_expiry_interval: 300,
+                ..clean_connect("alice", b"second")
+            })
+            .await;
+        let ctrl = handler.controller.read().await;
+        ctrl.stores().topics.get_subscribers("news/a").len()
+    }
+
+    #[tokio::test]
+    async fn only_a_session_that_ended_on_this_node_loses_its_subscriptions_on_reconnect() {
+        assert_eq!(
+            (
+                subscriptions_after_reconnecting(node(1)).await,
+                subscriptions_after_reconnecting(node(2)).await,
+            ),
+            (0, 1)
+        );
+    }
+
+    async fn only_alice_may_publish_the_will() -> Arc<dyn AuthProvider> {
+        let acl = AclManager::new();
+        acl.add_rule(AclRule::new(
+            "alice".to_string(),
+            WILL_TOPIC.to_string(),
+            Permission::Write,
+        ))
+        .await;
+        Arc::new(ComprehensiveAuthProvider::with_providers(
+            PasswordAuthProvider::new(),
+            acl,
+        ))
+    }
+
+    #[tokio::test]
+    async fn a_will_is_forwarded_only_when_its_client_may_publish_to_the_topic() {
+        let mut outcomes = Vec::new();
+        for user in ["alice", "bob"] {
+            let mut harness = harness();
+            let authorizer = Arc::new(OnceLock::new());
+            assert!(
+                authorizer
+                    .set(only_alice_may_publish_the_will().await)
+                    .is_ok()
+            );
+            harness.handler = harness.handler.with_publish_authorizer(authorizer);
+            connect(&harness, user).await;
+            drop_connection(&harness, user).await;
+            outcomes.push((user, forwarded_wills(&harness.outbox).len()));
+        }
+        assert_eq!(outcomes, vec![("alice", 1), ("bob", 0)]);
     }
 }
 
@@ -364,12 +715,13 @@ mod takeover_race {
 
     fn cached(handler: &ClusterEventHandler<MockTransport>) -> Option<String> {
         handler
-            .wills
-            .connected
-            .lock()
-            .unwrap()
-            .get(HOLDER)
-            .and_then(|w| w.properties.content_type.clone())
+            .connections
+            .current(HOLDER)?
+            .will
+            .as_ref()?
+            .properties
+            .content_type
+            .clone()
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -402,7 +754,8 @@ mod takeover_race {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn a_will_replaced_by_a_reconnect_never_carries_the_old_wills_properties() {
+    async fn a_late_disconnect_sends_its_own_will_and_not_that_of_the_connection_that_replaced_it()
+    {
         let (handler, outbox, storage) = setup();
         store(&storage, "w1").await;
         handler.on_client_connect(connect_event("w1")).await;
@@ -425,36 +778,38 @@ mod takeover_race {
             tokio::task::yield_now().await;
         }
 
-        let carried_old_properties = forwarded(&outbox).iter().any(|f| {
-            f.properties()
-                .and_then(|p| p.content_type.clone())
-                .as_deref()
-                == Some("ct-w1")
-        });
         assert_eq!(
             (
                 old_done,
                 new_done,
                 done,
-                forwarded(&outbox).len(),
-                carried_old_properties
+                forwarded(&outbox)
+                    .into_iter()
+                    .map(|will| will.payload)
+                    .collect::<Vec<_>>()
             ),
-            (false, false, (true, true), 1, false)
+            (false, false, (true, true), vec![b"payload-w1".to_vec()])
         );
     }
 
     #[test]
-    fn a_cached_will_belongs_only_to_its_own_topic_and_payload() {
-        let mut session = ClientSession::new_with_will(HOLDER, true, Some(0), Some(will("w1")));
-        session.mark_connected(1);
-        let cached = super::ConnectedWill::from_session(&session).unwrap();
+    fn a_will_takes_the_stored_properties_only_of_its_own_topic_and_payload() {
+        let session = ClientSession::new_with_will(HOLDER, true, Some(0), Some(will("w1")));
+        let content_type = |event: &ClientConnectEvent| {
+            super::ConnectedWill::of(event, Some(&session))
+                .and_then(|will| will.properties.content_type)
+        };
+        let other_topic = ClientConnectEvent {
+            will_topic: Some("other/topic".into()),
+            ..connect_event("w1")
+        };
         assert_eq!(
             (
-                cached.is_for(WILL_TOPIC, b"payload-w1"),
-                cached.is_for("other/topic", b"payload-w1"),
-                cached.is_for(WILL_TOPIC, b"payload-w2"),
+                content_type(&connect_event("w1")),
+                content_type(&other_topic),
+                content_type(&connect_event("w2")),
             ),
-            (true, false, false)
+            (Some("ct-w1".to_string()), None, None)
         );
     }
 }

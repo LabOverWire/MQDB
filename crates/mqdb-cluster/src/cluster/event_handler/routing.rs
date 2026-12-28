@@ -7,18 +7,19 @@ use super::super::node_controller::{
 use super::super::protocol::PresenceBroadcast;
 use super::super::transport::{ClusterMessage, ClusterTransport};
 use super::super::{
-    ForwardTarget, ForwardedPublish, LwtPublisher, NodeId, PublishRouter, SubscriptionType,
+    ForwardTarget, ForwardedPublish, NodeId, PublishRouter, SubscriptionType,
     TopicSubscriptionBroadcast, WildcardBroadcast,
 };
-use super::will::ConnectedWill;
 use super::{
-    ClusterEventHandler, LwtForwardingData, broadcast_or_warn, clear_client_subscriptions,
-    handle_clean_session_cleanup, qos_to_u8, remove_session,
+    ClusterEventHandler, LocalConnection, broadcast_or_warn, handle_clean_session_cleanup,
+    qos_to_u8,
 };
 use crate::cluster::{LocalShare, PublishProperties, RemoteForward, remote_forwards};
 use mqdb_agent::response_limit::{ReplyKind, fit_write_reply};
 use mqtt5::broker::events::ClientPublishEvent;
+use mqtt5::broker::storage::ClientSession;
 use std::collections::HashMap;
+use std::sync::Arc;
 use tokio::sync::RwLockWriteGuard;
 use tracing::{debug, trace, warn};
 
@@ -172,18 +173,24 @@ impl<T: ClusterTransport + 'static> ClusterEventHandler<T> {
         }
     }
 
+    async fn may_publish(&self, client_id: &str, user_id: Option<&str>, topic: &str) -> bool {
+        match self.publish_authorizer.get() {
+            Some(authorizer) => {
+                authorizer
+                    .authorize_publish(client_id, user_id, topic)
+                    .await
+            }
+            None => true,
+        }
+    }
+
     pub(super) async fn handle_db_publish(&self, node_id: NodeId, event: &ClientPublishEvent) {
         use super::super::db_handler::{DbPublishResult, MqttRequestContext};
 
         debug!(topic = %event.topic, "handling $DB/ request");
         if let Some(response_topic) = event.response_topic.as_deref()
-            && let Some(authorizer) = self.reply_authorizer.get()
-            && !authorizer
-                .authorize_publish(
-                    event.client_id.as_ref(),
-                    event.user_id.as_deref(),
-                    response_topic,
-                )
+            && !self
+                .may_publish(&event.client_id, event.user_id.as_deref(), response_topic)
                 .await
         {
             warn!(
@@ -418,134 +425,98 @@ impl<T: ClusterTransport + 'static> ClusterEventHandler<T> {
         }
     }
 
-    pub(super) fn prepare_lwt_forwarding(
-        &self,
-        ctrl: &NodeController<T>,
-        client_id: &str,
-        held: &[LocalShare],
-    ) -> Option<LwtForwardingData<T>> {
-        let lwt_publisher = LwtPublisher::new(&ctrl.stores().sessions);
-        let prepared = lwt_publisher.prepare_lwt(client_id);
-
-        debug!(
-            client_id,
-            has_lwt = prepared.as_ref().is_ok_and(Option::is_some),
-            "checking LWT conditions"
-        );
-
-        let Ok(Some(lwt)) = prepared else {
-            return None;
-        };
-
-        debug!(client_id, topic = %lwt.topic, qos = lwt.qos, "routing LWT to subscribers");
-
-        let wildcards = ctrl.stores().wildcards.match_topic(&lwt.topic);
-        let router = PublishRouter::new(&ctrl.stores().topics);
-        let route = router.route_with_wildcards(&lwt.topic, &wildcards);
-
-        let remote_nodes = ctrl.remote_targets(
-            route
-                .targets
-                .into_iter()
-                .map(|t| ForwardTarget::new(t.client_id, t.qos)),
-        );
-
-        let share_nodes = self.share_assignment(ctrl, &lwt.topic, held);
-
-        let is_clean_session = ctrl
-            .stores()
-            .sessions
-            .get(client_id)
-            .is_some_and(|s| s.is_clean_session());
-
-        Some(LwtForwardingData {
-            transport: ctrl.transport().clone(),
-            topic: lwt.topic,
-            qos: lwt.qos,
-            retain: lwt.retain,
-            payload: lwt.payload,
-            token: lwt.token,
-            remote_nodes,
-            share_nodes,
-            is_clean_session,
-        })
-    }
-
-    pub(super) async fn stored_will(&self, client_id: &str) -> Option<ConnectedWill> {
+    pub(super) async fn stored_session(&self, client_id: &str) -> Option<ClientSession> {
         let view = self.broker_view.get()?;
         match view.stored_session(client_id).await {
-            Ok(session) => session.as_ref().and_then(ConnectedWill::from_session),
+            Ok(session) => session,
             Err(error) => {
-                warn!(client_id, %error, "stored session unreadable, will forwarded without its properties");
+                warn!(client_id, %error, "stored session unreadable, a will is forwarded without its properties");
                 None
             }
         }
     }
 
-    pub(super) async fn will_shares(&self, client_id: &str) -> Vec<LocalShare> {
-        let will_topic = self
-            .controller
-            .read()
-            .await
+    pub(super) async fn publish_will(
+        &self,
+        ctrl: RwLockWriteGuard<'_, NodeController<T>>,
+        client_id: &str,
+        connection: Option<&Arc<LocalConnection>>,
+        held: &[LocalShare],
+    ) {
+        self.forward_will(ctrl, client_id, connection, held).await;
+
+        let mut ctrl = self.controller.write().await;
+        if !self.connections.is_current(client_id, connection) {
+            debug!(
+                client_id,
+                "client reconnected while its will was sent, keeping its session"
+            );
+            return;
+        }
+        self.connections.close(client_id);
+        let moved = ctrl
             .stores()
             .sessions
             .get(client_id)
-            .map(|session| String::from_utf8_lossy(&session.will_topic).to_string())
-            .filter(|topic| !topic.is_empty());
-        match will_topic {
-            Some(topic) => self.held_local_shares(&topic).await,
-            None => Vec::new(),
-        }
-    }
-
-    pub(super) async fn publish_will(
-        &self,
-        mut ctrl: RwLockWriteGuard<'_, NodeController<T>>,
-        client_id: &str,
-        user_id: Option<&str>,
-        will: Option<&ConnectedWill>,
-        held: &[LocalShare],
-    ) {
-        let Some(lwt_data) = self.prepare_lwt_forwarding(&ctrl, client_id, held) else {
-            handle_clean_session_cleanup(&mut ctrl, client_id).await;
-            return;
-        };
-        drop(ctrl);
-        let will = will.filter(|will| will.is_for(&lwt_data.topic, &lwt_data.payload));
-
-        Self::forward_publish_to_remotes(
-            &lwt_data.transport,
-            self.node_id,
-            &OutgoingPublish {
-                topic: &lwt_data.topic,
-                qos: lwt_data.qos,
-                retain: lwt_data.retain,
-                payload: &lwt_data.payload,
-                user_properties: will
-                    .map(|will| will.user_properties(client_id, user_id))
-                    .unwrap_or_default(),
-                properties: will
-                    .map(ConnectedWill::publish_properties)
-                    .unwrap_or_default(),
-            },
-            remote_forwards(lwt_data.remote_nodes, lwt_data.share_nodes),
-        )
-        .await;
-
-        let mut ctrl = self.controller.write().await;
-        let lwt_publisher = LwtPublisher::new(&ctrl.stores().sessions);
-        match lwt_publisher.complete_lwt(client_id, lwt_data.token) {
-            Ok(()) => debug!(client_id, "marked LWT as published"),
-            Err(e) => warn!(client_id, error = %e, "failed to mark LWT as published"),
-        }
-
-        if lwt_data.is_clean_session {
+            .is_some_and(|session| session.connected_node != self.node_id.get());
+        if moved {
             debug!(
                 client_id,
-                "clean_session disconnect - clearing subscriptions"
+                "client connected to another node while its will was sent, keeping its session"
             );
-            clear_client_subscriptions(&mut ctrl, client_id).await;
-            remove_session(&ctrl, client_id);
+            return;
+        }
+        handle_clean_session_cleanup(&mut ctrl, client_id).await;
+    }
+
+    pub(super) async fn forward_will(
+        &self,
+        ctrl: RwLockWriteGuard<'_, NodeController<T>>,
+        client_id: &str,
+        connection: Option<&Arc<LocalConnection>>,
+        held: &[LocalShare],
+    ) {
+        let Some((will, user_id)) = connection
+            .and_then(|departed| Some((departed.will.as_ref()?, departed.user_id.as_deref())))
+        else {
+            return;
+        };
+
+        debug!(client_id, topic = %will.topic, qos = will.qos, "routing will to subscribers");
+        let wildcards = ctrl.stores().wildcards.match_topic(&will.topic);
+        let route =
+            PublishRouter::new(&ctrl.stores().topics).route_with_wildcards(&will.topic, &wildcards);
+        let remote_nodes = ctrl.remote_targets(
+            route
+                .targets
+                .into_iter()
+                .map(|target| ForwardTarget::new(target.client_id, target.qos)),
+        );
+        let share_nodes = self.share_assignment(&ctrl, &will.topic, held);
+        let transport = ctrl.transport().clone();
+        drop(ctrl);
+
+        if self.may_publish(client_id, user_id, &will.topic).await {
+            Self::forward_publish_to_remotes(
+                &transport,
+                self.node_id,
+                &OutgoingPublish {
+                    topic: &will.topic,
+                    qos: will.qos,
+                    retain: will.retain,
+                    payload: &will.payload,
+                    user_properties: will.user_properties(client_id, user_id),
+                    properties: will.publish_properties(),
+                },
+                remote_forwards(remote_nodes, share_nodes),
+            )
+            .await;
+        } else {
+            warn!(
+                client_id,
+                topic = %will.topic,
+                "will not forwarded: the client may not publish to its topic"
+            );
         }
     }
 }
@@ -664,14 +635,14 @@ mod tests {
         let responses = Arc::clone(&ctrl.transport().local_responses);
         let node = ctrl.node_id();
         let ctrl = Arc::new(RwLock::new(ctrl));
-        let authorizer: crate::cluster::ReplyAuthorizer = Arc::new(std::sync::OnceLock::new());
+        let authorizer: crate::cluster::PublishAuthorizer = Arc::new(std::sync::OnceLock::new());
         let protection = mqdb_agent::topic_protection::TopicProtectionAuthProvider::new(
             Arc::new(mqtt5::broker::auth::AllowAllAuthProvider),
             std::collections::HashSet::new(),
         );
         assert!(authorizer.set(Arc::new(protection)).is_ok());
         let handler =
-            ClusterEventHandler::new(node, Arc::clone(&ctrl)).with_reply_authorizer(authorizer);
+            ClusterEventHandler::new(node, Arc::clone(&ctrl)).with_publish_authorizer(authorizer);
         (handler, ctrl, responses)
     }
 

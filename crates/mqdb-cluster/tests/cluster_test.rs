@@ -452,24 +452,6 @@ async fn session_store_basic_operations() {
     let session = store.get("client1").unwrap();
     assert!(!session.is_connected());
 
-    store
-        .update("client1", |s| {
-            s.set_will(1, true, "lwt/topic", b"goodbye");
-        })
-        .unwrap();
-
-    let pending = store.sessions_with_pending_lwt();
-    assert_eq!(pending.len(), 1);
-
-    store
-        .update(
-            "client1",
-            mqdb_cluster::cluster::SessionData::mark_lwt_published,
-        )
-        .unwrap();
-    let pending = store.sessions_with_pending_lwt();
-    assert!(pending.is_empty());
-
     let removed = store.remove("client1");
     assert!(removed.is_some());
     assert!(store.get("client1").is_none());
@@ -701,42 +683,6 @@ async fn wildcard_sys_topic_protection() {
 
     let matches = wildcards.match_topic("normal/topic");
     assert_eq!(matches.len(), 1);
-}
-
-#[tokio::test]
-async fn lwt_idempotency_lifecycle() {
-    use mqdb_cluster::cluster::{LwtAction, LwtPublisher, SessionStore, determine_lwt_action};
-
-    let node1 = NodeId::validated(1).unwrap();
-    let store = SessionStore::new(node1);
-
-    store.create_session("client-lwt").unwrap();
-    store
-        .update("client-lwt", |s| {
-            s.set_will(1, false, "lwt/goodbye", b"disconnected");
-        })
-        .unwrap();
-
-    let session = store.get("client-lwt").unwrap();
-    assert_eq!(determine_lwt_action(&session), LwtAction::Publish);
-
-    let publisher = LwtPublisher::new(&store);
-    let prepared = publisher.prepare_lwt("client-lwt").unwrap().unwrap();
-    assert_eq!(prepared.topic, "lwt/goodbye");
-    assert_eq!(prepared.payload, b"disconnected");
-
-    let session = store.get("client-lwt").unwrap();
-    assert_eq!(determine_lwt_action(&session), LwtAction::Skip);
-
-    let second = publisher.prepare_lwt("client-lwt").unwrap();
-    assert!(second.is_none());
-
-    publisher
-        .complete_lwt("client-lwt", prepared.token)
-        .unwrap();
-
-    let session = store.get("client-lwt").unwrap();
-    assert_eq!(determine_lwt_action(&session), LwtAction::AlreadyPublished);
 }
 
 #[tokio::test]

@@ -269,37 +269,27 @@ Deliver LWT messages when client disconnects unexpectedly.
 
 #### 9.1 SessionData LWT Fields (DONE)
 - [x] `has_will`, `will_qos`, `will_retain`, `will_topic`, `will_payload`
-- [x] `lwt_published` flag to prevent duplicate delivery
-- [x] `lwt_token_present`, `lwt_token` for idempotent publishing
+- [x] `lwt_published`, `lwt_token_present` and `lwt_token` stay in the record layout and are no longer read
 - [x] File: `crates/mqdb-cluster/src/cluster/session.rs`
 
-#### 9.2 LwtPublisher API (DONE)
-- [x] `prepare_lwt(client_id)` - sets token, returns `LwtPrepared` with topic/payload/qos/retain
-- [x] `complete_lwt(client_id, token)` - validates token, marks `lwt_published = true`
-- [x] `recover_pending_lwts()` - finds sessions with pending LWT (token set but not published)
-- [x] Token-based idempotency prevents duplicate LWT delivery on retry
-- [x] File: `crates/mqdb-cluster/src/cluster/lwt.rs`
+#### 9.2 Will of a Connection (DONE)
+- [x] The node a client is connected to keeps the will of that connection with its user (`LocalConnection`)
+- [x] The connection sends its own will, whatever another node writes to the session record
+- [x] File: `crates/mqdb-cluster/src/cluster/event_handler/will.rs`
 
 #### 9.3 Event Handler Integration (DONE)
-- [x] `on_client_disconnect()` calls `prepare_lwt()` for unexpected disconnects
+- [x] `on_client_disconnect()` calls `publish_will()` for unexpected disconnects
+- [x] The will is forwarded only when the client may publish to its topic
 - [x] LWT routed via TopicIndex + WildcardStore lookup
 - [x] Cross-node delivery via ForwardedPublish messages
-- [x] `complete_lwt()` called after routing completes
-- [x] File: `crates/mqdb-cluster/src/cluster/event_handler.rs`
-
-#### 9.4 Startup Recovery (DONE)
-- [x] `recover_pending_lwts()` called during cluster agent startup
-- [x] Pending LWTs from previous crash are re-routed and marked complete
-- [x] File: `crates/mqdb-cluster/src/cluster_agent/mod.rs`
+- [x] File: `crates/mqdb-cluster/src/cluster/event_handler/routing.rs`
 
 ### Tests
-- `lwt_triggered_on_death` - single-node LWT prepare/complete flow
-- `lwt_published_exactly_once` - idempotency with token validation
-- `cross_node_lwt_routing` - LWT forwarded to subscriber on remote node
+- `event_handler/will.rs` - which will is sent, its user, its permission check and reconnect races
 - `mqtt_lwt_death_detection` - end-to-end LWT delivery via MQTT protocol
 
 ### Known Limitations
-- LWT cleanup on clean disconnect not tested
+- A will whose forwarding is cut off by a node crash is not sent again after the restart
 
 ---
 

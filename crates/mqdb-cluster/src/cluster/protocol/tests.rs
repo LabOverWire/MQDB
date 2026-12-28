@@ -343,7 +343,10 @@ fn forwarded_publish_carries_its_assigned_share_groups() {
         vec![ForwardTarget::new("plain-a".to_string(), 1)],
     )
     .with_user_properties(vec![("trace".to_string(), "1".to_string())])
-    .with_share_groups(vec!["g".to_string(), "h".to_string()]);
+    .with_share(
+        vec!["g".to_string(), "h".to_string()],
+        PublishProperties::default(),
+    );
 
     let decoded = ForwardedPublish::from_bytes(&fwd.to_bytes()).unwrap();
 
@@ -362,7 +365,7 @@ fn forwarded_publish_carries_its_assigned_share_groups() {
 fn forwarded_publish_with_no_assigned_groups_is_told_to_serve_none() {
     let origin = NodeId::validated(2).unwrap();
     let fwd = ForwardedPublish::new(origin, "sh/x".to_string(), 1, false, b"m".to_vec(), vec![])
-        .with_share_groups(Vec::new());
+        .with_share(Vec::new(), PublishProperties::default());
 
     let decoded = ForwardedPublish::from_bytes(&fwd.to_bytes()).unwrap();
 
@@ -497,7 +500,7 @@ fn publish_properties_follow_the_share_groups_a_node_on_main_reads() {
     .with_user_properties(vec![("origin".to_string(), "will-test".to_string())]);
     let without_properties = plain
         .clone()
-        .with_share_groups(vec!["g".to_string()])
+        .with_share(vec!["g".to_string()], PublishProperties::default())
         .to_bytes();
     let with_properties = plain
         .with_share(
