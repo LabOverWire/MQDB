@@ -431,6 +431,8 @@ A record's id is its key and cannot be changed. An update ignores an `id` field 
 
 #### Sharing Operations
 
+A create from a non-admin sets the owner field to the sender when the payload leaves it out, and a create that carries any other value gets a 403 (`the ownership field 'x' must match the sender`) and stores nothing, in agent and cluster mode. A value equal to the sender is accepted. Admins and the internal service can still create a record with any owner or none.
+
 An update can't change a record's owner field unless it comes from an admin: an owner or `edit` grantee gets a 403 and nothing is applied, while a value equal to the stored one is allowed. In agent mode an admin with an unlocked vault gets the 403 too, and an `edit` grantee with an unlocked vault gets a 400 for any update.
 
 An owner can share any ownership-enabled entity (the motivating case is diagrams) with a named user at `view` or `edit`. Grants are stored in a server-managed `_shares` entity that is **not** reachable via generic CRUD — mutate them only through these topics. Agent and cluster mode both support them (see the cluster notes below); the embedded WASM build rejects these operations. Design: [docs/design/diagram-sharing.md](docs/design/diagram-sharing.md); manual tests: [docs/testing/17-sharing.md](docs/testing/17-sharing.md).

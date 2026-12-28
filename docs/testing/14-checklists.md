@@ -153,6 +153,8 @@ Run through this checklist to verify MQDB works completely:
 - [ ] Owner or editor update that changes the owner field returns 403 and applies nothing
 - [ ] Update with the owner field equal to the stored value succeeds
 - [ ] Admin update can change the owner field; in agent mode with the admin's vault unlocked it returns 403
+- [ ] Create without the owner field stores the sender as owner
+- [ ] Create with another owner value returns 403 and stores nothing; admin create with any owner succeeds
 - [ ] Internal (no sender) bypasses ownership
 - [ ] Ownership works across cluster nodes
 

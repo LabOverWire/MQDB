@@ -13,7 +13,7 @@ The original discussion proposed **user-scoped topic namespacing** (`$DB/u/{user
 
 ### What the Frontend Needs to Do
 
-1. **Add a `userId` field to diagrams on create**
+1. **Leave `userId` out of creates, or set it to the signed-in user** (the server fills it in)
 2. **Authenticate with real credentials** (not anonymous mode)
 3. That's it. The server handles everything else.
 
@@ -27,7 +27,7 @@ When a user authenticates via MQTT CONNECT (password, SCRAM, JWT, or OAuth), the
 - **Read/Update/Delete operations**: Reads the existing record and allows the request when `data.userId == sender`. Otherwise read is allowed with a `view` or `edit` share grant, update only with an `edit` grant, and delete never (agent: `transport_execute.rs` calls `crud.rs` `check_access` for read and update and the owner-only `check_ownership` for delete; cluster: `check_local_share_access` in `node_controller/sharing.rs` for reads and updates that arrive at the partition's primary, `check_forwarded_ownership` in `node_controller/db_ops.rs` for requests forwarded to it, and `check_cluster_ownership` in `db_handler/json_ops.rs` for deletes). A user without the required access gets 403. A record that does not exist returns 404 in both modes; in cluster mode that holds whenever the request is graded on the node holding the partition's primary role (a delete received on a replica is still graded against that replica's copy), and an update or delete, whether forwarded or not and whoever sends it, that reaches a node still waiting for that role gets a retryable 503. A delete of a missing record answers 404 before any FK side effect runs, for admins too. A non-empty update or delete payload that is not valid JSON, or that carries a malformed `_expected_version`, is refused with 400 before both of those checks. Read is **not** unrestricted.
 - **Owner field on update**: An update that would change `userId` gets 403 (`the ownership field 'userId' cannot be changed`) and nothing is applied, even when it also changes other fields: `_version` stays and no change event is sent. This covers the owner and a user with an `edit` share. A value equal to the stored one is allowed, so a client can send a whole record back; values are compared as JSON, so `7` and `"7"` differ. Setting the field on a record that has none counts as a change, and so does setting `null` on a record that holds another value; `null` on a record already holding `null` is equal and allowed. Whoever lacks access gets the same 403 or 404 as for any other update, whatever value they send. The comparison runs on the partition's primary against the record being updated. An admin can change the field, and when `sender` is absent the check does not run. Agent mode differs for a user with an unlocked vault: the owner gets the same refusal, an admin gets it too and so cannot change the field until their vault is locked, and anyone else, an `edit` grantee included, gets 400 `forbidden` whatever value they send, while a non-admin's update of a missing record gets 400 instead of 404. Those two 400s are how the vault path answers any update from a non-owner, not only one that touches this field. There is no transfer topic yet ([ownership-transfer.md](ownership-transfer.md)).
 - **Missing/null owner**: A record whose owner field is absent or null is **protected** — `None == Some(sender)` is false, so a non-admin without a share grant gets 403 (an admin can share such a record, and the grantee then has the granted access; delete stays admin-only). The not-owned treatment holds uniformly: the direct Read/Update/Delete path and the FK cascade path both treat a null/missing owner as not-owned (cascade set-nulls it instead of deleting). See [distributed-design.md → Owner-Aware Cascade](../distributed-design.md).
-- **Create operations**: No restriction on ownership-enabled entities; the frontend sets `userId` in the data payload. A child entity mapped with `--ownership-derive` (agent mode only) needs `edit` access to its parent to be created.
+- **Create operations**: A non-admin's create gets `userId = sender` when the payload leaves `userId` out. A create that carries any other value, `null` and other JSON types included, gets 403 (`the ownership field 'userId' must match the sender`) and nothing is stored; a value equal to the sender is accepted. Agent mode checks it in `transport_execute.rs`, also on the plaintext copy an unlocked vault keeps for constraints and indexes; cluster mode checks it on the node that receives the create (`handle_json_create` in `db_handler/json_ops.rs`) and again on the primary for a forwarded one (`handle_json_create_local` in `node_controller/db_ops.rs`). An admin can create with any owner or none. A child entity mapped with `--ownership-derive` (agent mode only) needs `edit` access to its parent to be created.
 - **Admin users**: Bypass all ownership checks. Admins see all records and can read/update/delete anything.
 - **Internal operations**: When `sender` is absent (replication, outbox, internal handlers), all checks are bypassed.
 
@@ -155,7 +155,7 @@ Admin users (specified via `--admin-users`) bypass all ownership restrictions:
 |-----------|-------------|------------|
 | List diagrams | Only own diagrams (diagrams shared with them come from `$DB/diagrams/shared`) | All diagrams |
 | Read diagram | Own diagrams, or ones shared with them at `view` or `edit` (403 otherwise) | Any diagram |
-| Create diagram | Allowed | Allowed |
+| Create diagram | Owned by the sender (403 if `userId` names anyone else) | Any owner or none |
 | Update diagram | Own diagrams, or ones shared with them at `edit` (403 otherwise) | Any diagram |
 | Delete diagram | Only own diagrams (403 otherwise), even with an `edit` grant | Any diagram |
 
@@ -206,7 +206,7 @@ mqdb dev test --ownership --nodes 3 --license /path/to/license.key
 |---------|-----------|
 | Topic restructuring | Not needed — server-side enforcement |
 | ACL per user | Not needed for ownership — only if you want topic-level isolation |
-| `userId` field | Add to `diagrams` entity on create |
+| `userId` field | Set by the server from the sender on create; a client may send its own id or leave it out |
 | Authentication | Required — anonymous mode incompatible |
 | Child entity isolation | No `userId` needed; enforced against the parent only with `--ownership-derive` (agent mode only) |
 | Admin access | `--admin-users` flag, bypasses all ownership |

@@ -800,3 +800,80 @@ async fn vault_update_with_another_id_keeps_the_key_in_its_constraint_data() {
     assert_eq!(merged["title"], "changed", "{merged}");
     assert_eq!(existing["id"], "note-1", "{existing}");
 }
+
+async fn vault_create(
+    db: &Database,
+    backend: &VaultBackendImpl,
+    ownership: &OwnershipConfig,
+    sender: &str,
+    data: serde_json::Value,
+) -> Response {
+    let request = Request::Create {
+        entity: "notes".to_string(),
+        data,
+    };
+    let (request, constraint) = backend
+        .encrypt_request(db, "notes", ownership, Some(sender), request)
+        .await
+        .expect("encrypt");
+    db.execute_with_sender(
+        request,
+        Some(sender),
+        None,
+        ownership,
+        &ScopeConfig::default(),
+        constraint,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn vault_create_takes_the_owner_from_the_sender() {
+    let (_td, db, ownership, backend) = setup(0).await;
+    seed_identity(&db, "u1").await;
+    backend
+        .admin_enable(&db, &ownership, "u1", "pw")
+        .await
+        .expect("enable");
+    db.add_not_null("notes".to_string(), "userId".to_string())
+        .await
+        .expect("not null");
+
+    let created = vault_create(
+        &db,
+        &backend,
+        &ownership,
+        "u1",
+        json!({"id": "note-1", "title": "secret"}),
+    )
+    .await;
+    let Response::Ok { data } = created else {
+        panic!("create without an owner was refused: {created:?}");
+    };
+    assert_eq!(data["userId"], "u1");
+    let at_rest = db
+        .read("notes".to_string(), "note-1".to_string(), vec![], None)
+        .await
+        .expect("read raw");
+    assert_eq!(at_rest["userId"], "u1");
+    assert_ne!(at_rest["title"], "secret");
+
+    let spoofed = vault_create(
+        &db,
+        &backend,
+        &ownership,
+        "u1",
+        json!({"id": "note-2", "userId": "bob", "title": "secret"}),
+    )
+    .await;
+    assert!(
+        matches!(&spoofed, Response::Error { code: 403, message }
+            if message == "the ownership field 'userId' must match the sender"),
+        "{spoofed:?}"
+    );
+    assert!(
+        db.read("notes".to_string(), "note-2".to_string(), vec![], None)
+            .await
+            .is_err()
+    );
+}

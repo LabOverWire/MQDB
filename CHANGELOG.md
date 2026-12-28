@@ -11,6 +11,7 @@ Each entry lists the date and the crate versions that were released.
 - With `RUST_LOG` unset, `mqdb agent start` and `mqdb cluster start` now log warnings and errors; before, they logged errors only, as other commands still do, and a set `RUST_LOG` replaces the default (#331). The cluster's per-10000 write and retained-set counter lines are now logged at debug instead of warn.
 - `mqdb passwd --stdout` prints the hashed line and no longer writes the `-f` file, as `mqdb scram --stdout` already did (#331). The status line both commands print on stderr no longer repeats the username.
 - `mqdb passwd` and `mqdb scram` refuse a username that is empty, contains `:` or a control character, starts with `#` or has surrounding whitespace; `mqdb scram` also refuses `,` (#331).
+- For an entity under `--ownership`, a non-admin's create that carries an owner field other than the sender, `null` included, now gets 403 (`the ownership field 'x' must match the sender`) and stores nothing, in agent and cluster mode (#462). A create without the field is stored with the sender as owner, and a value equal to the sender is accepted as before. Admins and the internal service can still create with any owner or none. Clients that set the owner on behalf of another user must do so as an admin. In a cluster, a node that receives the create checks it, and so does the primary for a forwarded one, so a create through a not yet upgraded node is still checked on an upgraded primary.
 
 ### Fixed
 

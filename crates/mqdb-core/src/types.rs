@@ -231,6 +231,28 @@ pub fn owner_change_refusal(
         .then(|| format!("the ownership field '{owner_field}' cannot be changed"))
 }
 
+/// # Errors
+/// Returns the refusal message when the create carries an owner other than the sender.
+pub fn claim_owner_on_create(
+    data: Value,
+    owner_field: &str,
+    sender: &str,
+) -> Result<Value, String> {
+    let Value::Object(mut fields) = data else {
+        return Ok(data);
+    };
+    match fields.get(owner_field) {
+        None => {
+            fields.insert(owner_field.to_string(), Value::String(sender.to_string()));
+            Ok(Value::Object(fields))
+        }
+        Some(Value::String(owner)) if owner == sender => Ok(Value::Object(fields)),
+        Some(_) => Err(format!(
+            "the ownership field '{owner_field}' must match the sender"
+        )),
+    }
+}
+
 pub const SHARES_ENTITY: &str = "_shares";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]

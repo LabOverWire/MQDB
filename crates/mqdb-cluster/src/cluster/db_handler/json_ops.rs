@@ -17,6 +17,7 @@ use super::DbRequestHandler;
 use super::helpers::{self, parse_projection};
 use mqdb_core::types::{
     AccessLevel, MAX_FILTERS, MAX_LIST_RESULTS, MAX_SORT_FIELDS, OwnershipDecision, SHARES_ENTITY,
+    claim_owner_on_create,
 };
 use serde_json::{Value, json};
 
@@ -614,6 +615,17 @@ impl DbRequestHandler {
         if let Value::Object(ref mut obj) = data {
             obj.remove("_version");
             obj.insert("_version".to_string(), Value::Number(1.into()));
+        }
+
+        if let OwnershipDecision::Check {
+            owner_field,
+            sender: uid,
+        } = self.ownership.evaluate(entity, sender)
+        {
+            data = match claim_owner_on_create(data, owner_field, uid) {
+                Ok(claimed) => claimed,
+                Err(message) => return JsonOpResult::Response(Self::json_error(403, &message)),
+            };
         }
 
         if let Some(err) = Self::reject_refused_create(entity, &data) {

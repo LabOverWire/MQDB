@@ -5,7 +5,9 @@ use crate::database::{
     CallerContext, Database, DerivedAccess, ListQuery, RowScope, UpdatePrecondition,
 };
 use mqdb_core::transport::{Request, Response, VaultConstraintData};
-use mqdb_core::types::{AccessLevel, OwnershipConfig, OwnershipDecision, ScopeConfig};
+use mqdb_core::types::{
+    AccessLevel, OwnershipConfig, OwnershipDecision, ScopeConfig, claim_owner_on_create,
+};
 use serde_json::Value;
 
 fn value_from_unit((): ()) -> Value {
@@ -60,20 +62,43 @@ impl Database {
         }
         match request {
             Request::Create { entity, data } => {
-                if let OwnershipDecision::Derive {
-                    parent_entity,
-                    fk_field,
-                    sender: uid,
-                } = ownership.evaluate(&entity, sender)
-                    && let Err(e) = self
-                        .check_derived_create(&data, parent_entity, fk_field, uid, ownership)
-                        .await
-                {
-                    return e.into();
-                }
                 let constraint_data = match vault_constraint {
                     Some(VaultConstraintData::Create(cd)) => Some(cd),
                     _ => None,
+                };
+                let (data, constraint_data) = match ownership.evaluate(&entity, sender) {
+                    OwnershipDecision::Check {
+                        owner_field,
+                        sender: uid,
+                    } => {
+                        let claimed =
+                            claim_owner_on_create(data, owner_field, uid).and_then(|data| {
+                                constraint_data
+                                    .map(|cd| claim_owner_on_create(cd, owner_field, uid))
+                                    .transpose()
+                                    .map(|cd| (data, cd))
+                            });
+                        match claimed {
+                            Ok(claimed) => claimed,
+                            Err(message) => {
+                                return mqdb_core::error::Error::OwnerChangeRefused(message).into();
+                            }
+                        }
+                    }
+                    OwnershipDecision::Derive {
+                        parent_entity,
+                        fk_field,
+                        sender: uid,
+                    } => {
+                        if let Err(e) = self
+                            .check_derived_create(&data, parent_entity, fk_field, uid, ownership)
+                            .await
+                        {
+                            return e.into();
+                        }
+                        (data, constraint_data)
+                    }
+                    OwnershipDecision::Allowed => (data, constraint_data),
                 };
                 match self
                     .create(
