@@ -3,6 +3,7 @@
 
 use crate::database::{
     CallerContext, Database, DerivedAccess, ListQuery, ReadAccess, RowScope, UpdatePrecondition,
+    refuses_direct_access,
 };
 use mqdb_core::transport::{Request, Response, VaultConstraintData};
 use mqdb_core::types::{
@@ -51,7 +52,7 @@ impl Database {
             | Request::Update { entity, .. }
             | Request::Delete { entity, .. }
             | Request::List { entity, .. }
-                if entity == mqdb_core::types::SHARES_ENTITY =>
+                if refuses_direct_access(entity) =>
             {
                 return mqdb_core::error::Error::Forbidden(
                     "direct access to shares is not permitted".to_string(),
@@ -129,7 +130,7 @@ impl Database {
                 }
                 let access = ReadAccess { sender, ownership };
                 match self
-                    .read_as(entity, id, includes, projection, &access)
+                    .read_as(entity, id, includes, projection, Some(&access))
                     .await
                 {
                     Ok(v) => Response::ok(v),
@@ -329,7 +330,7 @@ impl Database {
                     projection,
                 };
                 let access = ReadAccess { sender, ownership };
-                match self.list_scoped(query, scope, &access).await {
+                match self.list_scoped(query, scope, Some(&access)).await {
                     Ok(v) => Response::ok(value_from_vec(v)),
                     Err(e) => e.into(),
                 }

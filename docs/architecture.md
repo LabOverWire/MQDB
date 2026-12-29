@@ -990,7 +990,7 @@ let posts = db.list("posts", filters, sort, page, vec!["author"]).await?;
 
 **Implementation:**
 1. Look up `{field}_id` in entity (e.g., `author_id`)
-2. Check that the caller may read the referenced entity, with the same ownership, share and derivation rules as a direct read (`check_read_access`); `db.read` and `db.list` have no caller and skip this
+2. Check that a direct read of the referenced entity by the caller would be answered: the entities `execute_with_sender` refuses for everyone (`refuses_direct_access`), then the ownership, share and derivation rules (`check_read_access`); `db.read` and `db.list` have no caller and skip this
 3. Read referenced entity from target table
 4. Nest full entity under `field` name; a referenced entity that is missing or that the caller may not read is left out, with no error
 

@@ -8,9 +8,7 @@ use mqdb_core::error::{Error, Result};
 use mqdb_core::index::IndexManager;
 use mqdb_core::keys;
 use mqdb_core::query::{RangeBound, compare_by_sort};
-use mqdb_core::types::{
-    Filter, FilterOp, MAX_FILTERS, MAX_SORT_FIELDS, OwnershipConfig, Pagination, SortOrder,
-};
+use mqdb_core::types::{Filter, FilterOp, MAX_FILTERS, MAX_SORT_FIELDS, Pagination, SortOrder};
 use serde_json::Value;
 use std::cmp::Ordering;
 use std::collections::BinaryHeap;
@@ -197,11 +195,6 @@ impl Database {
         includes: Vec<String>,
         projection: Option<Vec<String>>,
     ) -> Result<Vec<Value>> {
-        let ownership = OwnershipConfig::default();
-        let access = ReadAccess {
-            sender: None,
-            ownership: &ownership,
-        };
         self.list_scoped(
             ListQuery {
                 entity: entity_name,
@@ -212,7 +205,7 @@ impl Database {
                 projection,
             },
             RowScope::All,
-            &access,
+            None,
         )
         .await
     }
@@ -223,7 +216,7 @@ impl Database {
         &self,
         query: ListQuery,
         mut scope: RowScope<'_>,
-        access: &ReadAccess<'_>,
+        access: Option<&ReadAccess<'_>>,
     ) -> Result<Vec<Value>> {
         let ListQuery {
             entity: entity_name,
@@ -676,7 +669,7 @@ impl Database {
         entity: &'a mut Value,
         entity_name: &'a str,
         includes: &'a [String],
-        access: &'a ReadAccess<'a>,
+        access: Option<&'a ReadAccess<'a>>,
     ) -> Pin<Box<dyn Future<Output = Result<()>> + 'a + Send>> {
         Box::pin(async move {
             let registry = self.relationship_registry.read().await;

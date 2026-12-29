@@ -267,7 +267,7 @@ println!("Author: {}", post_with_author["author"]["name"]);
 let posts = db.list("posts".into(), vec![], vec![], None, vec!["author".into()]).await?;
 ```
 
-An include loads one level: the record named by `{field}_id`, nested under `field`. A request through `execute_with_sender`, which the broker uses for `$DB/...` topics, includes a related record only when the sender may read it under the same `--ownership`, share and `--ownership-derive` rules as a direct read of that record; otherwise the field is left out, exactly as when the related record does not exist. Admins, the internal service user and requests without a sender see every related record, and so do `Database::read` and `Database::list`, which take no sender. Cluster mode has no relationships.
+An include loads one level: the record named by `{field}_id`, nested under `field`. A request through `execute_with_sender`, which the broker uses for `$DB/...` topics, includes a related record only when a direct read of that record by the same sender would be answered: the same `--ownership`, share and `--ownership-derive` rules apply, and so do the entities `execute_with_sender` refuses to read for everyone, such as `_shares`. Otherwise the field is left out, exactly as when the related record does not exist. Admins, the internal service user and requests without a sender see every related record they can read directly. `Database::read` and `Database::list` take no sender and apply none of these checks. Cluster mode has no relationships.
 
 ## Constraints & Data Integrity
 

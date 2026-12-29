@@ -47,6 +47,10 @@ pub struct DerivedAccess<'a> {
     pub required: AccessLevel,
 }
 
+pub(crate) fn refuses_direct_access(entity_name: &str) -> bool {
+    entity_name == SHARES_ENTITY
+}
+
 pub(crate) struct ReadAccess<'a> {
     pub(crate) sender: Option<&'a str>,
     pub(crate) ownership: &'a OwnershipConfig,
@@ -266,12 +270,7 @@ impl Database {
         includes: Vec<String>,
         projection: Option<Vec<String>>,
     ) -> Result<Value> {
-        let ownership = OwnershipConfig::default();
-        let access = ReadAccess {
-            sender: None,
-            ownership: &ownership,
-        };
-        self.read_as(entity_name, id, includes, projection, &access)
+        self.read_as(entity_name, id, includes, projection, None)
             .await
     }
 
@@ -281,7 +280,7 @@ impl Database {
         id: String,
         includes: Vec<String>,
         projection: Option<Vec<String>>,
-        access: &ReadAccess<'_>,
+        access: Option<&ReadAccess<'_>>,
     ) -> Result<Value> {
         let mut result = self
             .stored_record(&entity_name, &id)?
@@ -992,8 +991,14 @@ impl Database {
         &self,
         entity_name: &str,
         id: &str,
-        access: &ReadAccess<'_>,
+        access: Option<&ReadAccess<'_>>,
     ) -> Result<Option<Value>> {
+        let Some(access) = access else {
+            return self.stored_record(entity_name, id);
+        };
+        if refuses_direct_access(entity_name) {
+            return Ok(None);
+        }
         match self
             .check_read_access(entity_name, id, access.sender, access.ownership)
             .await

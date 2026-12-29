@@ -3,7 +3,7 @@
 
 use mqdb_agent::Database;
 use mqdb_core::protocol::{build_request, parse_db_topic};
-use mqdb_core::types::{OwnershipConfig, ScopeConfig};
+use mqdb_core::types::{OwnershipConfig, SHARES_ENTITY, ScopeConfig};
 use mqdb_core::{Request, Response};
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -74,7 +74,7 @@ async fn seed_world(db: &Database) {
 }
 
 fn includes() -> Vec<String> {
-    vec!["project".into(), "milestone".into()]
+    vec!["project".into(), "milestone".into(), "grant".into()]
 }
 
 async fn read_as(db: &Database, sender: Option<&str>, id: &str) -> Value {
@@ -245,4 +245,80 @@ async fn admins_and_callers_without_a_sender_see_every_related_record() {
             (Some("bobs"), Some("bob-m"))
         );
     }
+}
+
+async fn read_grant_include(db: &Database, sender: Option<&str>) -> Value {
+    let answer = db
+        .execute_with_sender(
+            Request::Read {
+                entity: "tasks".into(),
+                id: "t-grant".into(),
+                includes: vec!["grant".into()],
+                projection: None,
+            },
+            sender,
+            None,
+            &ownership(),
+            &ScopeConfig::default(),
+            None,
+        )
+        .await;
+    let Response::Ok { data } = answer else {
+        panic!("read refused: {answer:?}");
+    };
+    data
+}
+
+#[tokio::test]
+async fn includes_follow_the_entity_refusals_of_a_direct_read() {
+    let dir = TempDir::new().unwrap();
+    let db = open(&dir).await;
+    seed_world(&db).await;
+    db.add_relationship("tasks".into(), "grant".into(), SHARES_ENTITY.into())
+        .await;
+    share_project(&db, "alices", "alice", "bob").await;
+    let grants = db
+        .list(SHARES_ENTITY.into(), vec![], vec![], None, vec![], None)
+        .await
+        .unwrap();
+    let grant_id = grants[0]["id"].as_str().unwrap().to_string();
+    seed(&db, "tasks", json!({"id": "t-grant", "grant_id": grant_id})).await;
+
+    for sender in [
+        Some("alice"),
+        Some("bob"),
+        Some("mallory"),
+        Some("root"),
+        None,
+    ] {
+        let direct = db
+            .execute_with_sender(
+                Request::Read {
+                    entity: SHARES_ENTITY.into(),
+                    id: grant_id.clone(),
+                    includes: vec![],
+                    projection: None,
+                },
+                sender,
+                None,
+                &ownership(),
+                &ScopeConfig::default(),
+                None,
+            )
+            .await;
+        assert!(matches!(direct, Response::Error { .. }), "{direct:?}");
+
+        let task = read_grant_include(&db, sender).await;
+        assert!(task.get("grant").is_none(), "{sender:?}: {task}");
+        assert_eq!(task["grant_id"], grant_id.as_str());
+
+        let rows = list_as(&db, sender).await;
+        assert!(by_id(&rows, "t-grant").get("grant").is_none(), "{sender:?}");
+    }
+
+    let unchecked = db
+        .read("tasks".into(), "t-grant".into(), vec!["grant".into()], None)
+        .await
+        .unwrap();
+    assert_eq!(unchecked["grant"]["id"], grant_id.as_str());
 }
