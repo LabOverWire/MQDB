@@ -303,9 +303,16 @@ impl Database {
             ShareableClosure::default()
         };
         for ref_id in &closure.members {
-            let existing = self.existing_grant_level(entity, ref_id, grantee).await?;
-            if existing.is_none_or(|current| current < level) {
-                self.write_grant(entity, ref_id, grantee, level, granted_by, ownership)
+            let under_key = self
+                .existing_grant_level(entity, ref_id, grantee.key)
+                .await?;
+            if under_key.is_none_or(|current| current < level) {
+                let under_resolved = match grantee.resolved.filter(|r| *r != grantee.key) {
+                    Some(resolved) => self.existing_grant_level(entity, ref_id, resolved).await?,
+                    None => None,
+                };
+                let kept = under_resolved.map_or(level, |current| current.max(level));
+                self.write_grant(entity, ref_id, grantee, kept, granted_by, ownership)
                     .await?;
             }
         }
@@ -349,30 +356,25 @@ impl Database {
         &self,
         entity: &str,
         id: &str,
-        grantee: GranteeIdentity<'_>,
+        grantee_key: &str,
     ) -> Result<Option<AccessLevel>> {
-        let mut highest = None;
-        for stored_key in grantee.stored_keys() {
-            let mut filters = Self::resource_filters(entity, id);
-            filters.push(eq_filter("grantee_key", stored_key));
-            let records = self
-                .list_core(
-                    SHARES_ENTITY.to_string(),
-                    filters,
-                    vec![],
-                    None,
-                    vec![],
-                    None,
-                )
-                .await?;
-            let level = records
-                .iter()
-                .filter_map(|r| r.get("permission").and_then(Value::as_str))
-                .filter_map(AccessLevel::parse)
-                .max();
-            highest = highest.max(level);
-        }
-        Ok(highest)
+        let mut filters = Self::resource_filters(entity, id);
+        filters.push(eq_filter("grantee_key", grantee_key));
+        let records = self
+            .list_core(
+                SHARES_ENTITY.to_string(),
+                filters,
+                vec![],
+                None,
+                vec![],
+                None,
+            )
+            .await?;
+        Ok(records
+            .iter()
+            .filter_map(|r| r.get("permission").and_then(Value::as_str))
+            .filter_map(AccessLevel::parse)
+            .max())
     }
 
     pub(crate) async fn resolve_pending_grants(

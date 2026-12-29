@@ -166,13 +166,12 @@ impl<T: ClusterTransport> NodeController<T> {
         &self,
         entity: &str,
         id: &str,
-        grant: GrantWrite<'_>,
+        grantee_key: &str,
     ) -> Option<AccessLevel> {
         self.shares_for_resource(entity, id)
             .into_iter()
             .filter_map(|(_, value)| {
-                let stored_key = value.get("grantee_key").and_then(Value::as_str);
-                if grant.stored_keys().any(|key| stored_key == Some(key)) {
+                if value.get("grantee_key").and_then(Value::as_str) == Some(grantee_key) {
                     value
                         .get("permission")
                         .and_then(Value::as_str)
@@ -182,6 +181,17 @@ impl<T: ClusterTransport> NodeController<T> {
                 }
             })
             .max()
+    }
+
+    fn kept_grant<'a>(&self, entity: &str, id: &str, grant: GrantWrite<'a>) -> GrantWrite<'a> {
+        let under_resolved = grant
+            .grantee
+            .filter(|resolved| *resolved != grant.grantee_key)
+            .and_then(|resolved| self.existing_grant_level(entity, id, resolved));
+        GrantWrite {
+            level: under_resolved.map_or(grant.level, |current| current.max(grant.level)),
+            ..grant
+        }
     }
 
     async fn clear_grant(
@@ -322,9 +332,11 @@ impl<T: ClusterTransport> NodeController<T> {
                     outcome.skipped += 1;
                     continue;
                 }
-                let existing = self.existing_grant_level(entity, &child, grant);
-                if existing.is_none_or(|current| current < grant.level)
-                    && let Err(error) = self.write_grant(entity, &child, grant).await
+                let under_key = self.existing_grant_level(entity, &child, grant.grantee_key);
+                if under_key.is_none_or(|current| current < grant.level)
+                    && let Err(error) = self
+                        .write_grant(entity, &child, self.kept_grant(entity, &child, grant))
+                        .await
                 {
                     tracing::warn!(entity, id = %child, %error, "cascade grant failed");
                     failed += 1;

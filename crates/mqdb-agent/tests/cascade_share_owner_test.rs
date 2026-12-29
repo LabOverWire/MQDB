@@ -522,6 +522,42 @@ async fn cascade_share_under_a_new_key_does_not_lower_a_grant_stored_under_the_r
 }
 
 #[tokio::test]
+async fn unshare_by_the_cascade_key_revokes_a_member_grant_held_before_the_cascade() {
+    let (_tmp, db) = diagrams(&alice_tree()).await;
+    let owners = ownership();
+    let actor = ShareActor {
+        sender: Some("alice"),
+        ownership: &owners,
+    };
+    let legacy = GranteeIdentity {
+        key: "carol",
+        resolved: Some("carol"),
+        display: None,
+    };
+    db.share_grant("diagrams", "kid", legacy, "edit", actor, false)
+        .await
+        .unwrap();
+    let current = GranteeIdentity {
+        key: "carol-email-hash",
+        resolved: Some("carol"),
+        display: None,
+    };
+    db.share_grant("diagrams", "top", current, "view", actor, true)
+        .await
+        .unwrap();
+    data(
+        publish(
+            &db,
+            "$DB/diagrams/kid/unshare",
+            br#"{"grantee":"carol-email-hash","cascade":false}"#,
+            "alice",
+        )
+        .await,
+    );
+    assert_eq!(carol_access(&db, "kid").await, (json!(403), json!(403)));
+}
+
+#[tokio::test]
 async fn cascade_share_without_a_sender_reaches_every_owner() {
     let (_tmp, db) = diagrams(&[
         json!({"id": "bob-d", "userId": "bob", "title": "bob-secret"}),
