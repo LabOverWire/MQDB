@@ -19,6 +19,7 @@ mod tests;
 pub use cursor::WasmCursor;
 pub use indexeddb::{IndexedDbBackend, IndexedDbBatch};
 
+use constraints::{KeyPlacement, StoredConstraint};
 use indexeddb::IndexedDbBackend as IdbBackend;
 use mqdb_core::storage::{AsyncStorageBackend, Storage};
 use mqdb_core::{
@@ -28,7 +29,7 @@ use mqdb_core::{
 };
 use serde::{Deserialize, Serialize};
 use std::cell::{Ref, RefCell, RefMut};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::rc::Rc;
 use std::sync::Arc;
 use types::{
@@ -155,86 +156,62 @@ impl WasmDatabase {
     }
 
     async fn load_constraints(&self) -> Result<(), JsValue> {
-        let prefix = b"meta/constraint/";
-        let items = self.storage.prefix_scan(prefix).await?;
-        let mut inner = self.borrow_inner_mut()?;
-
+        let items = self
+            .storage
+            .prefix_scan(constraints::CONSTRAINT_PREFIX.as_bytes())
+            .await?;
+        let mut stored = Vec::new();
+        let mut pinned = HashSet::new();
         for (key, value) in items {
-            let key_str = std::str::from_utf8(&key)
-                .map_err(|e| JsValue::from_str(&format!("invalid key: {e}")))?;
-            let rest = key_str
-                .strip_prefix("meta/constraint/")
-                .ok_or_else(|| JsValue::from_str("invalid constraint key"))?;
+            match StoredConstraint::from_stored(&key, &value)? {
+                Some((constraint, KeyPlacement::Movable)) => stored.push((key, constraint)),
+                Some((constraint, KeyPlacement::Pinned)) => {
+                    pinned.insert(key.clone());
+                    stored.push((key, constraint));
+                }
+                None => {}
+            }
+        }
 
-            let parts: Vec<&str> = rest.splitn(3, '/').collect();
-            if parts.len() < 3 {
+        let mut seen: HashSet<Vec<u8>> = stored
+            .iter()
+            .filter(|(key, constraint)| *key == constraint.key())
+            .map(|(key, _)| key.clone())
+            .collect();
+        let mut loaded = Vec::with_capacity(stored.len());
+        let mut legacy_keys = Vec::new();
+        let mut rekeyed = Vec::new();
+        for (key, constraint) in stored {
+            let current = constraint.key();
+            if key == current || pinned.contains(&key) || pinned.contains(&current) {
+                loaded.push(constraint);
                 continue;
             }
-
-            let constraint_type = parts[0];
-            let entity = parts[1];
-
-            match constraint_type {
-                "unique" => {
-                    let data: serde_json::Value = serde_json::from_slice(&value)
-                        .map_err(|e| JsValue::from_str(&format!("invalid constraint: {e}")))?;
-                    if let Some(fields) = data.get("fields").and_then(|v| v.as_array()) {
-                        let field_names: Vec<String> = fields
-                            .iter()
-                            .filter_map(|v| v.as_str().map(String::from))
-                            .collect();
-                        inner
-                            .unique_constraints
-                            .entry(entity.to_string())
-                            .or_default()
-                            .push(field_names);
-                    }
-                }
-                "not_null" => {
-                    let data: serde_json::Value = serde_json::from_slice(&value)
-                        .map_err(|e| JsValue::from_str(&format!("invalid constraint: {e}")))?;
-                    if let Some(field) = data.get("field").and_then(|v| v.as_str()) {
-                        inner
-                            .not_null_constraints
-                            .entry(entity.to_string())
-                            .or_default()
-                            .push(field.to_string());
-                    }
-                }
-                "foreign_key" => {
-                    let data: serde_json::Value = serde_json::from_slice(&value)
-                        .map_err(|e| JsValue::from_str(&format!("invalid constraint: {e}")))?;
-                    let source_entity = data
-                        .get("source_entity")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or(entity);
-                    let source_field = data
-                        .get("source_field")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or(parts[2]);
-                    let target_entity = data
-                        .get("target_entity")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("");
-                    let target_field = data
-                        .get("target_field")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("id");
-                    let on_delete = match data.get("on_delete").and_then(|v| v.as_str()) {
-                        Some("cascade") => OnDeleteAction::Cascade,
-                        Some("set_null") => OnDeleteAction::SetNull,
-                        _ => OnDeleteAction::Restrict,
-                    };
-                    inner.foreign_keys.push(ForeignKeyEntry {
-                        source_entity: source_entity.to_string(),
-                        source_field: source_field.to_string(),
-                        target_entity: target_entity.to_string(),
-                        target_field: target_field.to_string(),
-                        on_delete,
-                    });
-                }
-                _ => {}
+            legacy_keys.push(key);
+            if seen.insert(current.clone()) {
+                let value = self
+                    .storage
+                    .encrypt_if_needed(&current, &constraint.to_bytes()?)
+                    .await?;
+                rekeyed.push((current, value));
+                loaded.push(constraint);
             }
+        }
+
+        if !legacy_keys.is_empty() {
+            let mut batch = self.storage.batch();
+            for key in legacy_keys {
+                batch.remove(key);
+            }
+            for (key, value) in rekeyed {
+                batch.insert(key, value);
+            }
+            batch.commit().await?;
+        }
+
+        let mut inner = self.borrow_inner_mut()?;
+        for constraint in loaded {
+            constraint.apply(&mut inner);
         }
         Ok(())
     }
