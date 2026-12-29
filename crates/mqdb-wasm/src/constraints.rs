@@ -110,7 +110,7 @@ impl StoredConstraint {
             }),
         };
         serde_json::to_vec(&value)
-            .map_err(|e| JsValue::from_str(&format!("serialization error: {e}")))
+            .map_err(|error| JsValue::from_str(&format!("serialization error: {error}")))
     }
 
     pub(crate) fn from_stored(
@@ -118,7 +118,7 @@ impl StoredConstraint {
         value: &[u8],
     ) -> Result<Option<(Self, KeyPlacement)>, JsValue> {
         let key_str = std::str::from_utf8(key)
-            .map_err(|e| JsValue::from_str(&format!("invalid key: {e}")))?;
+            .map_err(|error| JsValue::from_str(&format!("invalid key: {error}")))?;
         let rest = key_str
             .strip_prefix(CONSTRAINT_PREFIX)
             .ok_or_else(|| JsValue::from_str("invalid constraint key"))?;
@@ -130,7 +130,7 @@ impl StoredConstraint {
             return Ok(None);
         }
         let data: serde_json::Value = serde_json::from_slice(value)
-            .map_err(|e| JsValue::from_str(&format!("invalid constraint: {e}")))?;
+            .map_err(|error| JsValue::from_str(&format!("invalid constraint: {error}")))?;
         let entity_and_name = rest.split_once('/').map_or("", |(_, tail)| tail);
         let placed = |legacy_name: &str| match text_field(&data, "entity") {
             Some(entity) => (entity.to_string(), KeyPlacement::Movable),
@@ -147,7 +147,7 @@ impl StoredConstraint {
                 .map(|fields| {
                     let fields: Vec<String> = fields
                         .iter()
-                        .filter_map(|v| v.as_str().map(String::from))
+                        .filter_map(|field| field.as_str().map(String::from))
                         .collect();
                     let (entity, placement) = placed(&fields.join("_"));
                     (Self::Unique { entity, fields }, placement)
