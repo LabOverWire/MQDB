@@ -3,6 +3,7 @@
 
 use super::super::Epoch;
 use super::super::client_location::{ClientLocationEntry, client_location_key};
+use super::super::db_handler::is_record_delete_topic;
 use super::super::entity;
 use super::super::protocol::{Operation, ReplicationWrite};
 use super::super::session::session_partition;
@@ -439,7 +440,8 @@ impl<T: ClusterTransport + 'static> BrokerEventHandler for ClusterEventHandler<T
                 if matches!(
                     first_segment,
                     "_health" | "_admin" | "_sub" | "_resp" | "_reply" | "_presence"
-                ) {
+                ) && !is_record_delete_topic(&event.topic)
+                {
                     return PublishAction::Continue;
                 }
                 if event.client_id.starts_with("mqdb-admin-")

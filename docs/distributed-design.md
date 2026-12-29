@@ -463,6 +463,7 @@ Seven topic namespaces structure MQDB communication:
 | `$DB/_admin/restore` | Not supported in cluster mode (returns an error) |
 | `$DB/_admin/consumer-groups` | List consumer groups |
 | `$DB/_admin/consumer-groups/{name}` | Get consumer group |
+| `$DB/_admin/record/{entity}/delete` | Delete the record stored under the payload's `id`; the node's event handler runs it as a JSON delete and forwards it to the partition primary |
 | `$DB/_reply/http/{uuid}` | HTTP handler response routing |
 | `$DB/_reply/vault/{id}` | Vault helper response routing |
 

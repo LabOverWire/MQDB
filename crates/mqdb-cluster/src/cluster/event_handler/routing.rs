@@ -523,6 +523,9 @@ impl<T: ClusterTransport + 'static> ClusterEventHandler<T> {
 
 fn db_reply_kind(topic: &str) -> ReplyKind {
     use crate::cluster::db_topic::{DbTopicOperation, ParsedDbTopic};
+    if let Some(admin_op) = mqdb_core::protocol::parse_admin_topic(topic) {
+        return ReplyKind::from(&admin_op);
+    }
     match ParsedDbTopic::parse(topic).map(|parsed| parsed.operation) {
         Some(
             DbTopicOperation::JsonCreate { .. }
@@ -910,6 +913,61 @@ mod tests {
                 ReplyKind::Read,
                 ReplyKind::Write,
             ]
+        );
+    }
+
+    async fn admin_publish(
+        handler: &ClusterEventHandler<MockTransport>,
+        topic: &str,
+        payload: &serde_json::Value,
+    ) -> mqtt5::broker::events::PublishAction {
+        handler
+            .on_client_publish(ClientPublishEvent {
+                client_id: "root-client".into(),
+                user_id: Some("root".into()),
+                topic: topic.into(),
+                payload: serde_json::to_vec(payload).unwrap().into(),
+                qos: mqtt5::QoS::AtLeastOnce,
+                retain: false,
+                packet_id: Some(1),
+                response_topic: Some(RESPONSE_TOPIC.into()),
+                correlation_data: Some(b"admin-1".to_vec().into()),
+            })
+            .await
+    }
+
+    #[tokio::test]
+    async fn an_admin_record_delete_is_run_by_the_node_and_not_passed_to_the_broker() {
+        let (handler, ctrl, responses) = harness();
+        ctrl.write()
+            .await
+            .db_create("items", "a/b", br#"{"v":1}"#, 1000)
+            .await
+            .unwrap();
+
+        let action = admin_publish(
+            &handler,
+            "$DB/_admin/record/items/delete",
+            &serde_json::json!({"id": "a/b"}),
+        )
+        .await;
+
+        assert!(matches!(
+            action,
+            mqtt5::broker::events::PublishAction::Handled
+        ));
+        assert!(ctrl.read().await.db_get("items", "a/b").is_none());
+        expect_one(&responses, b"admin-1");
+
+        let other = admin_publish(&handler, "$DB/_admin/catalog", &serde_json::json!({})).await;
+        assert!(matches!(
+            other,
+            mqtt5::broker::events::PublishAction::Continue
+        ));
+        assert!(take(&responses).is_empty());
+        assert_eq!(
+            super::db_reply_kind("$DB/_admin/record/items/delete"),
+            ReplyKind::Write
         );
     }
 }

@@ -5629,3 +5629,143 @@ async fn update_with_an_id_field_adds_no_id_to_a_record_without_one() {
         serde_json::json!({"n": 2, "_version": 2})
     );
 }
+
+const STORED_UNADDRESSABLE_IDS: [&str; 6] = ["", "a/b", "a+b", "a#b", "a\0b", "events"];
+const ADMIN_RECORD_DELETE_TOPIC: &str = "$DB/_admin/record/items/delete";
+
+async fn admin_record_delete(
+    ctrl: &mut NodeController<MockTransport>,
+    payload: &[u8],
+) -> super::DbPublishResult {
+    DbRequestHandler::new(ctrl.node_id())
+        .handle_publish(
+            ctrl,
+            ADMIN_RECORD_DELETE_TOPIC,
+            payload,
+            &MqttRequestContext {
+                response_topic: Some("resp/admin"),
+                correlation_data: None,
+                sender: Some("root"),
+                client_id: Some("root-client"),
+            },
+        )
+        .await
+}
+
+async fn admin_record_delete_reply(
+    ctrl: &mut NodeController<MockTransport>,
+    payload: &[u8],
+) -> serde_json::Value {
+    match admin_record_delete(ctrl, payload).await {
+        super::DbPublishResult::Response(response) => parse_json_response(&response.payload),
+        _ => panic!("the admin record delete got no direct reply"),
+    }
+}
+
+#[tokio::test]
+async fn admin_record_delete_removes_records_no_topic_can_address() {
+    let mut ctrl = setup_controller_all_partitions();
+    for id in STORED_UNADDRESSABLE_IDS.into_iter().chain(["ok1"]) {
+        ctrl.db_create("items", id, br#"{"v":1}"#, 1000)
+            .await
+            .unwrap();
+    }
+
+    for id in STORED_UNADDRESSABLE_IDS {
+        let payload = serde_json::to_vec(&serde_json::json!({"id": id})).unwrap();
+        let reply = admin_record_delete_reply(&mut ctrl, &payload).await;
+        assert_eq!(
+            reply,
+            serde_json::json!({"status": "ok", "data": {"deleted": true, "id": id}}),
+            "{id:?}"
+        );
+        assert!(ctrl.db_get("items", id).is_none(), "{id:?} is still stored");
+    }
+    assert!(ctrl.db_get("items", "ok1").is_some());
+
+    let payload = serde_json::to_vec(&serde_json::json!({"id": "a/b"})).unwrap();
+    let missing = admin_record_delete_reply(&mut ctrl, &payload).await;
+    assert_eq!(missing["status"], "error", "{missing}");
+    assert_eq!(missing["code"], 404, "{missing}");
+}
+
+#[tokio::test]
+async fn admin_record_delete_refuses_a_payload_without_a_string_id() {
+    let mut ctrl = setup_controller_all_partitions();
+    ctrl.db_create("items", "a/b", br#"{"v":1}"#, 1000)
+        .await
+        .unwrap();
+
+    for payload in [
+        b"".as_slice(),
+        b"{",
+        b"{}",
+        b"[]",
+        b"\"a/b\"",
+        b"{\"id\":null}",
+        b"{\"id\":5}",
+        b"{\"id\":[\"a/b\"]}",
+    ] {
+        let label = String::from_utf8_lossy(payload).into_owned();
+        let reply = admin_record_delete_reply(&mut ctrl, payload).await;
+        assert_eq!(reply["status"], "error", "{label}: {reply}");
+        assert_eq!(reply["code"], 400, "{label}: {reply}");
+    }
+    assert!(ctrl.db_get("items", "a/b").is_some());
+}
+
+#[tokio::test]
+async fn admin_record_delete_on_a_non_primary_is_forwarded_with_the_stored_id() {
+    let node1 = NodeId::validated(1).unwrap();
+    let node2 = NodeId::validated(2).unwrap();
+    let id = "a/b";
+    let partition = data_partition("items", id);
+    let mut map = PartitionMap::default();
+    map.set(
+        partition,
+        crate::cluster::PartitionAssignment {
+            primary: Some(node2),
+            replicas: vec![],
+            epoch: Epoch::new(1),
+            primary_since: Epoch::new(1),
+        },
+    );
+
+    let mut primary = create_test_controller(node2, MockTransport::new(node2));
+    primary.become_primary(partition, Epoch::new(1));
+    primary.update_partition_map(map.clone());
+    primary
+        .db_create("items", id, br#"{"v":1}"#, 1000)
+        .await
+        .unwrap();
+
+    let transport = MockTransport::new(node1);
+    let outbox = Arc::clone(&transport.outbox);
+    let mut receiver = create_test_controller(node1, transport);
+    receiver.update_partition_map(map);
+
+    let payload = serde_json::to_vec(&serde_json::json!({"id": id})).unwrap();
+    let result = admin_record_delete(&mut receiver, &payload).await;
+    assert!(result.is_none(), "a non-primary forwards the delete");
+
+    let request = outbox
+        .lock()
+        .unwrap()
+        .iter()
+        .find_map(|(to, m)| match m {
+            ClusterMessage::JsonDbRequest { request, .. } if *to == node2 => Some(request.clone()),
+            _ => None,
+        })
+        .expect("delete forwarded to the primary");
+    assert_eq!(
+        request.op,
+        super::super::protocol::JsonDbOp::Delete,
+        "{request:?}"
+    );
+    assert_eq!(request.id.as_deref(), Some(id), "{request:?}");
+
+    primary
+        .handle_json_db_request(node1, partition, &request)
+        .await;
+    assert!(primary.db_get("items", id).is_none());
+}

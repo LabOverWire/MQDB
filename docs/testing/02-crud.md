@@ -139,7 +139,21 @@ mqdb list notes --user admin --pass admin123
 
 **Expected:** every create answers `"status": "error"`, `"code": 400`, and a message naming the reason (empty, the character, or reserved). The list answers `"status": "ok"` without any of them. Ids such as `update`, `shares` or `Create` are accepted.
 
-A record already stored with a `/` in its id, by an older version or a logical restore, no longer breaks `list` in agent mode: a list answers `"status": "ok"` and includes it whenever it matches the filter. It still cannot be read or deleted by id (#455).
+A record already stored with a `/` in its id, by an older version or a logical restore, no longer breaks `list` in agent mode: a list answers `"status": "ok"` and includes it whenever it matches the filter. It cannot be read or deleted by its topic, but an admin can delete it by the id in the payload (#455):
+
+```bash
+mosquitto_rr -h 127.0.0.1 -p 1883 -u admin -P admin123 \
+    -t '$DB/_admin/record/notes/delete' -e 'resp/test' -W 5 -m '{"id": "a/b"}'
+mosquitto_rr -h 127.0.0.1 -p 1883 -u admin -P admin123 \
+    -t '$DB/_admin/record/notes/delete' -e 'resp/test' -W 5 -m '{"id": "a/b"}'
+mosquitto_rr -h 127.0.0.1 -p 1883 -u admin -P admin123 \
+    -t '$DB/_admin/record/notes/delete' -e 'resp/test' -W 5 -m '{}'
+mosquitto_rr -h 127.0.0.1 -p 1883 -u alice -P alice123 \
+    -t '$DB/_admin/record/notes/delete' -e 'resp/test' -W 5 -m '{"id": "a/b"}'
+mqdb list notes --user admin --pass admin123
+```
+
+**Expected:** the first request answers `{"status":"ok","data":{"deleted":true,"id":"a/b"}}`, the second a 404, the third a 400 because the payload has no string `id`, and `alice`, who is not an admin and has no ACL grant for the topic, gets no answer because the publish is refused. The list no longer includes `a/b`. The same works in cluster mode, from any node, and for the ids `""`, `events` and ids holding `+`, `#` or NUL.
 
 ### Output Formats
 

@@ -17,6 +17,8 @@ pub enum ProtocolError {
     PayloadTooLarge(usize),
     #[error("invalid _expected_version (must be a non-negative integer): {0}")]
     InvalidExpectedVersion(String),
+    #[error("the payload must carry the stored record id as the string field \"id\"")]
+    MissingRecordId,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,6 +85,7 @@ pub enum AdminOperation {
     AclAssignmentUnassign,
     AclAssignmentList,
     IndexAdd { entity: String },
+    RecordDelete { entity: String },
     Catalog,
     VaultEnable,
     VaultUnlock,
@@ -207,6 +210,11 @@ pub fn parse_admin_topic(topic: &str) -> Option<AdminOperation> {
                 entity: (*entity).to_string(),
             })
         }
+        ["record", entity, "delete"] if is_valid_entity_name(entity) => {
+            Some(AdminOperation::RecordDelete {
+                entity: (*entity).to_string(),
+            })
+        }
         ["backup"] => Some(AdminOperation::Backup),
         ["backup", "list"] => Some(AdminOperation::BackupList),
         ["restore"] => Some(AdminOperation::Restore),
@@ -294,6 +302,24 @@ pub fn parse_db_topic(topic: &str) -> Option<DbOperation> {
             })
         }
         _ => None,
+    }
+}
+
+/// # Errors
+/// Returns an error if the payload is too large, is not JSON, or has no string `id` field.
+pub fn record_delete_id(payload: &[u8]) -> Result<String, ProtocolError> {
+    if payload.len() > MAX_PAYLOAD_SIZE {
+        return Err(ProtocolError::PayloadTooLarge(payload.len()));
+    }
+    if payload.is_empty() {
+        return Err(ProtocolError::MissingRecordId);
+    }
+    match serde_json::from_slice::<Value>(payload)? {
+        Value::Object(mut fields) => match fields.remove("id") {
+            Some(Value::String(id)) => Ok(id),
+            _ => Err(ProtocolError::MissingRecordId),
+        },
+        _ => Err(ProtocolError::MissingRecordId),
     }
 }
 
@@ -784,6 +810,56 @@ mod tests {
     fn test_parse_admin_topic_health() {
         let op = parse_admin_topic("$DB/_health").unwrap();
         assert!(matches!(op, AdminOperation::Health));
+    }
+
+    #[test]
+    fn admin_record_delete_topic_names_a_valid_entity() {
+        assert!(matches!(
+            parse_admin_topic("$DB/_admin/record/notes/delete"),
+            Some(AdminOperation::RecordDelete { entity }) if entity == "notes"
+        ));
+        assert!(matches!(
+            parse_admin_topic("$DB/_admin/record/events/delete"),
+            Some(AdminOperation::RecordDelete { entity }) if entity == "events"
+        ));
+        for topic in [
+            "$DB/_admin/record/has space/delete",
+            "$DB/_admin/record//delete",
+            "$DB/_admin/record/notes",
+            "$DB/_admin/record/notes/update",
+            "$DB/_admin/record/notes/a/delete",
+        ] {
+            assert!(parse_admin_topic(topic).is_none(), "{topic}");
+        }
+    }
+
+    #[test]
+    fn record_delete_id_takes_any_string_id_from_the_payload() {
+        for id in ["", "a/b", "a+b", "a#b", "a\0b", "events", "plain"] {
+            let payload = serde_json::to_vec(&serde_json::json!({ "id": id, "x": 1 })).unwrap();
+            assert_eq!(record_delete_id(&payload).unwrap(), id);
+        }
+        for payload in [
+            b"".as_slice(),
+            b"{}",
+            b"[]",
+            b"\"a\"",
+            b"{\"id\":null}",
+            b"{\"id\":5}",
+        ] {
+            assert!(
+                matches!(
+                    record_delete_id(payload),
+                    Err(ProtocolError::MissingRecordId)
+                ),
+                "{}",
+                String::from_utf8_lossy(payload)
+            );
+        }
+        assert!(matches!(
+            record_delete_id(b"{"),
+            Err(ProtocolError::InvalidPayload(_))
+        ));
     }
 
     #[test]

@@ -13,6 +13,10 @@ Each entry lists the date and the crate versions that were released.
 - `mqdb passwd` and `mqdb scram` refuse a username that is empty, contains `:` or a control character, starts with `#` or has surrounding whitespace; `mqdb scram` also refuses `,` (#331).
 - For an entity under `--ownership`, a non-admin's create that carries an owner field other than the sender, `null` included, now gets 403 (`the ownership field 'x' must match the sender`) and stores nothing, in agent and cluster mode (#462). A create without the field is stored with the sender as owner, and a value equal to the sender is accepted as before. A non-admin's create whose payload is not a JSON object (an array, string, number, boolean, `null`, or in agent mode an empty payload) now gets 400 (`validation error: create payload must be a JSON object`) and stores nothing; where no schema or not-null constraint refused it, it was stored without an owner. In cluster mode an empty payload keeps its 400 `invalid JSON payload`. Admins and the internal service can still create with any owner or none. Clients that set the owner on behalf of another user must do so as an admin. In a cluster, a node that receives the create checks it, and so does the primary for a forwarded one, so a create through a not yet upgraded node is still checked on an upgraded primary.
 
+### Added
+
+- `$DB/_admin/record/{entity}/delete` with the payload `{"id": "<stored id>"}` deletes the record stored under exactly that id, in agent and cluster mode (#455). It removes records whose id no topic level can address, such as the empty id, ids holding `/`, `+`, `#` or NUL, or the id `events`, which an older version or `Database::restore_logical` could store and nothing could delete. It is the same delete as `$DB/{entity}/{id}/delete` and answers the same way, a cluster sends it to the record's primary, a payload without a string `id` gets 400, and like every `$DB/_admin/` topic it needs an admin user or an ACL grant.
+
 ### Fixed
 
 - **`mqdb passwd` and `mqdb scram` keep the user file intact** (#331). `passwd` refuses to rewrite a file it cannot read instead of replacing it, update and delete find a user written with spaces around the name, `scram --delete` removes only the lines that name that user, whether or not the broker can load them, neither leaves a blank line behind, and both name the file when it cannot be read or written. `scram` add and update keep every other line except empty ones, comments and order included, and replace the user's line in place, writing LF line endings; they sorted the file, dropped comments and kept only the last line for each name, even a malformed one.
@@ -25,6 +29,7 @@ Each entry lists the date and the crate versions that were released.
 ### Breaking changes
 
 - `mqdb-core` (#462): new `types::claim_owner_on_create` and `types::CreateOwnerRefusal`.
+- `mqdb-core` (#455): new `AdminOperation::RecordDelete` and `ProtocolError::MissingRecordId` variants and `protocol::record_delete_id`.
 
 ## 2026-12-27 — mqdb-core 0.12.0, mqdb-agent 0.14.0, mqdb-cluster 0.11.0, mqdb-vault 0.6.0, mqdb-wasm 0.8.0, mqdb-cli 0.8.73
 
