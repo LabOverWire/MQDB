@@ -15,10 +15,11 @@ Each entry lists the date and the crate versions that were released.
 
 ### Added
 
-- `$DB/_admin/record/{entity}/delete` with the payload `{"id": "<stored id>"}` deletes the record stored under exactly that id, in agent and cluster mode (#455). It removes records whose id no topic level can address, such as the empty id, ids holding `/`, `+`, `#` or NUL, or the id `events`, which an older version or `Database::restore_logical` could store and nothing could delete. It is the same delete as `$DB/{entity}/{id}/delete` and answers the same way, a cluster sends it to the record's primary, a payload without a string `id` gets 400, and like every `$DB/_admin/` topic it needs an admin user or an ACL grant.
+- `$DB/_admin/record/{entity}/delete` with the payload `{"id": "<stored id>"}` deletes the record stored under exactly that id, for an entity whose name a topic accepts, in agent and cluster mode (#455). It removes records whose id no topic level can address, such as the empty id, ids holding `/`, `+`, `#` or NUL, or the id `events`, which an older version or `Database::restore_logical` could store and nothing could delete. It is the same delete as `$DB/{entity}/{id}/delete` and answers the same way, a cluster sends it to the record's primary, a payload without a string `id` gets 400, and like every `$DB/_admin/` topic it needs an admin user or an ACL grant.
 
 ### Fixed
 
+- A change event is no longer published for an id that is not a valid topic level, one holding `+`, `#` or NUL, in agent and cluster mode (#455). The write itself, its reply and every other effect are unchanged.
 - **`mqdb passwd` and `mqdb scram` keep the user file intact** (#331). `passwd` refuses to rewrite a file it cannot read instead of replacing it, update and delete find a user written with spaces around the name, `scram --delete` removes only the lines that name that user, whether or not the broker can load them, neither leaves a blank line behind, and both name the file when it cannot be read or written. `scram` add and update keep every other line except empty ones, comments and order included, and replace the user's line in place, writing LF line endings; they sorted the file, dropped comments and kept only the last line for each name, even a malformed one.
 - A cascading `share` no longer lowers a grant the grantee already holds on a referenced record when that grant is stored under the grantee's resolved id and the share names another grantee key, in agent and cluster mode (#302). The referenced record kept only the new, lower grant, so a grantee with `edit` was refused updates after a `view` cascade. A cascade now keeps the higher grant, as it already did when both grants used the same key. The kept grant is stored under the cascade's grantee key, with the cascade's `granted_by`.
 - A record removed by an FK `on_delete: cascade` loses its share grants, as a direct delete already did, in agent and cluster mode (#253). The grants stayed in `_shares`, so a record created later with the same id was readable by the old grantees. In a cluster this happened when the node running the cascade was the primary of the removed record.
@@ -29,7 +30,7 @@ Each entry lists the date and the crate versions that were released.
 ### Breaking changes
 
 - `mqdb-core` (#462): new `types::claim_owner_on_create` and `types::CreateOwnerRefusal`.
-- `mqdb-core` (#455): new `AdminOperation::RecordDelete` and `ProtocolError::MissingRecordId` variants and `protocol::record_delete_id`.
+- `mqdb-core` (#455): new `AdminOperation::RecordDelete` and `ProtocolError::MissingRecordId` variants, `protocol::record_delete_id` and `events::is_publishable_topic`.
 
 ## 2026-12-27 — mqdb-core 0.12.0, mqdb-agent 0.14.0, mqdb-cluster 0.11.0, mqdb-vault 0.6.0, mqdb-wasm 0.8.0, mqdb-cli 0.8.73
 

@@ -392,6 +392,27 @@ async fn event_publish_topics(
     num_partitions: u8,
     event: &mqdb_core::events::ChangeEvent,
 ) -> Option<Vec<String>> {
+    let topics = event_topics(db, ownership, scoped_events, num_partitions, event).await?;
+    let (publishable, refused): (Vec<String>, Vec<String>) = topics
+        .into_iter()
+        .partition(|topic| mqdb_core::events::is_publishable_topic(topic));
+    if !refused.is_empty() {
+        debug!(
+            entity = %event.entity,
+            id = ?event.id,
+            "change event not published: the id is not a valid topic level"
+        );
+    }
+    Some(publishable)
+}
+
+async fn event_topics(
+    db: &crate::database::Database,
+    ownership: &mqdb_core::types::OwnershipConfig,
+    scoped_events: bool,
+    num_partitions: u8,
+    event: &mqdb_core::events::ChangeEvent,
+) -> Option<Vec<String>> {
     if !scoped_events {
         return Some(vec![event.event_topic(num_partitions)]);
     }
@@ -468,6 +489,43 @@ mod tests {
     use mqdb_core::types::OwnershipConfig;
     use serde_json::json;
     use tempfile::TempDir;
+
+    #[tokio::test]
+    async fn no_event_topic_is_offered_for_an_id_that_is_not_a_valid_topic_level() {
+        let tmp = TempDir::new().unwrap();
+        let db = Database::open_without_background_tasks(tmp.path())
+            .await
+            .unwrap();
+        for (id, expected) in [
+            ("a+b", 0),
+            ("a#b", 0),
+            ("a\0b", 0),
+            ("", 1),
+            ("a/b", 1),
+            ("events", 1),
+        ] {
+            for scoped_events in [false, true] {
+                for num_partitions in [0, 8] {
+                    let mut event = ChangeEvent::delete("notes".into(), id.into(), json!({}));
+                    event.recipients = scoped_events.then(|| vec!["alice".to_string()]);
+                    let topics = event_publish_topics(
+                        &db,
+                        &OwnershipConfig::default(),
+                        scoped_events,
+                        num_partitions,
+                        &event,
+                    )
+                    .await
+                    .unwrap();
+                    assert_eq!(
+                        topics.len(),
+                        expected,
+                        "{id:?} scoped={scoped_events} partitions={num_partitions}: {topics:?}"
+                    );
+                }
+            }
+        }
+    }
 
     #[tokio::test]
     async fn per_user_event_topics_are_change_event_topics() {

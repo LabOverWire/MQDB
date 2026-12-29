@@ -211,3 +211,52 @@ async fn admin_record_delete_refuses_a_payload_without_a_string_id() {
     drop(db);
     agent.stop().await;
 }
+
+const EVENT_WAIT: Duration = Duration::from_secs(5);
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn change_events_are_published_only_for_ids_that_are_valid_topic_levels() {
+    let (agent, db, backups) = start_agent().await;
+    let mut records: Vec<Value> = UNADDRESSABLE_IDS
+        .iter()
+        .map(|id| json!({ "id": id, "v": 1 }))
+        .collect();
+    records.push(json!({ "id": "after", "v": 1 }));
+    restore(&db, &backups, &records).await;
+    let client = connect_as(agent.port, ADMIN).await;
+    let (tx, rx) = flume::unbounded::<(String, Value)>();
+    client
+        .subscribe("$DB/notes/events/#", move |msg| {
+            let event: Value = serde_json::from_slice(&msg.payload).unwrap_or(Value::Null);
+            if let Err(e) = tx.send((msg.topic.clone(), event)) {
+                tracing::warn!(error = %e, "test subscriber could not queue an event");
+            }
+        })
+        .await
+        .unwrap();
+
+    for id in UNADDRESSABLE_IDS.into_iter().chain(["after"]) {
+        let deleted = delete_by_id(&client, id).await;
+        assert_eq!(deleted["status"], "ok", "{id:?}: {deleted}");
+    }
+
+    let mut deleted_ids = Vec::new();
+    while !deleted_ids.iter().any(|id| id == "after") {
+        let (topic, event) = tokio::time::timeout(EVENT_WAIT, rx.recv_async())
+            .await
+            .unwrap_or_else(|_| panic!("events stopped after {deleted_ids:?}"))
+            .unwrap();
+        assert!(
+            !topic.contains(['+', '#', '\0']),
+            "event published on {topic:?}"
+        );
+        if event["operation"] == "Delete" {
+            deleted_ids.push(event["id"].as_str().unwrap_or_default().to_string());
+        }
+    }
+    assert_eq!(deleted_ids, ["", "a/b", "events", "after"]);
+
+    client.disconnect().await.unwrap();
+    drop(db);
+    agent.stop().await;
+}

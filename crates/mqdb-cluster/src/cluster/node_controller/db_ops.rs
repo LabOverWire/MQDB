@@ -131,13 +131,22 @@ impl<'a> EventOrigin<'a> {
     }
 }
 
-pub(crate) fn change_event_record(event: &ChangeEvent) -> ChangeEventRecord {
-    ChangeEventRecord {
-        topic: event.event_topic(0),
+pub(crate) fn change_event_record(event: &ChangeEvent) -> Option<ChangeEventRecord> {
+    let topic = event.event_topic(0);
+    if !mqdb_core::events::is_publishable_topic(&topic) {
+        tracing::debug!(
+            entity = %event.entity,
+            id = ?event.id,
+            "change event not published: the id is not a valid topic level"
+        );
+        return None;
+    }
+    Some(ChangeEventRecord {
+        topic,
         payload: serde_json::to_vec(event).unwrap_or_default(),
         user_properties: change_event_user_properties(event),
         order_key: format!("{}/{}", event.entity, event.id),
-    }
+    })
 }
 
 pub(crate) enum CascadeSideEffect {
@@ -329,7 +338,7 @@ impl<T: ClusterTransport> NodeController<T> {
         write: ReplicationWrite,
         event: &ChangeEvent,
     ) -> Result<(), super::db::DbDataStoreError> {
-        self.commit_write(write, Some(change_event_record(event)), &[])
+        self.commit_write(write, change_event_record(event), &[])
             .await
     }
 
@@ -364,7 +373,7 @@ impl<T: ClusterTransport> NodeController<T> {
     ) -> Result<(), super::db::DbDataStoreError> {
         self.commit_write(
             write,
-            Some(change_event_record(event)),
+            change_event_record(event),
             &[(cascade.key.clone(), cascade.value.clone())],
         )
         .await

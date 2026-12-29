@@ -50,6 +50,11 @@ pub fn scope_value_from_level(level: &str) -> String {
     value
 }
 
+#[must_use]
+pub fn is_publishable_topic(topic: &str) -> bool {
+    !topic.contains(['+', '#', '\0'])
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Operation {
     Create,
@@ -187,6 +192,28 @@ mod tests {
     fn scoped_create(value: &str) -> ChangeEvent {
         ChangeEvent::create("items".into(), "1".into(), serde_json::json!({}))
             .with_scope(Some(("lists".into(), value.into())))
+    }
+
+    #[test]
+    fn an_event_topic_is_publishable_unless_its_id_holds_a_wildcard_or_nul() {
+        for (id, publishable) in [
+            ("a+b", false),
+            ("a#b", false),
+            ("a\0b", false),
+            ("", true),
+            ("a/b", true),
+            ("events", true),
+            ("n1", true),
+        ] {
+            let event = ChangeEvent::delete("items".into(), id.into(), serde_json::json!({}));
+            for num_partitions in [0, 8] {
+                let topic = event.event_topic(num_partitions);
+                assert_eq!(is_publishable_topic(&topic), publishable, "{topic:?}");
+            }
+        }
+        for value in ["a+b", "#", "\0"] {
+            assert!(is_publishable_topic(&scoped_create(value).event_topic(0)));
+        }
     }
 
     #[test]
