@@ -828,7 +828,7 @@ mod tests {
         let topics: Vec<String> = cache
             .get_subscriptions("client1")
             .iter()
-            .map(|t| t.topic_str().to_string())
+            .map(|entry| entry.topic_str().to_string())
             .collect();
         assert_eq!(topics, vec!["topic/kept".to_string()]);
     }
@@ -876,7 +876,7 @@ mod tests {
         let subscribers: Vec<String> = topic_index
             .get_subscribers("topic/a")
             .iter()
-            .map(|s| s.client_id_str().to_string())
+            .map(|subscriber| subscriber.client_id_str().to_string())
             .collect();
         assert_eq!(subscribers, vec!["held-client".to_string()]);
         assert!(
@@ -948,7 +948,7 @@ mod tests {
         let mut topics: Vec<String> = promoted
             .get_subscriptions("client1")
             .iter()
-            .map(|t| t.topic_str().to_string())
+            .map(|entry| entry.topic_str().to_string())
             .collect();
         topics.sort();
         assert_eq!(

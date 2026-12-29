@@ -92,9 +92,9 @@ impl<T: ClusterTransport + 'static> BrokerEventHandler for ClusterEventHandler<T
             }
 
             if ctrl.stores().sessions.get(client_id).is_none()
-                && let Err(e) = ctrl.stores_mut().create_session_replicated(client_id)
+                && let Err(error) = ctrl.stores_mut().create_session_replicated(client_id)
             {
-                warn!(client_id, error = %e, "failed to create session");
+                warn!(client_id, error = %error, "failed to create session");
                 return;
             }
 
@@ -113,7 +113,7 @@ impl<T: ClusterTransport + 'static> BrokerEventHandler for ClusterEventHandler<T
                 });
             match result {
                 Ok((_, write)) => ctrl.write_or_forward(write).await,
-                Err(e) => warn!(client_id, error = ?e, "failed to update session"),
+                Err(error) => warn!(client_id, error = ?error, "failed to update session"),
             }
 
             let order = ctrl.stores().client_locations.connect_here(client_id);
@@ -311,8 +311,8 @@ impl<T: ClusterTransport + 'static> BrokerEventHandler for ClusterEventHandler<T
                         .add_subscription_replicated(client_id, topic, qos)
                     {
                         Ok(write) => ctrl.write_or_forward(write).await,
-                        Err(e) => {
-                            warn!(client_id, topic, error = %e, "subscription not recorded");
+                        Err(error) => {
+                            warn!(client_id, topic, error = %error, "subscription not recorded");
                             continue;
                         }
                     }
