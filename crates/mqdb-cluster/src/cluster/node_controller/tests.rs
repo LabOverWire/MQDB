@@ -3264,6 +3264,7 @@ async fn forwarded_delete_cascade_events_carry_the_deleters_origin() {
 }
 
 mod admin_store_failure;
+mod cascade_delete_grants;
 mod cascade_share;
 mod change_events;
 mod deferred_reply;
