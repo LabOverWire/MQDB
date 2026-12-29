@@ -151,7 +151,7 @@ impl StoreManager {
     }
 
     /// # Errors
-    /// Returns `SubscriptionCacheError` if the client has no subscription for the given topic.
+    /// Returns `SubscriptionCacheError::NotFound` if the client has no subscription record; a topic the client does not hold leaves the record unchanged and still replicates it.
     pub fn remove_subscription_replicated(
         &self,
         client_id: &str,

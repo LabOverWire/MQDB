@@ -34,7 +34,7 @@ Each entry lists the date and the crate versions that were released.
 
 - `mqdb-core` (#462): new `types::claim_owner_on_create` and `types::CreateOwnerRefusal`.
 - `mqdb-core` (#455): new `AdminOperation::RecordDelete` and `ProtocolError::MissingRecordId` variants, `protocol::record_delete_id` and `events::is_publishable_topic`.
-- `mqdb-cluster` (#295): `MqttTopicEntry::create` and `MqttSubscriptionSnapshot::create` return `Option` and refuse a topic longer than 65535 bytes or a client id longer than 255 bytes instead of cutting it; `MqttSubscriptionSnapshot::add_subscription`, `SubscriptionCache::add_subscription_with_data` and `StoreManager::add_subscription_replicated` return `Result`; `SubscriptionCacheError` gains `TopicTooLong` and `ClientIdTooLong`; `SubscriptionCache::query` no longer takes the unused filter argument.
+- `mqdb-cluster` (#295): `MqttTopicEntry::create` and `MqttSubscriptionSnapshot::create` return `Option` and refuse a topic longer than 65535 bytes or a client id longer than 255 bytes instead of storing it behind a length field that wraps; `MqttSubscriptionSnapshot::add_subscription` returns `Result`; `SubscriptionCache::add_subscription_with_data` returns `Result<Vec<u8>, _>` and `StoreManager::add_subscription_replicated` returns `Result<ReplicationWrite, _>`, neither returning the snapshot any more; `SubscriptionCache::remove_subscription` returns `NotFound` when the client does not hold the topic; `SubscriptionCacheError` gains `TopicTooLong` and `ClientIdTooLong`; `SubscriptionCache::query` no longer takes the unused filter argument.
 
 ## 2026-12-27 — mqdb-core 0.12.0, mqdb-agent 0.14.0, mqdb-cluster 0.11.0, mqdb-vault 0.6.0, mqdb-wasm 0.8.0, mqdb-cli 0.8.73
 
