@@ -307,7 +307,10 @@ impl Database {
                 .existing_grant_level(entity, ref_id, grantee.key)
                 .await?;
             if under_key.is_none_or(|current| current < level) {
-                let under_resolved = match grantee.resolved.filter(|r| *r != grantee.key) {
+                let under_resolved = match grantee
+                    .resolved
+                    .filter(|resolved| *resolved != grantee.key)
+                {
                     Some(resolved) => self.existing_grant_level(entity, ref_id, resolved).await?,
                     None => None,
                 };
