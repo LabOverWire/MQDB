@@ -92,24 +92,28 @@ impl<T: ClusterTransport + 'static> BrokerEventHandler for ClusterEventHandler<T
             }
 
             if ctrl.stores().sessions.get(client_id).is_none()
-                && let Err(e) = ctrl.stores_mut().create_session_replicated(client_id)
+                && let Err(error) = ctrl.stores_mut().create_session_replicated(client_id)
             {
-                warn!(client_id, error = %e, "failed to create session");
+                warn!(client_id, error = %error, "failed to create session");
                 return;
             }
 
             let connected_at = current_time_ms();
-            let result = ctrl.stores_mut().update_session_replicated(client_id, |s| {
-                s.set_connected(true, self.node_id, connected_at);
-                s.set_clean_session(event.session_expiry_interval == 0);
-                match &connection.will {
-                    Some(will) => s.set_will(will.qos, will.retain, &will.topic, &will.payload),
-                    None => s.clear_will(),
-                }
-            });
+            let result = ctrl
+                .stores_mut()
+                .update_session_replicated(client_id, |session| {
+                    session.set_connected(true, self.node_id, connected_at);
+                    session.set_clean_session(event.session_expiry_interval == 0);
+                    match &connection.will {
+                        Some(will) => {
+                            session.set_will(will.qos, will.retain, &will.topic, &will.payload)
+                        }
+                        None => session.clear_will(),
+                    }
+                });
             match result {
-                Ok((_session, write)) => ctrl.write_or_forward(write).await,
-                Err(e) => warn!(client_id, error = ?e, "failed to update session"),
+                Ok((_, write)) => ctrl.write_or_forward(write).await,
+                Err(error) => warn!(client_id, error = ?error, "failed to update session"),
             }
 
             let order = ctrl.stores().client_locations.connect_here(client_id);
@@ -191,10 +195,12 @@ impl<T: ClusterTransport + 'static> BrokerEventHandler for ClusterEventHandler<T
             }
             let timestamp = current_time_ms();
 
-            let result = ctrl.stores_mut().update_session_replicated(client_id, |s| {
-                s.set_connected(false, node_id, timestamp);
-            });
-            if let Ok((_session, write)) = result {
+            let result = ctrl
+                .stores_mut()
+                .update_session_replicated(client_id, |session| {
+                    session.set_connected(false, node_id, timestamp);
+                });
+            if let Ok((_, write)) = result {
                 ctrl.write_or_forward(write).await;
             }
 
@@ -300,10 +306,16 @@ impl<T: ClusterTransport + 'static> BrokerEventHandler for ClusterEventHandler<T
                         }
                     }
 
-                    let (_snapshot, write) = ctrl
+                    match ctrl
                         .stores_mut()
-                        .add_subscription_replicated(client_id, topic, qos);
-                    ctrl.write_or_forward(write).await;
+                        .add_subscription_replicated(client_id, topic, qos)
+                    {
+                        Ok(write) => ctrl.write_or_forward(write).await,
+                        Err(error) => {
+                            warn!(client_id, topic, error = %error, "subscription not recorded");
+                            continue;
+                        }
+                    }
 
                     if is_wildcard {
                         Self::handle_wildcard_subscribe(&mut ctrl, topic, client_id, qos).await;
@@ -369,7 +381,7 @@ impl<T: ClusterTransport + 'static> BrokerEventHandler for ClusterEventHandler<T
                     .stores_mut()
                     .remove_subscription_replicated(client_id, topic);
 
-                if let Ok((_snapshot, write)) = result {
+                if let Ok((_, write)) = result {
                     ctrl.write_or_forward(write).await;
                 }
 
@@ -472,7 +484,7 @@ impl<T: ClusterTransport + 'static> BrokerEventHandler for ClusterEventHandler<T
                     client_id, packet_id, topic, &payload, timestamp,
                 );
 
-                if let Ok((_state, write)) = result {
+                if let Ok((_, write)) = result {
                     ctrl.write_or_forward(write).await;
                 }
             }
@@ -534,7 +546,7 @@ impl<T: ClusterTransport + 'static> BrokerEventHandler for ClusterEventHandler<T
             let timestamp = current_time_ms();
             let qos = qos_to_u8(event.qos);
 
-            let (_msg, write) = ctrl
+            let (_, write) = ctrl
                 .stores_mut()
                 .set_retained_replicated(topic, qos, &payload, timestamp);
 
@@ -571,7 +583,7 @@ impl<T: ClusterTransport + 'static> BrokerEventHandler for ClusterEventHandler<T
                         .stores_mut()
                         .acknowledge_inflight_replicated(client_id, event.packet_id);
 
-                    if let Ok((_msg, write)) = result {
+                    if let Ok((_, write)) = result {
                         ctrl.write_or_forward(write).await;
                     }
                 }
@@ -580,7 +592,7 @@ impl<T: ClusterTransport + 'static> BrokerEventHandler for ClusterEventHandler<T
                         .stores_mut()
                         .complete_qos2_replicated(client_id, event.packet_id);
 
-                    if let Ok((_state, write)) = result {
+                    if let Ok((_, write)) = result {
                         ctrl.write_or_forward(write).await;
                     }
                 }

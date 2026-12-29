@@ -823,7 +823,7 @@ fn routed_clients(ctrl: &NodeController<MockTransport>, topic: &str) -> Vec<Stri
 
 fn client_outside(partitions: &[PartitionId], prefix: &str) -> String {
     (0..)
-        .map(|n| format!("{prefix}-{n}"))
+        .map(|index| format!("{prefix}-{index}"))
         .find(|client| !partitions.contains(&session_partition(client)))
         .unwrap()
 }
@@ -904,10 +904,10 @@ async fn a_subscription_dropped_while_the_node_was_down_does_not_come_back_after
     let mut owner = controller(1);
     connect_subscriber(&owner, &client, &["probe/kept"]);
     let backend = crate::cluster::test_support::FaultyBackend::shared();
-    let mut stale = crate::cluster::MqttSubscriptionSnapshot::create(&client);
-    stale.add_subscription("probe/kept", 1);
-    stale.add_subscription("probe/dropped", 1);
-    stale.add_subscription("probe/+/dropped", 1);
+    let mut stale = crate::cluster::MqttSubscriptionSnapshot::create(&client).unwrap();
+    stale.add_subscription("probe/kept", 1).unwrap();
+    stale.add_subscription("probe/dropped", 1).unwrap();
+    stale.add_subscription("probe/+/dropped", 1).unwrap();
     controller_on(2, &backend)
         .stores()
         .apply_write(&ReplicationWrite::new(
@@ -1903,7 +1903,7 @@ async fn a_primary_built_from_a_snapshot_with_only_change_events_trusts_its_disk
 
 fn record_in(partition: PartitionId, prefix: &str) -> String {
     (0..)
-        .map(|n| format!("{prefix}-{n}"))
+        .map(|index| format!("{prefix}-{index}"))
         .find(|id| crate::cluster::data_partition("bigdocs", id) == partition)
         .unwrap()
 }
@@ -2070,8 +2070,8 @@ async fn a_recovered_subscriber_that_no_peer_lists_is_kept() {
     let client = client_outside(&[], "gone-client");
     let mut owner = controller(1);
     let backend = crate::cluster::test_support::FaultyBackend::shared();
-    let mut stale = crate::cluster::MqttSubscriptionSnapshot::create(&client);
-    stale.add_subscription("probe/stale", 1);
+    let mut stale = crate::cluster::MqttSubscriptionSnapshot::create(&client).unwrap();
+    stale.add_subscription("probe/stale", 1).unwrap();
     controller_on(2, &backend)
         .stores()
         .apply_write(&ReplicationWrite::new(
