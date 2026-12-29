@@ -139,7 +139,15 @@ mqdb list notes --user admin --pass admin123
 
 **Expected:** every create answers `"status": "error"`, `"code": 400`, and a message naming the reason (empty, the character, or reserved). The list answers `"status": "ok"` without any of them. Ids such as `update`, `shares` or `Create` are accepted.
 
-A record already stored with a `/` in its id, by an older version or a logical restore, no longer breaks `list` in agent mode: a list answers `"status": "ok"` and includes it whenever it matches the filter. It cannot be read or deleted by its topic, but an admin can delete it by the id in the payload (#455). This step needs the agent from 01-setup's "Start with Full Authentication Stack" (`--admin-users admin`), a user `alice` added with `mqdb passwd alice -b alice123 -f ./passwd.txt` and no ACL grant on `$DB/_admin/#`, and a database that already holds `notes` record `a/b`, written by mqdb 0.8.70 or earlier or by an application's `Database::restore_logical` (creates refuse such ids now):
+A record already stored with a `/` in its id, by an older version or a logical restore, no longer breaks `list` in agent mode: a list answers `"status": "ok"` and includes it whenever it matches the filter. It cannot be read or deleted by its topic, but an admin can delete it by the id in the payload (#455). This step needs an agent started with an admin user and no ACL file, and a second, non-admin user:
+
+```bash
+mqdb passwd admin -b admin123 -f ./passwd.txt
+mqdb passwd alice -b alice123 -f ./passwd.txt
+mqdb agent start --db ./data/testdb --passwd ./passwd.txt --admin-users admin
+```
+
+The database must already hold a `notes` record with id `a/b`, written by mqdb 0.8.70 or earlier or by an application's `Database::restore_logical` (creates refuse such ids now). With `--acl`, the admin also needs ACL grants for the request and response topics.
 
 ```bash
 mosquitto_rr -h 127.0.0.1 -p 1883 -u admin -P admin123 \
@@ -153,7 +161,7 @@ mosquitto_rr -h 127.0.0.1 -p 1883 -u alice -P alice123 \
 mqdb list notes --user admin --pass admin123
 ```
 
-**Expected:** the first request answers `{"status":"ok","data":{"deleted":true,"id":"a/b"}}`, the second a 404, the third a 400 because the payload has no string `id`, and `alice`, who is not an admin and has no ACL grant for the topic, gets no answer because the publish is refused. The list no longer includes `a/b`. The same works in cluster mode, from any node, and for the ids `""`, `events` and ids holding `+`, `#` or NUL.
+**Expected:** the first request answers `{"status":"ok","data":{"deleted":true,"id":"a/b"}}`, the second a 404, the third a 400 because the payload has no string `id`, and `alice`, who is not an admin, gets no answer and `mosquitto_rr` times out. The list no longer includes `a/b`. The same works in cluster mode, from any node, and for the ids `""`, `events` and ids holding `+`, `#` or NUL.
 
 ### Output Formats
 

@@ -15,7 +15,7 @@ Each entry lists the date and the crate versions that were released.
 
 ### Added
 
-- `$DB/_admin/record/{entity}/delete` with the payload `{"id": "<stored id>"}` deletes the record stored under exactly that id, for an entity whose name a topic accepts, in agent and cluster mode (#455). It removes records whose id no topic level can address, such as the empty id, ids holding `/`, `+`, `#` or NUL, or the id `events`, which an older version or `Database::restore_logical` could store and nothing could delete. It is the same delete as `$DB/{entity}/{id}/delete` and answers the same way, a cluster sends it to the record's primary, a payload without a string `id` gets 400, and like every `$DB/_admin/` topic it needs an admin user or an ACL grant.
+- `$DB/_admin/record/{entity}/delete` with the payload `{"id": "<stored id>"}` deletes the record stored under exactly that id, for an entity whose name a topic accepts, in agent and cluster mode (#455). It removes records whose id no topic level can address, such as the empty id, ids holding `/`, `+`, `#` or NUL, or the id `events`, which an older version or `Database::restore_logical` could store and nothing could delete. It is the same delete as `$DB/{entity}/{id}/delete` and answers the same way, a cluster sends it to the record's primary, a payload without a string `id` gets 400, and it is protected like every other `$DB/_admin/` topic.
 
 ### Fixed
 
