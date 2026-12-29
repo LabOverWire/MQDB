@@ -662,9 +662,9 @@ blindly deleting. Re-running with `--user admin` (blind cascade) deletes all thr
 ### Constraint on a Field Missing from the Schema
 
 ```bash
-# 1. Set schemas in the struct format (the cluster does not yet parse the flat field-map format, see #271)
-echo '{"entity":"items","fields":{"code":{"field_type":"String"}}}' > /tmp/items_schema.json
-echo '{"entity":"authors","fields":{"handle":{"field_type":"String"}}}' > /tmp/authors_schema.json
+# 1. Set schemas (flat field-map format, as in agent mode)
+echo '{"code":{"type":"string"}}' > /tmp/items_schema.json
+echo '{"handle":{"type":"string"}}' > /tmp/authors_schema.json
 mqdb schema set items --file /tmp/items_schema.json --broker 127.0.0.1:1883 --user admin --pass admin
 mqdb schema set authors --file /tmp/authors_schema.json --broker 127.0.0.1:1883 --user admin --pass admin
 
@@ -757,6 +757,15 @@ mqdb schema get articles --broker 127.0.0.1:1884 --user admin --pass admin
 
 # 5. Get schema from Node 3 (verifies broadcast)
 mqdb schema get articles --broker 127.0.0.1:1885 --user admin --pass admin
+
+# 6. Creates that break the schema are refused on every node
+mqdb create articles --data '{"title": 42}' --broker 127.0.0.1:1884 --user admin --pass admin
+mqdb create articles --data '{"body": "x"}' --broker 127.0.0.1:1885 --user admin --pass admin
+
+# 7. A payload agent mode refuses is refused and not stored
+echo '{"title": "string"}' > /tmp/bad_schema.json
+mqdb schema set notes --file /tmp/bad_schema.json --broker 127.0.0.1:1883 --user admin --pass admin
+mqdb schema get notes --broker 127.0.0.1:1884 --user admin --pass admin
 ```
 
 **Expected:** All nodes return the same schema (stored format uses `field_type` not `type`):
@@ -764,14 +773,20 @@ mqdb schema get articles --broker 127.0.0.1:1885 --user admin --pass admin
 {
   "data": {
     "entity": "articles",
-    "fields": {
-      "title": {"field_type": "String", "name": "title", "required": true, "default": null}
-    },
-    "version": 1
+    "version": 1,
+    "schema": {
+      "entity": "articles",
+      "fields": {
+        "title": {"field_type": "String", "name": "title", "required": true, "default": null}
+      },
+      "version": 1
+    }
   },
   "status": "ok"
 }
 ```
+
+Step 6 answers 400 for both creates, `schema validation failed: articles.title - expected type String, got number` and `schema validation failed: articles.title - required field is missing`, as agent mode does. Step 7 answers 400 `invalid type: string "string", expected struct FieldDefinition`, and the get answers 404 `no schema for entity: notes`. The struct format (`{"entity": ..., "fields": {...}}`) is refused the same way.
 
 ### Test 4: Schema Update Broadcasts
 

@@ -5,6 +5,7 @@ use super::partition::schema_partition;
 use crate::cluster::protocol::Operation;
 use crate::cluster::{NodeId, PartitionId};
 use bebytes::BeBytes;
+use mqdb_core::schema::Schema;
 use std::collections::HashMap;
 use std::sync::RwLock;
 
@@ -70,6 +71,26 @@ impl ClusterSchema {
     #[must_use]
     pub fn partition(&self) -> PartitionId {
         schema_partition(self.entity_str())
+    }
+
+    /// # Errors
+    /// Returns a message naming the entity if the stored bytes are neither a
+    /// schema nor a field map that agent mode would accept.
+    pub fn parsed(&self) -> Result<Schema, String> {
+        let entity = self.entity_str();
+        let from_field_map = || {
+            serde_json::from_slice::<serde_json::Value>(&self.data)
+                .and_then(|payload| Schema::from_field_map(entity, payload))
+        };
+        serde_json::from_slice::<Schema>(&self.data)
+            .map(|schema| Schema {
+                entity: entity.to_string(),
+                ..schema
+            })
+            .or_else(|_| from_field_map())
+            .map_err(|e| {
+                format!("stored schema for '{entity}' cannot be read ({e}); set the schema again")
+            })
     }
 }
 

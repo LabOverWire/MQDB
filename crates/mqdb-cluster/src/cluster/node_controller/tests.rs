@@ -3291,6 +3291,7 @@ mod snapshot;
 mod snapshot_replace;
 mod stale_log;
 mod store_failure;
+mod stored_schema;
 mod topic_broadcast;
 mod unique_backfill;
 mod unique_release;

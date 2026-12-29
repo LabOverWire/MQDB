@@ -928,10 +928,10 @@ impl<T: ClusterTransport> NodeController<T> {
             Some(db_entity) => {
                 if let Some(ref fields) = projection
                     && let Some(cluster_schema) = self.stores.schema_get(entity)
-                    && let Some(msg) =
-                        validate_projection_against_schema(&cluster_schema.data, entity, fields)
+                    && let Some((code, message)) =
+                        validate_projection_against_schema(&cluster_schema, fields)
                 {
-                    return Self::json_error(400, &msg);
+                    return Self::json_error(code, &message);
                 }
                 let data_json: serde_json::Value =
                     serde_json::from_slice(&db_entity.data).unwrap_or(serde_json::Value::Null);
@@ -1378,10 +1378,7 @@ impl<T: ClusterTransport> NodeController<T> {
         let Some(cluster_schema) = self.schema_get(entity) else {
             return Ok(());
         };
-        let Ok(schema) = serde_json::from_slice::<mqdb_core::schema::Schema>(&cluster_schema.data)
-        else {
-            return Ok(());
-        };
+        let schema = cluster_schema.parsed()?;
         if let Some(field_def) = schema.fields.get(field)
             && field_def.field_type != mqdb_core::schema::FieldType::Null
         {

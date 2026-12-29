@@ -103,6 +103,27 @@ impl Schema {
         }
     }
 
+    /// # Errors
+    /// Returns the parse error if `payload` is not a map of field names to field definitions.
+    pub fn from_field_map(
+        entity: impl Into<String>,
+        payload: Value,
+    ) -> std::result::Result<Self, serde_json::Error> {
+        let fields: HashMap<String, FieldDefinition> = serde_json::from_value(payload)?;
+        let named = fields
+            .into_iter()
+            .map(|(key, definition)| {
+                let name = if definition.name.is_empty() {
+                    key.clone()
+                } else {
+                    definition.name
+                };
+                (key, FieldDefinition { name, ..definition })
+            })
+            .collect();
+        Ok(Self::with_fields(entity, named))
+    }
+
     #[must_use]
     pub fn add_field(mut self, field: FieldDefinition) -> Self {
         self.fields.insert(field.name.clone(), field);

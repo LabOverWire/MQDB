@@ -365,12 +365,16 @@ impl ClusteredAgent {
     }
 
     async fn handle_schema_set(&self, entity: &str, payload: &[u8]) -> Response {
-        let schema_data: serde_json::Value = match serde_json::from_slice(payload) {
-            Ok(v) => v,
+        let schema = match serde_json::from_slice(payload)
+            .and_then(|fields| mqdb_core::schema::Schema::from_field_map(entity, fields))
+        {
+            Ok(schema) => schema,
             Err(e) => return Response::error(ErrorCode::BadRequest, e.to_string()),
         };
-
-        let schema_bytes = serde_json::to_vec(&schema_data).unwrap_or_default();
+        let schema_bytes = match serde_json::to_vec(&schema) {
+            Ok(bytes) => bytes,
+            Err(e) => return Response::error(ErrorCode::Internal, e.to_string()),
+        };
         let mut ctrl = self.controller.write().await;
 
         if ctrl.schema_get(entity).is_some() {
@@ -405,9 +409,12 @@ impl ClusteredAgent {
         }
     }
 
-    async fn stored_schema(&self, entity: &str) -> Option<mqdb_core::schema::Schema> {
+    async fn stored_schema(
+        &self,
+        entity: &str,
+    ) -> Option<Result<mqdb_core::schema::Schema, String>> {
         let cluster_schema = self.controller.read().await.schema_get(entity)?;
-        serde_json::from_slice(&cluster_schema.data).ok()
+        Some(cluster_schema.parsed())
     }
 
     async fn missing_schema_field(
@@ -416,7 +423,10 @@ impl ClusteredAgent {
         field: &str,
         context: &str,
     ) -> Option<String> {
-        let schema = self.stored_schema(entity).await?;
+        let schema = match self.stored_schema(entity).await? {
+            Ok(schema) => schema,
+            Err(message) => return Some(message),
+        };
         if field == "id" || schema.fields.contains_key(field) {
             return None;
         }
@@ -457,7 +467,10 @@ impl ClusteredAgent {
     }
 
     async fn set_null_schema_conflict(&self, entity: &str, field: &str) -> Option<String> {
-        let schema = self.stored_schema(entity).await?;
+        let schema = match self.stored_schema(entity).await? {
+            Ok(schema) => schema,
+            Err(message) => return Some(message),
+        };
         let field_def = schema.fields.get(field)?;
         if field_def.field_type == mqdb_core::schema::FieldType::Null {
             return None;
@@ -1550,10 +1563,9 @@ mod tests {
         }
 
         async fn set_schema(&self, entity: &str, fields: &Value) {
-            let schema = json!({"entity": entity, "fields": fields});
             let reply = self
                 .agent
-                .handle_schema_set(entity, &serde_json::to_vec(&schema).unwrap())
+                .handle_schema_set(entity, &serde_json::to_vec(fields).unwrap())
                 .await;
             assert!(
                 matches!(reply, mqdb_core::transport::Response::Ok { .. }),
@@ -1617,6 +1629,71 @@ mod tests {
             "target_entity": target,
             "target_field": target_field,
         })
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cli_format_schema_is_stored_in_the_struct_form_the_checks_read() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let harness = ConstraintHarness::start(data_dir.path());
+        harness
+            .set_schema(
+                "docs",
+                &json!({"title": {"type": "string", "required": true}, "status": {"type": "string", "default": "draft"}}),
+            )
+            .await;
+        harness
+            .set_schema("docs", &json!({"title": {"type": "number"}}))
+            .await;
+
+        let stored = harness.agent.controller.read().await.schema_get("docs");
+        let schema: mqdb_core::schema::Schema =
+            serde_json::from_slice(&stored.map(|s| s.data).unwrap_or_default()).unwrap();
+        let expected = mqdb_core::schema::Schema::new("docs").add_field(
+            mqdb_core::schema::FieldDefinition::new("title", mqdb_core::schema::FieldType::Number),
+        );
+        assert_eq!(
+            (schema.entity, schema.fields),
+            (expected.entity, expected.fields)
+        );
+        harness.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_schema_payload_agent_mode_refuses_is_refused_and_not_stored() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let harness = ConstraintHarness::start(data_dir.path());
+        let cases = [
+            (
+                json!({"title": "string"}),
+                "invalid type: string \"string\", expected struct FieldDefinition",
+            ),
+            (
+                json!({"entity": "docs", "fields": {"title": {"field_type": "String"}}}),
+                "invalid type: string \"docs\", expected struct FieldDefinition",
+            ),
+            (
+                json!({"title": {"type": "text"}}),
+                "unknown variant `text`, expected one of `String`, `string`, `Number`, `number`, `Boolean`, `boolean`, `Array`, `array`, `Object`, `object`, `Null`, `null`",
+            ),
+            (json!([1]), "invalid type: sequence, expected a map"),
+        ];
+        for (payload, message) in cases {
+            let reply = harness
+                .agent
+                .handle_schema_set("docs", &serde_json::to_vec(&payload).unwrap())
+                .await;
+            assert_refused(&reply, message);
+        }
+        assert!(
+            harness
+                .agent
+                .controller
+                .read()
+                .await
+                .schema_get("docs")
+                .is_none()
+        );
+        harness.stop().await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -66,10 +66,9 @@ impl DbRequestHandler {
         entity: &str,
         data: &Value,
     ) -> Option<Vec<u8>> {
-        let cluster_schema = controller.stores().schema_get(entity)?;
-        let schema: mqdb_core::schema::Schema = match serde_json::from_slice(&cluster_schema.data) {
-            Ok(s) => s,
-            Err(_) => return None,
+        let schema = match controller.stores().schema_get(entity)?.parsed() {
+            Ok(schema) => schema,
+            Err(message) => return Some(Self::json_error(500, &message)),
         };
         if let Err(e) = schema.validate(data) {
             return Some(Self::json_error(400, &e.to_string()));
@@ -82,10 +81,9 @@ impl DbRequestHandler {
         entity: &str,
         filters: &[mqdb_core::Filter],
     ) -> Option<Vec<u8>> {
-        let cluster_schema = controller.stores().schema_get(entity)?;
-        let schema: mqdb_core::schema::Schema = match serde_json::from_slice(&cluster_schema.data) {
-            Ok(s) => s,
-            Err(_) => return None,
+        let schema = match controller.stores().schema_get(entity)?.parsed() {
+            Ok(schema) => schema,
+            Err(message) => return Some(Self::json_error(500, &message)),
         };
         for filter in filters {
             if filter.field != "id" && !schema.fields.contains_key(&filter.field) {
@@ -107,9 +105,8 @@ impl DbRequestHandler {
         fields: &[String],
     ) -> Option<Vec<u8>> {
         let cluster_schema = controller.stores().schema_get(entity)?;
-        let msg =
-            helpers::validate_projection_against_schema(&cluster_schema.data, entity, fields)?;
-        Some(Self::json_error(400, &msg))
+        helpers::validate_projection_against_schema(&cluster_schema, fields)
+            .map(|(code, message)| Self::json_error(code, &message))
     }
 
     pub(super) async fn handle_json_operation<T: ClusterTransport>(

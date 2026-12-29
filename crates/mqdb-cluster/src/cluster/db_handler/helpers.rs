@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use super::DbRequestHandler;
-use crate::cluster::db::DbDataStoreError;
+use crate::cluster::db::{ClusterSchema, DbDataStoreError};
 use serde_json::{Value, json};
 
 impl DbRequestHandler {
@@ -111,19 +111,25 @@ pub(crate) fn flatten_list_items(items: Vec<Value>) -> Vec<Value> {
 }
 
 pub(crate) fn validate_projection_against_schema(
-    schema_data: &[u8],
-    entity: &str,
+    cluster_schema: &ClusterSchema,
     fields: &[String],
-) -> Option<String> {
-    let schema: mqdb_core::schema::Schema = serde_json::from_slice(schema_data).ok()?;
-    for field in fields {
-        if field != "id" && !schema.fields.contains_key(field) {
-            return Some(format!(
-                "schema violation for '{entity}': projection field '{field}' does not exist in schema",
-            ));
-        }
-    }
-    None
+) -> Option<(u16, String)> {
+    let schema = match cluster_schema.parsed() {
+        Ok(schema) => schema,
+        Err(message) => return Some((500, message)),
+    };
+    let entity = &schema.entity;
+    fields
+        .iter()
+        .find(|field| *field != "id" && !schema.fields.contains_key(*field))
+        .map(|field| {
+            (
+                400,
+                format!(
+                    "schema violation for '{entity}': projection field '{field}' does not exist in schema",
+                ),
+            )
+        })
 }
 
 pub(crate) fn parse_projection(payload: &[u8]) -> Option<Vec<String>> {
