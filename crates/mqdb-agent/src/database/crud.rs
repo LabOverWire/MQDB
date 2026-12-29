@@ -47,6 +47,11 @@ pub struct DerivedAccess<'a> {
     pub required: AccessLevel,
 }
 
+pub(crate) struct ReadAccess<'a> {
+    pub(crate) sender: Option<&'a str>,
+    pub(crate) ownership: &'a OwnershipConfig,
+}
+
 pub(crate) struct VisibleChildren<'a> {
     parent_entity: &'a str,
     fk_field: &'a str,
@@ -261,18 +266,32 @@ impl Database {
         includes: Vec<String>,
         projection: Option<Vec<String>>,
     ) -> Result<Value> {
-        let key = keys::encode_data_key(&entity_name, &id);
+        let ownership = OwnershipConfig::default();
+        let access = ReadAccess {
+            sender: None,
+            ownership: &ownership,
+        };
+        self.read_as(entity_name, id, includes, projection, &access)
+            .await
+    }
 
-        let data = self.storage.get(&key)?.ok_or_else(|| Error::NotFound {
-            entity: entity_name.clone(),
-            id: id.clone(),
-        })?;
-
-        let entity = Entity::deserialize(entity_name.clone(), id, &data)?;
-        let mut result = entity.to_json();
+    pub(crate) async fn read_as(
+        &self,
+        entity_name: String,
+        id: String,
+        includes: Vec<String>,
+        projection: Option<Vec<String>>,
+        access: &ReadAccess<'_>,
+    ) -> Result<Value> {
+        let mut result = self
+            .stored_record(&entity_name, &id)?
+            .ok_or_else(|| Error::NotFound {
+                entity: entity_name.clone(),
+                id: id.clone(),
+            })?;
 
         if !includes.is_empty() {
-            self.load_includes(&mut result, &entity_name, &includes, 0)
+            self.load_includes(&mut result, &entity_name, &includes, access)
                 .await?;
         }
 
@@ -956,6 +975,32 @@ impl Database {
                 .await
             }
             OwnershipDecision::Allowed => Ok(()),
+        }
+    }
+
+    pub(super) fn stored_record(&self, entity_name: &str, id: &str) -> Result<Option<Value>> {
+        self.storage
+            .get(&keys::encode_data_key(entity_name, id))?
+            .map(|data| {
+                Entity::deserialize(entity_name.to_string(), id.to_string(), &data)
+                    .map(|entity| entity.to_json())
+            })
+            .transpose()
+    }
+
+    pub(super) async fn readable_record(
+        &self,
+        entity_name: &str,
+        id: &str,
+        access: &ReadAccess<'_>,
+    ) -> Result<Option<Value>> {
+        match self
+            .check_read_access(entity_name, id, access.sender, access.ownership)
+            .await
+        {
+            Ok(()) => self.stored_record(entity_name, id),
+            Err(Error::Forbidden(_) | Error::NotFound { .. } | Error::Validation(_)) => Ok(None),
+            Err(e) => Err(e),
         }
     }
 

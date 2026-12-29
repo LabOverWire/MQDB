@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::database::{
-    CallerContext, Database, DerivedAccess, ListQuery, RowScope, UpdatePrecondition,
+    CallerContext, Database, DerivedAccess, ListQuery, ReadAccess, RowScope, UpdatePrecondition,
 };
 use mqdb_core::transport::{Request, Response, VaultConstraintData};
 use mqdb_core::types::{
@@ -127,7 +127,11 @@ impl Database {
                 {
                     return e.into();
                 }
-                match self.read(entity, id, includes, projection).await {
+                let access = ReadAccess { sender, ownership };
+                match self
+                    .read_as(entity, id, includes, projection, &access)
+                    .await
+                {
                     Ok(v) => Response::ok(v),
                     Err(e) => e.into(),
                 }
@@ -324,7 +328,8 @@ impl Database {
                     includes,
                     projection,
                 };
-                match self.list_scoped(query, scope).await {
+                let access = ReadAccess { sender, ownership };
+                match self.list_scoped(query, scope, &access).await {
                     Ok(v) => Response::ok(value_from_vec(v)),
                     Err(e) => e.into(),
                 }

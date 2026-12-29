@@ -990,14 +990,15 @@ let posts = db.list("posts", filters, sort, page, vec!["author"]).await?;
 
 **Implementation:**
 1. Look up `{field}_id` in entity (e.g., `author_id`)
-2. Read referenced entity from target table
-3. Nest full entity under `field` name
-4. Max depth: 3 levels (prevents infinite loops on circular refs)
+2. Check that the caller may read the referenced entity, with the same ownership, share and derivation rules as a direct read (`check_read_access`); `db.read` and `db.list` have no caller and skip this
+3. Read referenced entity from target table
+4. Nest full entity under `field` name; a referenced entity that is missing or that the caller may not read is left out, with no error
 
 **Limitations:**
+- One level only: the included entity's own relationships are not loaded
 - Not performant for large lists (N+1 query problem)
 - No batch loading (future optimization)
-- Circular reference protection (max depth)
+- Agent mode only; cluster mode has no relationships
 
 ---
 
