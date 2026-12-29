@@ -5,7 +5,7 @@ use super::protocol::Operation;
 use super::{NodeId, PartitionId, TopicIndex, WildcardStore, is_response_topic, session_partition};
 use bebytes::BeBytes;
 use std::collections::{HashMap, HashSet};
-use std::sync::RwLock;
+use std::sync::{PoisonError, RwLock};
 
 pub const SUBSCRIPTION_RECONCILIATION_INTERVAL_MS: u64 = 300_000;
 
@@ -192,11 +192,12 @@ impl SubscriptionCache {
         }
     }
 
-    /// # Panics
-    /// Panics if the internal lock is poisoned.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.snapshots.read().unwrap().len()
+        self.snapshots
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
     }
 
     #[must_use]
@@ -204,22 +205,22 @@ impl SubscriptionCache {
         self.len() == 0
     }
 
-    /// # Panics
-    /// Panics if the internal lock is poisoned.
     #[must_use]
     pub fn needs_reconciliation(&self, now: u64) -> bool {
-        let last = *self.last_reconciliation.read().unwrap();
+        let last = *self
+            .last_reconciliation
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
         now.saturating_sub(last) >= SUBSCRIPTION_RECONCILIATION_INTERVAL_MS
     }
 
-    /// # Panics
-    /// Panics if the internal lock is poisoned.
     pub fn mark_reconciliation(&self, now: u64) {
-        *self.last_reconciliation.write().unwrap() = now;
+        *self
+            .last_reconciliation
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = now;
     }
 
-    /// # Panics
-    /// Panics if the internal lock is poisoned.
     #[must_use]
     pub fn reconcile(
         &self,
@@ -276,23 +277,26 @@ impl SubscriptionCache {
         result
     }
 
-    /// # Panics
-    /// Panics if the internal lock is poisoned.
     #[must_use]
     pub fn all_client_ids(&self) -> Vec<String> {
-        self.snapshots.read().unwrap().keys().cloned().collect()
+        self.snapshots
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .keys()
+            .cloned()
+            .collect()
     }
 
-    /// # Panics
-    /// Panics if the internal lock is poisoned.
     #[must_use]
     pub fn all_snapshots(&self) -> Vec<MqttSubscriptionSnapshot> {
-        self.snapshots.read().unwrap().values().cloned().collect()
+        self.snapshots
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .cloned()
+            .collect()
     }
 
-    /// # Panics
-    /// Panics if the internal lock is poisoned.
-    ///
     /// # Errors
     /// This function currently always succeeds.
     pub fn add_subscription(
@@ -301,7 +305,10 @@ impl SubscriptionCache {
         topic: &str,
         qos: u8,
     ) -> Result<(), SubscriptionCacheError> {
-        let mut snapshots = self.snapshots.write().unwrap();
+        let mut snapshots = self
+            .snapshots
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
         let snapshot = snapshots
             .entry(client_id.to_string())
             .or_insert_with(|| MqttSubscriptionSnapshot::create(client_id));
@@ -309,9 +316,6 @@ impl SubscriptionCache {
         Ok(())
     }
 
-    /// # Panics
-    /// Panics if the internal lock is poisoned.
-    ///
     /// # Errors
     /// Returns `NotFound` if the client has no subscriptions.
     pub fn remove_subscription(
@@ -319,7 +323,10 @@ impl SubscriptionCache {
         client_id: &str,
         topic: &str,
     ) -> Result<(), SubscriptionCacheError> {
-        let mut snapshots = self.snapshots.write().unwrap();
+        let mut snapshots = self
+            .snapshots
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
         if let Some(snapshot) = snapshots.get_mut(client_id) {
             let _ = snapshot.remove_subscription(topic);
             if snapshot.topics.is_empty() {
@@ -331,61 +338,62 @@ impl SubscriptionCache {
         }
     }
 
-    /// # Panics
-    /// Panics if the internal lock is poisoned.
     #[must_use]
     pub fn get_snapshot(&self, client_id: &str) -> Option<MqttSubscriptionSnapshot> {
-        self.snapshots.read().unwrap().get(client_id).cloned()
+        self.snapshots
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(client_id)
+            .cloned()
     }
 
-    /// # Panics
-    /// Panics if the internal lock is poisoned.
     #[must_use]
     pub fn get_subscriptions(&self, client_id: &str) -> Vec<MqttTopicEntry> {
         self.snapshots
             .read()
-            .unwrap()
+            .unwrap_or_else(PoisonError::into_inner)
             .get(client_id)
             .map(|s| s.topics.clone())
             .unwrap_or_default()
     }
 
-    /// # Panics
-    /// Panics if the internal lock is poisoned.
     #[must_use]
     pub fn clear_client(&self, client_id: &str) -> Option<MqttSubscriptionSnapshot> {
-        self.snapshots.write().unwrap().remove(client_id)
+        self.snapshots
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(client_id)
     }
 
-    /// # Panics
-    /// Panics if the internal lock is poisoned.
     #[must_use]
     pub fn client_count(&self) -> usize {
-        self.snapshots.read().unwrap().len()
+        self.snapshots
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
     }
 
-    /// # Panics
-    /// Panics if the internal lock is poisoned.
     #[must_use]
     pub fn clients_on_partition(&self, partition: PartitionId) -> Vec<String> {
         self.snapshots
             .read()
-            .unwrap()
+            .unwrap_or_else(PoisonError::into_inner)
             .keys()
             .filter(|c| session_partition(c) == partition)
             .cloned()
             .collect()
     }
 
-    /// # Panics
-    /// Panics if the internal lock is poisoned.
     pub fn add_subscription_with_data(
         &self,
         client_id: &str,
         topic: &str,
         qos: u8,
     ) -> (MqttSubscriptionSnapshot, Vec<u8>) {
-        let mut snapshots = self.snapshots.write().unwrap();
+        let mut snapshots = self
+            .snapshots
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
         let snapshot = snapshots
             .entry(client_id.to_string())
             .or_insert_with(|| MqttSubscriptionSnapshot::create(client_id));
@@ -394,9 +402,6 @@ impl SubscriptionCache {
         (snapshot.clone(), data)
     }
 
-    /// # Panics
-    /// Panics if the internal lock is poisoned.
-    ///
     /// # Errors
     /// Returns `NotFound` if the client has no subscriptions.
     pub fn remove_subscription_with_data(
@@ -404,7 +409,10 @@ impl SubscriptionCache {
         client_id: &str,
         topic: &str,
     ) -> Result<(MqttSubscriptionSnapshot, Vec<u8>), SubscriptionCacheError> {
-        let mut snapshots = self.snapshots.write().unwrap();
+        let mut snapshots = self
+            .snapshots
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
         if let Some(snapshot) = snapshots.get_mut(client_id) {
             let _ = snapshot.remove_subscription(topic);
             let data = Self::serialize(snapshot);
@@ -418,14 +426,16 @@ impl SubscriptionCache {
         }
     }
 
-    /// # Panics
-    /// Panics if the internal lock is poisoned.
     #[must_use]
     pub fn clear_client_with_data(
         &self,
         client_id: &str,
     ) -> Option<(MqttSubscriptionSnapshot, Vec<u8>)> {
-        let snapshot = self.snapshots.write().unwrap().remove(client_id)?;
+        let snapshot = self
+            .snapshots
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(client_id)?;
         let data = Self::serialize(&snapshot);
         Some((snapshot, data))
     }
@@ -442,9 +452,6 @@ impl SubscriptionCache {
             .map(|(s, _)| s)
     }
 
-    /// # Panics
-    /// Panics if the internal lock is poisoned.
-    ///
     /// # Errors
     /// Returns `SerializationError` if deserialization fails.
     pub fn apply_replicated(
@@ -457,23 +464,30 @@ impl SubscriptionCache {
             Operation::Insert | Operation::Update => {
                 let snapshot =
                     Self::deserialize(data).ok_or(SubscriptionCacheError::SerializationError)?;
-                let mut snapshots = self.snapshots.write().unwrap();
+                let mut snapshots = self
+                    .snapshots
+                    .write()
+                    .unwrap_or_else(PoisonError::into_inner);
                 snapshots.insert(id.to_string(), snapshot);
                 Ok(())
             }
             Operation::Delete => {
-                let mut snapshots = self.snapshots.write().unwrap();
+                let mut snapshots = self
+                    .snapshots
+                    .write()
+                    .unwrap_or_else(PoisonError::into_inner);
                 snapshots.remove(id);
                 Ok(())
             }
         }
     }
 
-    /// # Panics
-    /// Panics if the internal lock is poisoned.
     #[must_use]
     pub fn export_for_partition(&self, partition: PartitionId) -> Vec<u8> {
-        let snapshots = self.snapshots.read().unwrap();
+        let snapshots = self
+            .snapshots
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
         let frames: Vec<Vec<u8>> = snapshots
             .iter()
             .filter(|(client_id, _)| session_partition(client_id) == partition)
@@ -508,9 +522,6 @@ impl SubscriptionCache {
         Some(frame)
     }
 
-    /// # Panics
-    /// Panics if the internal lock is poisoned.
-    ///
     /// # Errors
     /// Returns `SerializationError` if UTF-8 parsing fails.
     pub fn import_subscriptions(&self, data: &[u8]) -> Result<usize, SubscriptionCacheError> {
@@ -556,7 +567,7 @@ impl SubscriptionCache {
             if let Some(snapshot) = Self::deserialize(snapshot_data) {
                 self.snapshots
                     .write()
-                    .unwrap()
+                    .unwrap_or_else(PoisonError::into_inner)
                     .insert(id.to_string(), snapshot);
                 imported += 1;
             }
@@ -565,24 +576,26 @@ impl SubscriptionCache {
         Ok(imported)
     }
 
-    /// # Panics
-    /// Panics if the internal lock is poisoned.
     pub fn clear_partition(&self, partition: PartitionId) -> usize {
-        let mut snapshots = self.snapshots.write().unwrap();
+        let mut snapshots = self
+            .snapshots
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
         let before = snapshots.len();
         snapshots.retain(|cid, _| session_partition(cid) != partition);
         before - snapshots.len()
     }
 
-    /// # Panics
-    /// Panics if the internal lock is poisoned.
     #[must_use]
     pub fn query(
         &self,
         limit: u32,
         cursor: Option<&[u8]>,
     ) -> (Vec<MqttSubscriptionSnapshot>, bool, Option<Vec<u8>>) {
-        let snapshots = self.snapshots.read().unwrap();
+        let snapshots = self
+            .snapshots
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
         let start_key = cursor.and_then(|cursor_bytes| std::str::from_utf8(cursor_bytes).ok());
         let page_size = usize::try_from(limit).unwrap_or(usize::MAX);
 
