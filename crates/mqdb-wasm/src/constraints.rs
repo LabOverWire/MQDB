@@ -11,6 +11,164 @@ use mqdb_core::keys::{
 };
 use mqdb_core::query::index_field_prefix;
 
+pub(crate) const CONSTRAINT_PREFIX: &str = "meta/constraint/";
+
+fn key_segment(text: &str) -> String {
+    text.replace('%', "%25").replace('/', "%2F")
+}
+
+fn name_part(text: &str) -> String {
+    if text.is_empty() {
+        "%".to_string()
+    } else {
+        key_segment(text).replace('_', "%5F")
+    }
+}
+
+fn joined_name(parts: &[&str]) -> String {
+    parts
+        .iter()
+        .map(|part| name_part(part))
+        .collect::<Vec<_>>()
+        .join("_")
+}
+
+fn parse_on_delete(on_delete: &str) -> OnDeleteAction {
+    match on_delete {
+        "cascade" => OnDeleteAction::Cascade,
+        "set_null" => OnDeleteAction::SetNull,
+        _ => OnDeleteAction::Restrict,
+    }
+}
+
+fn on_delete_name(on_delete: &OnDeleteAction) -> &'static str {
+    match on_delete {
+        OnDeleteAction::Restrict => "restrict",
+        OnDeleteAction::Cascade => "cascade",
+        OnDeleteAction::SetNull => "set_null",
+    }
+}
+
+fn text_field<'v>(data: &'v serde_json::Value, name: &str) -> Option<&'v str> {
+    data.get(name).and_then(serde_json::Value::as_str)
+}
+
+pub(crate) enum StoredConstraint {
+    Unique { entity: String, fields: Vec<String> },
+    NotNull { entity: String, field: String },
+    ForeignKey(ForeignKeyEntry),
+}
+
+impl StoredConstraint {
+    pub(crate) fn key(&self) -> Vec<u8> {
+        match self {
+            Self::Unique { entity, fields } => {
+                let parts: Vec<&str> = fields.iter().map(String::as_str).collect();
+                encode_constraint_key("unique", &key_segment(entity), &joined_name(&parts))
+            }
+            Self::NotNull { entity, field } => {
+                encode_constraint_key("not_null", &key_segment(entity), field)
+            }
+            Self::ForeignKey(fk) => encode_constraint_key(
+                "foreign_key",
+                &key_segment(&fk.source_entity),
+                &joined_name(&[
+                    &fk.source_field,
+                    &fk.target_entity,
+                    &fk.target_field,
+                    on_delete_name(&fk.on_delete),
+                ]),
+            ),
+        }
+    }
+
+    pub(crate) fn to_bytes(&self) -> Result<Vec<u8>, JsValue> {
+        let value = match self {
+            Self::Unique { entity, fields } => {
+                serde_json::json!({"entity": entity, "fields": fields})
+            }
+            Self::NotNull { entity, field } => {
+                serde_json::json!({"entity": entity, "field": field})
+            }
+            Self::ForeignKey(fk) => serde_json::json!({
+                "source_entity": fk.source_entity,
+                "source_field": fk.source_field,
+                "target_entity": fk.target_entity,
+                "target_field": fk.target_field,
+                "on_delete": on_delete_name(&fk.on_delete)
+            }),
+        };
+        serde_json::to_vec(&value)
+            .map_err(|e| JsValue::from_str(&format!("serialization error: {e}")))
+    }
+
+    pub(crate) fn from_stored(key: &[u8], value: &[u8]) -> Result<Option<Self>, JsValue> {
+        let key_str = std::str::from_utf8(key)
+            .map_err(|e| JsValue::from_str(&format!("invalid key: {e}")))?;
+        let rest = key_str
+            .strip_prefix(CONSTRAINT_PREFIX)
+            .ok_or_else(|| JsValue::from_str("invalid constraint key"))?;
+        let parts: Vec<&str> = rest.splitn(3, '/').collect();
+        let [constraint_type, key_entity, key_name] = parts[..] else {
+            return Ok(None);
+        };
+        if !matches!(constraint_type, "unique" | "not_null" | "foreign_key") {
+            return Ok(None);
+        }
+        let data: serde_json::Value = serde_json::from_slice(value)
+            .map_err(|e| JsValue::from_str(&format!("invalid constraint: {e}")))?;
+        let entity = text_field(&data, "entity")
+            .unwrap_or(key_entity)
+            .to_string();
+
+        Ok(match constraint_type {
+            "unique" => data
+                .get("fields")
+                .and_then(serde_json::Value::as_array)
+                .map(|fields| Self::Unique {
+                    entity,
+                    fields: fields
+                        .iter()
+                        .filter_map(|v| v.as_str().map(String::from))
+                        .collect(),
+                }),
+            "not_null" => text_field(&data, "field").map(|field| Self::NotNull {
+                entity,
+                field: field.to_string(),
+            }),
+            _ => Some(Self::ForeignKey(ForeignKeyEntry {
+                source_entity: text_field(&data, "source_entity")
+                    .unwrap_or(key_entity)
+                    .to_string(),
+                source_field: text_field(&data, "source_field")
+                    .unwrap_or(key_name)
+                    .to_string(),
+                target_entity: text_field(&data, "target_entity").unwrap_or("").to_string(),
+                target_field: text_field(&data, "target_field")
+                    .unwrap_or("id")
+                    .to_string(),
+                on_delete: parse_on_delete(text_field(&data, "on_delete").unwrap_or("")),
+            })),
+        })
+    }
+
+    pub(crate) fn apply(self, inner: &mut crate::types::DatabaseInner) {
+        match self {
+            Self::Unique { entity, fields } => inner
+                .unique_constraints
+                .entry(entity)
+                .or_default()
+                .push(fields),
+            Self::NotNull { entity, field } => inner
+                .not_null_constraints
+                .entry(entity)
+                .or_default()
+                .push(field),
+            Self::ForeignKey(fk) => inner.foreign_keys.push(fk),
+        }
+    }
+}
+
 fn reject_incompatible_set_null(
     inner: &crate::types::DatabaseInner,
     source_entity: &str,
@@ -103,11 +261,7 @@ impl WasmDatabase {
         target_field: String,
         on_delete: &str,
     ) -> Result<(), JsValue> {
-        let on_delete = match on_delete {
-            "cascade" => OnDeleteAction::Cascade,
-            "set_null" => OnDeleteAction::SetNull,
-            _ => OnDeleteAction::Restrict,
-        };
+        let on_delete = parse_on_delete(on_delete);
 
         let mut inner = self.borrow_inner_mut()?;
         if on_delete == OnDeleteAction::SetNull {
@@ -148,11 +302,11 @@ impl WasmDatabase {
         }
 
         if !self.storage.is_memory() {
-            let name = fields.join("_");
-            let key = encode_constraint_key("unique", &entity, &name);
-            let bytes = serde_json::to_vec(&serde_json::json!({"fields": fields}))
-                .map_err(|e| JsValue::from_str(&format!("serialization error: {e}")))?;
-            self.storage.insert(&key, &bytes).await?;
+            self.persist_constraint(&StoredConstraint::Unique {
+                entity: entity.clone(),
+                fields,
+            })
+            .await?;
             self.persist_index_definitions(&entity).await?;
         }
 
@@ -184,10 +338,8 @@ impl WasmDatabase {
         }
 
         if !self.storage.is_memory() {
-            let key = encode_constraint_key("not_null", &entity, &field);
-            let bytes = serde_json::to_vec(&serde_json::json!({"field": field}))
-                .map_err(|e| JsValue::from_str(&format!("serialization error: {e}")))?;
-            self.storage.insert(&key, &bytes).await?;
+            self.persist_constraint(&StoredConstraint::NotNull { entity, field })
+                .await?;
         }
 
         Ok(())
@@ -206,37 +358,25 @@ impl WasmDatabase {
         target_field: String,
         on_delete: &str,
     ) -> Result<(), JsValue> {
-        let on_delete_action = match on_delete {
-            "cascade" => OnDeleteAction::Cascade,
-            "set_null" => OnDeleteAction::SetNull,
-            _ => OnDeleteAction::Restrict,
+        let fk = ForeignKeyEntry {
+            source_entity,
+            source_field,
+            target_entity,
+            target_field,
+            on_delete: parse_on_delete(on_delete),
         };
 
         {
             let mut inner = self.borrow_inner_mut()?;
-            if on_delete_action == OnDeleteAction::SetNull {
-                reject_incompatible_set_null(&inner, &source_entity, &source_field)?;
+            if fk.on_delete == OnDeleteAction::SetNull {
+                reject_incompatible_set_null(&inner, &fk.source_entity, &fk.source_field)?;
             }
-            inner.foreign_keys.push(ForeignKeyEntry {
-                source_entity: source_entity.clone(),
-                source_field: source_field.clone(),
-                target_entity: target_entity.clone(),
-                target_field: target_field.clone(),
-                on_delete: on_delete_action,
-            });
+            inner.foreign_keys.push(fk.clone());
         }
 
         if !self.storage.is_memory() {
-            let key = encode_constraint_key("foreign_key", &source_entity, &source_field);
-            let bytes = serde_json::to_vec(&serde_json::json!({
-                "source_entity": source_entity,
-                "source_field": source_field,
-                "target_entity": target_entity,
-                "target_field": target_field,
-                "on_delete": on_delete
-            }))
-            .map_err(|e| JsValue::from_str(&format!("serialization error: {e}")))?;
-            self.storage.insert(&key, &bytes).await?;
+            self.persist_constraint(&StoredConstraint::ForeignKey(fk))
+                .await?;
         }
 
         Ok(())
@@ -909,6 +1049,15 @@ impl WasmDatabase {
         Ok(())
     }
 
+    pub(crate) async fn persist_constraint(
+        &self,
+        constraint: &StoredConstraint,
+    ) -> Result<(), JsValue> {
+        self.storage
+            .insert(&constraint.key(), &constraint.to_bytes()?)
+            .await
+    }
+
     pub(crate) async fn persist_index_definitions(&self, entity: &str) -> Result<(), JsValue> {
         let all_indexes: Vec<Vec<String>> = {
             let inner = self.borrow_inner()?;
@@ -989,5 +1138,294 @@ mod exact_value_tests {
         assert!(!holds("1", "1.0"));
         assert!(!holds("0", "-0.0"));
         assert!(holds("\"a\"", "\"a\""));
+    }
+}
+
+#[cfg(test)]
+mod persistence_tests {
+    use super::{ForeignKeyEntry, OnDeleteAction, StoredConstraint, WasmDatabase};
+    use serde_json::json;
+    use std::rc::Rc;
+
+    fn ready<T>(future: impl std::future::Future<Output = T>) -> T {
+        let mut context = std::task::Context::from_waker(std::task::Waker::noop());
+        match std::future::Future::poll(std::pin::pin!(future), &mut context) {
+            std::task::Poll::Ready(value) => value,
+            std::task::Poll::Pending => panic!("memory storage future is pending"),
+        }
+    }
+
+    fn reopen(db: &WasmDatabase) -> WasmDatabase {
+        let fresh = WasmDatabase::new();
+        let reopened = WasmDatabase {
+            storage: Rc::clone(&db.storage),
+            inner: Rc::clone(&fresh.inner),
+        };
+        ready(reopened.load_constraints()).unwrap();
+        reopened
+    }
+
+    fn persist(db: &WasmDatabase, constraint: &StoredConstraint) {
+        ready(db.persist_constraint(constraint)).unwrap();
+    }
+
+    fn store_raw(db: &WasmDatabase, key: &str, value: &serde_json::Value) {
+        let mut batch = db.storage.batch();
+        batch.insert(key.as_bytes().to_vec(), serde_json::to_vec(value).unwrap());
+        batch.commit_sync().unwrap();
+    }
+
+    fn unique(entity: &str, fields: &[&str]) -> StoredConstraint {
+        StoredConstraint::Unique {
+            entity: entity.to_string(),
+            fields: fields.iter().map(ToString::to_string).collect(),
+        }
+    }
+
+    fn foreign_key(
+        target_entity: &str,
+        target_field: &str,
+        on_delete: OnDeleteAction,
+    ) -> ForeignKeyEntry {
+        ForeignKeyEntry {
+            source_entity: "posts".to_string(),
+            source_field: "author".to_string(),
+            target_entity: target_entity.to_string(),
+            target_field: target_field.to_string(),
+            on_delete,
+        }
+    }
+
+    fn sorted_uniques(db: &WasmDatabase, entity: &str) -> Vec<Vec<String>> {
+        let mut uniques = db
+            .borrow_inner()
+            .unwrap()
+            .unique_constraints
+            .get(entity)
+            .cloned()
+            .unwrap_or_default();
+        uniques.sort();
+        uniques
+    }
+
+    fn sorted_foreign_keys(db: &WasmDatabase) -> Vec<String> {
+        let mut fks: Vec<String> = db
+            .borrow_inner()
+            .unwrap()
+            .foreign_keys
+            .iter()
+            .map(|fk| {
+                format!(
+                    "{}.{}->{}.{}:{:?}",
+                    fk.source_entity,
+                    fk.source_field,
+                    fk.target_entity,
+                    fk.target_field,
+                    fk.on_delete
+                )
+            })
+            .collect();
+        fks.sort();
+        fks
+    }
+
+    fn constraint_key_count(db: &WasmDatabase) -> usize {
+        ready(db.storage.prefix_scan(b"meta/constraint/"))
+            .unwrap()
+            .len()
+    }
+
+    #[test]
+    fn distinct_unique_constraints_all_come_back_after_reopen() {
+        let db = WasmDatabase::new();
+        persist(&db, &unique("items", &["a_b"]));
+        persist(&db, &unique("items", &["a", "b"]));
+        persist(&db, &unique("items", &["a%5Fb"]));
+        persist(&db, &unique("items", &[""]));
+        persist(&db, &unique("items", &[]));
+        persist(&db, &unique("items", &["a", "b"]));
+        persist(&db, &unique("a/b", &["c"]));
+        persist(&db, &unique("a", &["b/c"]));
+
+        let reopened = reopen(&db);
+        let strings = |fields: &[&str]| fields.iter().map(ToString::to_string).collect::<Vec<_>>();
+        assert_eq!(
+            sorted_uniques(&reopened, "items"),
+            vec![
+                strings(&[]),
+                strings(&[""]),
+                strings(&["a", "b"]),
+                strings(&["a%5Fb"]),
+                strings(&["a_b"]),
+            ]
+        );
+        assert_eq!(sorted_uniques(&reopened, "a/b"), vec![strings(&["c"])]);
+        assert_eq!(sorted_uniques(&reopened, "a"), vec![strings(&["b/c"])]);
+    }
+
+    #[test]
+    fn distinct_foreign_keys_on_one_field_all_come_back_after_reopen() {
+        let db = WasmDatabase::new();
+        let fks = [
+            foreign_key("users", "id", OnDeleteAction::Restrict),
+            foreign_key("admins", "id", OnDeleteAction::Restrict),
+            foreign_key("users", "email", OnDeleteAction::Restrict),
+            foreign_key("users", "id", OnDeleteAction::Cascade),
+            foreign_key("users_id", "", OnDeleteAction::Restrict),
+            foreign_key("users", "id", OnDeleteAction::Restrict),
+        ];
+        for fk in fks {
+            persist(&db, &StoredConstraint::ForeignKey(fk));
+        }
+
+        assert_eq!(
+            sorted_foreign_keys(&reopen(&db)),
+            vec![
+                "posts.author->admins.id:Restrict",
+                "posts.author->users.email:Restrict",
+                "posts.author->users.id:Cascade",
+                "posts.author->users.id:Restrict",
+                "posts.author->users_id.:Restrict",
+            ]
+        );
+    }
+
+    #[test]
+    fn not_null_constraints_on_entities_with_slashes_come_back_after_reopen() {
+        let db = WasmDatabase::new();
+        let not_null = |entity: &str, field: &str| StoredConstraint::NotNull {
+            entity: entity.to_string(),
+            field: field.to_string(),
+        };
+        persist(&db, &not_null("a/b", "c"));
+        persist(&db, &not_null("a", "b/c"));
+
+        let reopened = reopen(&db);
+        let inner = reopened.borrow_inner().unwrap();
+        assert_eq!(
+            inner.not_null_constraints.get("a/b"),
+            Some(&vec!["c".to_string()])
+        );
+        assert_eq!(
+            inner.not_null_constraints.get("a"),
+            Some(&vec!["b/c".to_string()])
+        );
+    }
+
+    #[test]
+    fn constraints_under_legacy_keys_load_and_stop_shadowing_new_ones() {
+        let db = WasmDatabase::new();
+        store_raw(
+            &db,
+            "meta/constraint/unique/items/a_b",
+            &json!({"fields": ["a_b"]}),
+        );
+        store_raw(
+            &db,
+            "meta/constraint/not_null/items/name",
+            &json!({"field": "name"}),
+        );
+        store_raw(
+            &db,
+            "meta/constraint/foreign_key/posts/author",
+            &json!({
+                "source_entity": "posts",
+                "source_field": "author",
+                "target_entity": "users",
+                "target_field": "id",
+                "on_delete": "cascade"
+            }),
+        );
+        store_raw(
+            &db,
+            "meta/constraint/foreign_key/posts/author_users_id_cascade",
+            &json!({
+                "source_entity": "posts",
+                "source_field": "author_users_id_cascade",
+                "target_entity": "tags",
+                "target_field": "id",
+                "on_delete": "restrict"
+            }),
+        );
+
+        let upgraded = reopen(&db);
+        assert_eq!(
+            sorted_uniques(&upgraded, "items"),
+            vec![vec!["a_b".to_string()]]
+        );
+        assert_eq!(
+            sorted_foreign_keys(&upgraded),
+            vec![
+                "posts.author->users.id:Cascade",
+                "posts.author_users_id_cascade->tags.id:Restrict",
+            ]
+        );
+        assert_eq!(
+            sorted_foreign_keys(&reopen(&upgraded)),
+            sorted_foreign_keys(&upgraded)
+        );
+
+        persist(&upgraded, &unique("items", &["a", "b"]));
+        persist(&upgraded, &unique("items", &["a_b"]));
+        persist(
+            &upgraded,
+            &StoredConstraint::ForeignKey(foreign_key("users", "id", OnDeleteAction::Cascade)),
+        );
+        persist(
+            &upgraded,
+            &StoredConstraint::ForeignKey(foreign_key("admins", "id", OnDeleteAction::Restrict)),
+        );
+
+        let reopened = reopen(&upgraded);
+        assert_eq!(
+            sorted_uniques(&reopened, "items"),
+            vec![
+                vec!["a".to_string(), "b".to_string()],
+                vec!["a_b".to_string()]
+            ]
+        );
+        assert_eq!(
+            sorted_foreign_keys(&reopened),
+            vec![
+                "posts.author->admins.id:Restrict",
+                "posts.author->users.id:Cascade",
+                "posts.author_users_id_cascade->tags.id:Restrict",
+            ]
+        );
+        assert_eq!(
+            reopened
+                .borrow_inner()
+                .unwrap()
+                .not_null_constraints
+                .get("items"),
+            Some(&vec!["name".to_string()])
+        );
+        assert_eq!(constraint_key_count(&reopened), 6);
+    }
+
+    #[test]
+    fn a_constraint_under_a_legacy_and_a_current_key_loads_once() {
+        let db = WasmDatabase::new();
+        let fk = json!({
+            "source_entity": "posts",
+            "source_field": "author",
+            "target_entity": "users",
+            "target_field": "id",
+            "on_delete": "restrict"
+        });
+        store_raw(&db, "meta/constraint/foreign_key/posts/author", &fk);
+        store_raw(
+            &db,
+            "meta/constraint/foreign_key/posts/author_users_id_restrict",
+            &fk,
+        );
+
+        let reopened = reopen(&db);
+        assert_eq!(
+            sorted_foreign_keys(&reopened),
+            vec!["posts.author->users.id:Restrict"]
+        );
+        assert_eq!(constraint_key_count(&reopened), 1);
+        assert_eq!(sorted_foreign_keys(&reopen(&reopened)).len(), 1);
     }
 }
