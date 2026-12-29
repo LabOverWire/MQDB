@@ -599,6 +599,78 @@ async fn cascade_share_does_not_lower_a_higher_grant() {
 }
 
 #[tokio::test]
+async fn cascade_share_under_a_new_key_does_not_lower_a_grant_stored_under_the_resolved_id() {
+    let mut ctrl = primary_with(&alice_tree()).await;
+    share_as(
+        &mut ctrl,
+        "kid",
+        json!({"grantee": "carol", "permission": "edit", "cascade": false}),
+        "alice",
+    )
+    .await;
+    share_as(
+        &mut ctrl,
+        "top",
+        json!({
+            "grantee": "carol",
+            "grantee_key": "carol-email-hash",
+            "permission": "view",
+            "cascade": true
+        }),
+        "alice",
+    )
+    .await;
+    assert_eq!(
+        carol_access(&mut ctrl, "kid").await,
+        (json!("ok"), json!("ok"))
+    );
+    let kid_levels: Vec<Value> = ctrl
+        .db_list(SHARES_ENTITY)
+        .into_iter()
+        .filter_map(|entity| serde_json::from_slice::<Value>(&entity.data).ok())
+        .filter(|grant| grant["resource_id"] == "kid")
+        .map(|grant| grant["permission"].clone())
+        .collect();
+    assert_eq!(kid_levels, vec![json!("edit")]);
+}
+
+#[tokio::test]
+async fn unshare_by_the_cascade_key_revokes_a_member_grant_held_before_the_cascade() {
+    let mut ctrl = primary_with(&alice_tree()).await;
+    share_as(
+        &mut ctrl,
+        "kid",
+        json!({"grantee": "carol", "permission": "edit", "cascade": false}),
+        "alice",
+    )
+    .await;
+    share_as(
+        &mut ctrl,
+        "top",
+        json!({
+            "grantee": "carol",
+            "grantee_key": "carol-email-hash",
+            "permission": "view",
+            "cascade": true
+        }),
+        "alice",
+    )
+    .await;
+    local(
+        &mut ctrl,
+        "$DB/diagrams/kid/unshare",
+        &bytes(&json!({"grantee": "carol-email-hash"})),
+        "alice",
+    )
+    .await;
+    assert_eq!(
+        carol_access(&mut ctrl, "kid").await,
+        (json!(403), json!(403))
+    );
+    assert_eq!(grants_on(&ctrl, "kid"), 0);
+}
+
+#[tokio::test]
 async fn cascade_share_without_a_sender_reaches_every_owner() {
     let mut ctrl = primary_with(&alice_over_bob()).await;
     let reply = ctrl

@@ -27,6 +27,12 @@ pub struct GranteeIdentity<'a> {
     pub display: Option<&'a str>,
 }
 
+impl<'a> GranteeIdentity<'a> {
+    fn stored_keys(self) -> impl Iterator<Item = &'a str> {
+        std::iter::once(self.key).chain(self.resolved.filter(|resolved| *resolved != self.key))
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct ShareActor<'a> {
     pub sender: Option<&'a str>,
@@ -151,12 +157,8 @@ impl Database {
         ownership: &OwnershipConfig,
     ) -> Result<()> {
         let actor = (!granted_by.is_empty()).then_some(granted_by);
-        self.clear_grant(entity, id, grantee.key, actor, ownership)
-            .await?;
-        if let Some(resolved) = grantee.resolved
-            && resolved != grantee.key
-        {
-            self.clear_grant(entity, id, resolved, actor, ownership)
+        for stored_key in grantee.stored_keys() {
+            self.clear_grant(entity, id, stored_key, actor, ownership)
                 .await?;
         }
         let record = json!({
@@ -301,11 +303,19 @@ impl Database {
             ShareableClosure::default()
         };
         for ref_id in &closure.members {
-            let existing = self
+            let under_key = self
                 .existing_grant_level(entity, ref_id, grantee.key)
                 .await?;
-            if existing.is_none_or(|current| current < level) {
-                self.write_grant(entity, ref_id, grantee, level, granted_by, ownership)
+            if under_key.is_none_or(|current| current < level) {
+                let under_resolved = match grantee
+                    .resolved
+                    .filter(|resolved| *resolved != grantee.key)
+                {
+                    Some(resolved) => self.existing_grant_level(entity, ref_id, resolved).await?,
+                    None => None,
+                };
+                let kept = under_resolved.map_or(level, |current| current.max(level));
+                self.write_grant(entity, ref_id, grantee, kept, granted_by, ownership)
                     .await?;
             }
         }
@@ -329,20 +339,14 @@ impl Database {
     ) -> Result<Value> {
         let ShareActor { sender, ownership } = actor;
         self.require_owner_or_admin(ownership, entity, id, sender)?;
-        let mut keys: Vec<&str> = vec![grantee.key];
-        if let Some(resolved) = grantee.resolved
-            && resolved != grantee.key
-        {
-            keys.push(resolved);
-        }
-        for revoke_key in &keys {
+        for revoke_key in grantee.stored_keys() {
             self.clear_grant(entity, id, revoke_key, sender, ownership)
                 .await?;
         }
         if cascade {
             let closure = self.shareable_closure(entity, id, actor).await?;
             for revoked_id in closure.members.iter().chain(&closure.missing) {
-                for revoke_key in &keys {
+                for revoke_key in grantee.stored_keys() {
                     self.clear_grant(entity, revoked_id, revoke_key, sender, ownership)
                         .await?;
                 }

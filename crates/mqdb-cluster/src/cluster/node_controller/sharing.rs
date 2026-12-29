@@ -33,6 +33,15 @@ struct GrantWrite<'a> {
     granted_by: &'a str,
 }
 
+impl<'a> GrantWrite<'a> {
+    fn stored_keys(self) -> impl Iterator<Item = &'a str> {
+        std::iter::once(self.grantee_key).chain(
+            self.grantee
+                .filter(|resolved| *resolved != self.grantee_key),
+        )
+    }
+}
+
 #[derive(Default)]
 struct CascadeOutcome {
     granted: usize,
@@ -174,6 +183,17 @@ impl<T: ClusterTransport> NodeController<T> {
             .max()
     }
 
+    fn kept_grant<'a>(&self, entity: &str, id: &str, grant: GrantWrite<'a>) -> GrantWrite<'a> {
+        let under_resolved = grant
+            .grantee
+            .filter(|resolved| *resolved != grant.grantee_key)
+            .and_then(|resolved| self.existing_grant_level(entity, id, resolved));
+        GrantWrite {
+            level: under_resolved.map_or(grant.level, |current| current.max(grant.level)),
+            ..grant
+        }
+    }
+
     async fn clear_grant(
         &mut self,
         entity: &str,
@@ -223,11 +243,8 @@ impl<T: ClusterTransport> NodeController<T> {
         id: &str,
         grant: GrantWrite<'_>,
     ) -> Result<(), DbDataStoreError> {
-        self.clear_grant(entity, id, grant.grantee_key).await?;
-        if let Some(resolved) = grant.grantee
-            && resolved != grant.grantee_key
-        {
-            self.clear_grant(entity, id, resolved).await?;
+        for stored_key in grant.stored_keys() {
+            self.clear_grant(entity, id, stored_key).await?;
         }
         let partition = data_partition(entity, id);
         let share_id = generate_id_for_partition(SHARES_ENTITY, partition);
@@ -315,9 +332,11 @@ impl<T: ClusterTransport> NodeController<T> {
                     outcome.skipped += 1;
                     continue;
                 }
-                let existing = self.existing_grant_level(entity, &child, grant.grantee_key);
-                if existing.is_none_or(|current| current < grant.level)
-                    && let Err(error) = self.write_grant(entity, &child, grant).await
+                let under_key = self.existing_grant_level(entity, &child, grant.grantee_key);
+                if under_key.is_none_or(|current| current < grant.level)
+                    && let Err(error) = self
+                        .write_grant(entity, &child, self.kept_grant(entity, &child, grant))
+                        .await
                 {
                     tracing::warn!(entity, id = %child, %error, "cascade grant failed");
                     failed += 1;

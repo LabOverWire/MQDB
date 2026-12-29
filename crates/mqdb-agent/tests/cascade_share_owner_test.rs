@@ -8,7 +8,7 @@ use mqdb_core::config::DatabaseConfig;
 use mqdb_core::keys::encode_data_key;
 use mqdb_core::protocol::{build_request, parse_db_topic};
 use mqdb_core::storage::{MemoryBackend, StorageBackend};
-use mqdb_core::types::{OwnershipConfig, ScopeConfig};
+use mqdb_core::types::{OwnershipConfig, SHARES_ENTITY, ScopeConfig};
 use mqdb_core::{Request, Response};
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -483,6 +483,78 @@ async fn cascade_share_does_not_lower_a_higher_grant() {
         .await,
     );
     assert_eq!(carol_access(&db, "kid").await, (json!("ok"), json!("ok")));
+}
+
+#[tokio::test]
+async fn cascade_share_under_a_new_key_does_not_lower_a_grant_stored_under_the_resolved_id() {
+    let (_tmp, db) = diagrams(&alice_tree()).await;
+    let owners = ownership();
+    let actor = ShareActor {
+        sender: Some("alice"),
+        ownership: &owners,
+    };
+    let legacy = GranteeIdentity {
+        key: "carol",
+        resolved: Some("carol"),
+        display: None,
+    };
+    db.share_grant("diagrams", "kid", legacy, "edit", actor, false)
+        .await
+        .unwrap();
+    let current = GranteeIdentity {
+        key: "carol-email-hash",
+        resolved: Some("carol"),
+        display: None,
+    };
+    db.share_grant("diagrams", "top", current, "view", actor, true)
+        .await
+        .unwrap();
+    assert_eq!(carol_access(&db, "kid").await, (json!("ok"), json!("ok")));
+    let kid_grants: Vec<Value> = db
+        .list(SHARES_ENTITY.into(), vec![], vec![], None, vec![], None)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|grant| grant["resource_id"] == "kid")
+        .collect();
+    assert_eq!(kid_grants.len(), 1, "{kid_grants:?}");
+    assert_eq!(kid_grants[0]["permission"], "edit", "{kid_grants:?}");
+}
+
+#[tokio::test]
+async fn unshare_by_the_cascade_key_revokes_a_member_grant_held_before_the_cascade() {
+    let (_tmp, db) = diagrams(&alice_tree()).await;
+    let owners = ownership();
+    let actor = ShareActor {
+        sender: Some("alice"),
+        ownership: &owners,
+    };
+    let legacy = GranteeIdentity {
+        key: "carol",
+        resolved: Some("carol"),
+        display: None,
+    };
+    db.share_grant("diagrams", "kid", legacy, "edit", actor, false)
+        .await
+        .unwrap();
+    let current = GranteeIdentity {
+        key: "carol-email-hash",
+        resolved: Some("carol"),
+        display: None,
+    };
+    db.share_grant("diagrams", "top", current, "view", actor, true)
+        .await
+        .unwrap();
+    data(
+        publish(
+            &db,
+            "$DB/diagrams/kid/unshare",
+            br#"{"grantee":"carol-email-hash","cascade":false}"#,
+            "alice",
+        )
+        .await,
+    );
+    assert_eq!(carol_access(&db, "kid").await, (json!(403), json!(403)));
 }
 
 #[tokio::test]
