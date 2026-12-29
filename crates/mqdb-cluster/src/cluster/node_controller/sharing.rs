@@ -33,6 +33,15 @@ struct GrantWrite<'a> {
     granted_by: &'a str,
 }
 
+impl<'a> GrantWrite<'a> {
+    fn stored_keys(self) -> impl Iterator<Item = &'a str> {
+        std::iter::once(self.grantee_key).chain(
+            self.grantee
+                .filter(|resolved| *resolved != self.grantee_key),
+        )
+    }
+}
+
 #[derive(Default)]
 struct CascadeOutcome {
     granted: usize,
@@ -157,12 +166,13 @@ impl<T: ClusterTransport> NodeController<T> {
         &self,
         entity: &str,
         id: &str,
-        grantee_key: &str,
+        grant: GrantWrite<'_>,
     ) -> Option<AccessLevel> {
         self.shares_for_resource(entity, id)
             .into_iter()
             .filter_map(|(_, value)| {
-                if value.get("grantee_key").and_then(Value::as_str) == Some(grantee_key) {
+                let stored_key = value.get("grantee_key").and_then(Value::as_str);
+                if grant.stored_keys().any(|key| stored_key == Some(key)) {
                     value
                         .get("permission")
                         .and_then(Value::as_str)
@@ -223,11 +233,8 @@ impl<T: ClusterTransport> NodeController<T> {
         id: &str,
         grant: GrantWrite<'_>,
     ) -> Result<(), DbDataStoreError> {
-        self.clear_grant(entity, id, grant.grantee_key).await?;
-        if let Some(resolved) = grant.grantee
-            && resolved != grant.grantee_key
-        {
-            self.clear_grant(entity, id, resolved).await?;
+        for stored_key in grant.stored_keys() {
+            self.clear_grant(entity, id, stored_key).await?;
         }
         let partition = data_partition(entity, id);
         let share_id = generate_id_for_partition(SHARES_ENTITY, partition);
@@ -315,7 +322,7 @@ impl<T: ClusterTransport> NodeController<T> {
                     outcome.skipped += 1;
                     continue;
                 }
-                let existing = self.existing_grant_level(entity, &child, grant.grantee_key);
+                let existing = self.existing_grant_level(entity, &child, grant);
                 if existing.is_none_or(|current| current < grant.level)
                     && let Err(error) = self.write_grant(entity, &child, grant).await
                 {
