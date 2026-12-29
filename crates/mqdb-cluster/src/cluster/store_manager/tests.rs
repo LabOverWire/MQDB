@@ -137,9 +137,9 @@ fn recovery_rebuilds_index_without_response_topics() {
         std::sync::Arc::new(mqdb_core::MemoryBackend::new());
     let writer = StoreManager::new_with_storage(node(1), Some(backend.clone()));
 
-    let mut snapshot = crate::cluster::MqttSubscriptionSnapshot::create("client1");
-    snapshot.add_subscription("sensors/a", 1);
-    snapshot.add_subscription("resp/client1", 0);
+    let mut snapshot = crate::cluster::MqttSubscriptionSnapshot::create("client1").unwrap();
+    snapshot.add_subscription("sensors/a", 1).unwrap();
+    snapshot.add_subscription("resp/client1", 0).unwrap();
     let write = ReplicationWrite::new(
         crate::cluster::session_partition("client1"),
         Operation::Insert,

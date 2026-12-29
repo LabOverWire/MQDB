@@ -128,31 +128,30 @@ impl StoreManager {
             .collect()
     }
 
-    #[must_use]
+    /// # Errors
+    /// Returns `SubscriptionCacheError` if the client id or topic does not fit its length field.
     pub fn add_subscription_replicated(
         &self,
         client_id: &str,
         topic: &str,
         qos: u8,
-    ) -> (MqttSubscriptionSnapshot, ReplicationWrite) {
-        let (snapshot, data) = self
+    ) -> Result<ReplicationWrite, SubscriptionCacheError> {
+        let data = self
             .subscriptions
-            .add_subscription_with_data(client_id, topic, qos);
-        let partition = session_partition(client_id);
-        let write = ReplicationWrite::new(
-            partition,
+            .add_subscription_with_data(client_id, topic, qos)?;
+        Ok(ReplicationWrite::new(
+            session_partition(client_id),
             Operation::Update,
             Epoch::ZERO,
             0,
             entity::SUBSCRIPTIONS.to_string(),
             client_id.to_string(),
             data,
-        );
-        (snapshot, write)
+        ))
     }
 
     /// # Errors
-    /// Returns `SubscriptionCacheError` if the client has no subscription for the given topic.
+    /// Returns `SubscriptionCacheError::NotFound` if the client has no subscription record; a topic the client does not hold leaves the record unchanged and still replicates it.
     pub fn remove_subscription_replicated(
         &self,
         client_id: &str,

@@ -4,8 +4,9 @@
 use super::protocol::Operation;
 use super::{NodeId, PartitionId, TopicIndex, WildcardStore, is_response_topic, session_partition};
 use bebytes::BeBytes;
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
-use std::sync::RwLock;
+use std::sync::{PoisonError, RwLock};
 
 pub const SUBSCRIPTION_RECONCILIATION_INTERVAL_MS: u64 = 300_000;
 
@@ -19,16 +20,14 @@ pub struct MqttTopicEntry {
 }
 
 impl MqttTopicEntry {
-    #[allow(clippy::cast_possible_truncation)]
     #[must_use]
-    pub fn create(topic: &str, qos: u8, is_wildcard: bool) -> Self {
-        let topic_bytes = topic.as_bytes().to_vec();
-        Self {
-            topic_len: topic_bytes.len() as u16,
-            topic: topic_bytes,
+    pub fn create(topic: &str, qos: u8, is_wildcard: bool) -> Option<Self> {
+        Some(Self {
+            topic_len: u16::try_from(topic.len()).ok()?,
+            topic: topic.as_bytes().to_vec(),
             qos,
             is_wildcard: u8::from(is_wildcard),
-        }
+        })
     }
 
     #[must_use]
@@ -55,18 +54,16 @@ pub struct MqttSubscriptionSnapshot {
 }
 
 impl MqttSubscriptionSnapshot {
-    #[allow(clippy::cast_possible_truncation)]
     #[must_use]
-    pub fn create(client_id: &str) -> Self {
-        let client_bytes = client_id.as_bytes().to_vec();
-        Self {
+    pub fn create(client_id: &str) -> Option<Self> {
+        Some(Self {
             version: 1,
-            client_id_len: client_bytes.len() as u8,
-            client_id: client_bytes,
+            client_id_len: u8::try_from(client_id.len()).ok()?,
+            client_id: client_id.as_bytes().to_vec(),
             topic_count: 0,
             topics: Vec::new(),
             snapshot_version: 0,
-        }
+        })
     }
 
     #[must_use]
@@ -74,15 +71,19 @@ impl MqttSubscriptionSnapshot {
         std::str::from_utf8(&self.client_id).unwrap_or("")
     }
 
-    pub fn add_subscription(&mut self, topic: &str, qos: u8) {
-        let is_wildcard = topic.contains('+') || topic.contains('#');
-        if self.topics.iter().any(|t| t.topic_str() == topic) {
-            return;
+    /// # Errors
+    /// Returns `TopicTooLong` if the topic does not fit its length field.
+    pub fn add_subscription(&mut self, topic: &str, qos: u8) -> Result<(), SubscriptionCacheError> {
+        if self.has_subscription(topic) {
+            return Ok(());
         }
-        self.topics
-            .push(MqttTopicEntry::create(topic, qos, is_wildcard));
+        let is_wildcard = topic.contains('+') || topic.contains('#');
+        let entry = MqttTopicEntry::create(topic, qos, is_wildcard)
+            .ok_or(SubscriptionCacheError::TopicTooLong)?;
+        self.topics.push(entry);
         self.topic_count = u16::try_from(self.topics.len()).unwrap_or(u16::MAX);
         self.snapshot_version += 1;
+        Ok(())
     }
 
     #[must_use]
@@ -106,7 +107,7 @@ impl MqttSubscriptionSnapshot {
     #[must_use]
     pub fn remove_subscription(&mut self, topic: &str) -> bool {
         let len_before = self.topics.len();
-        self.topics.retain(|t| t.topic_str() != topic);
+        self.topics.retain(|entry| entry.topic_str() != topic);
         self.topic_count = u16::try_from(self.topics.len()).unwrap_or(u16::MAX);
         let removed = self.topics.len() < len_before;
         if removed {
@@ -117,17 +118,23 @@ impl MqttSubscriptionSnapshot {
 
     #[must_use]
     pub fn has_subscription(&self, topic: &str) -> bool {
-        self.topics.iter().any(|t| t.topic_str() == topic)
+        self.topics.iter().any(|entry| entry.topic_str() == topic)
     }
 
     #[must_use]
     pub fn wildcard_subscriptions(&self) -> Vec<&MqttTopicEntry> {
-        self.topics.iter().filter(|t| t.is_wildcard()).collect()
+        self.topics
+            .iter()
+            .filter(|entry| entry.is_wildcard())
+            .collect()
     }
 
     #[must_use]
     pub fn exact_subscriptions(&self) -> Vec<&MqttTopicEntry> {
-        self.topics.iter().filter(|t| !t.is_wildcard()).collect()
+        self.topics
+            .iter()
+            .filter(|entry| !entry.is_wildcard())
+            .collect()
     }
 }
 
@@ -146,6 +153,8 @@ pub enum SubscriptionCacheError {
     NotFound,
     AlreadyExists,
     SerializationError,
+    TopicTooLong,
+    ClientIdTooLong,
 }
 
 impl std::fmt::Display for SubscriptionCacheError {
@@ -154,6 +163,8 @@ impl std::fmt::Display for SubscriptionCacheError {
             Self::NotFound => write!(f, "subscription not found"),
             Self::AlreadyExists => write!(f, "subscription already exists"),
             Self::SerializationError => write!(f, "serialization error"),
+            Self::TopicTooLong => write!(f, "topic longer than 65535 bytes"),
+            Self::ClientIdTooLong => write!(f, "client id longer than 255 bytes"),
         }
     }
 }
@@ -182,11 +193,12 @@ impl SubscriptionCache {
         }
     }
 
-    /// # Panics
-    /// Panics if the internal lock is poisoned.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.snapshots.read().unwrap().len()
+        self.snapshots
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
     }
 
     #[must_use]
@@ -194,22 +206,22 @@ impl SubscriptionCache {
         self.len() == 0
     }
 
-    /// # Panics
-    /// Panics if the internal lock is poisoned.
     #[must_use]
     pub fn needs_reconciliation(&self, now: u64) -> bool {
-        let last = *self.last_reconciliation.read().unwrap();
+        let last = *self
+            .last_reconciliation
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
         now.saturating_sub(last) >= SUBSCRIPTION_RECONCILIATION_INTERVAL_MS
     }
 
-    /// # Panics
-    /// Panics if the internal lock is poisoned.
     pub fn mark_reconciliation(&self, now: u64) {
-        *self.last_reconciliation.write().unwrap() = now;
+        *self
+            .last_reconciliation
+            .write()
+            .unwrap_or_else(PoisonError::into_inner) = now;
     }
 
-    /// # Panics
-    /// Panics if the internal lock is poisoned.
     #[must_use]
     pub fn reconcile(
         &self,
@@ -266,127 +278,146 @@ impl SubscriptionCache {
         result
     }
 
-    /// # Panics
-    /// Panics if the internal lock is poisoned.
     #[must_use]
     pub fn all_client_ids(&self) -> Vec<String> {
-        self.snapshots.read().unwrap().keys().cloned().collect()
+        self.snapshots
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .keys()
+            .cloned()
+            .collect()
     }
 
-    /// # Panics
-    /// Panics if the internal lock is poisoned.
     #[must_use]
     pub fn all_snapshots(&self) -> Vec<MqttSubscriptionSnapshot> {
-        self.snapshots.read().unwrap().values().cloned().collect()
+        self.snapshots
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .values()
+            .cloned()
+            .collect()
     }
 
-    /// # Panics
-    /// Panics if the internal lock is poisoned.
-    ///
     /// # Errors
-    /// This function currently always succeeds.
+    /// Returns `ClientIdTooLong` or `TopicTooLong` if either does not fit its length field.
     pub fn add_subscription(
         &self,
         client_id: &str,
         topic: &str,
         qos: u8,
     ) -> Result<(), SubscriptionCacheError> {
-        let mut snapshots = self.snapshots.write().unwrap();
-        let snapshot = snapshots
-            .entry(client_id.to_string())
-            .or_insert_with(|| MqttSubscriptionSnapshot::create(client_id));
-        snapshot.add_subscription(topic, qos);
-        Ok(())
+        let mut snapshots = self
+            .snapshots
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        Self::add_to(&mut snapshots, client_id, topic, qos).map(|_| ())
     }
 
-    /// # Panics
-    /// Panics if the internal lock is poisoned.
-    ///
+    fn add_to<'a>(
+        snapshots: &'a mut HashMap<String, MqttSubscriptionSnapshot>,
+        client_id: &str,
+        topic: &str,
+        qos: u8,
+    ) -> Result<&'a MqttSubscriptionSnapshot, SubscriptionCacheError> {
+        match snapshots.entry(client_id.to_string()) {
+            Entry::Occupied(existing) => {
+                let snapshot = existing.into_mut();
+                snapshot.add_subscription(topic, qos)?;
+                Ok(snapshot)
+            }
+            Entry::Vacant(slot) => {
+                let mut snapshot = MqttSubscriptionSnapshot::create(client_id)
+                    .ok_or(SubscriptionCacheError::ClientIdTooLong)?;
+                snapshot.add_subscription(topic, qos)?;
+                Ok(slot.insert(snapshot))
+            }
+        }
+    }
+
     /// # Errors
-    /// Returns `NotFound` if the client has no subscriptions.
+    /// Returns `NotFound` if the client does not hold a subscription to the topic.
     pub fn remove_subscription(
         &self,
         client_id: &str,
         topic: &str,
     ) -> Result<(), SubscriptionCacheError> {
-        let mut snapshots = self.snapshots.write().unwrap();
-        if let Some(snapshot) = snapshots.get_mut(client_id) {
-            let _ = snapshot.remove_subscription(topic);
-            if snapshot.topics.is_empty() {
-                snapshots.remove(client_id);
-            }
-            Ok(())
-        } else {
-            Err(SubscriptionCacheError::NotFound)
+        let mut snapshots = self
+            .snapshots
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        let snapshot = snapshots
+            .get_mut(client_id)
+            .ok_or(SubscriptionCacheError::NotFound)?;
+        if !snapshot.remove_subscription(topic) {
+            return Err(SubscriptionCacheError::NotFound);
         }
+        if snapshot.topics.is_empty() {
+            snapshots.remove(client_id);
+        }
+        Ok(())
     }
 
-    /// # Panics
-    /// Panics if the internal lock is poisoned.
     #[must_use]
     pub fn get_snapshot(&self, client_id: &str) -> Option<MqttSubscriptionSnapshot> {
-        self.snapshots.read().unwrap().get(client_id).cloned()
+        self.snapshots
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(client_id)
+            .cloned()
     }
 
-    /// # Panics
-    /// Panics if the internal lock is poisoned.
     #[must_use]
     pub fn get_subscriptions(&self, client_id: &str) -> Vec<MqttTopicEntry> {
         self.snapshots
             .read()
-            .unwrap()
+            .unwrap_or_else(PoisonError::into_inner)
             .get(client_id)
-            .map(|s| s.topics.clone())
+            .map(|snapshot| snapshot.topics.clone())
             .unwrap_or_default()
     }
 
-    /// # Panics
-    /// Panics if the internal lock is poisoned.
     #[must_use]
     pub fn clear_client(&self, client_id: &str) -> Option<MqttSubscriptionSnapshot> {
-        self.snapshots.write().unwrap().remove(client_id)
+        self.snapshots
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(client_id)
     }
 
-    /// # Panics
-    /// Panics if the internal lock is poisoned.
     #[must_use]
     pub fn client_count(&self) -> usize {
-        self.snapshots.read().unwrap().len()
+        self.snapshots
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
     }
 
-    /// # Panics
-    /// Panics if the internal lock is poisoned.
     #[must_use]
     pub fn clients_on_partition(&self, partition: PartitionId) -> Vec<String> {
         self.snapshots
             .read()
-            .unwrap()
+            .unwrap_or_else(PoisonError::into_inner)
             .keys()
-            .filter(|c| session_partition(c) == partition)
+            .filter(|client_id| session_partition(client_id) == partition)
             .cloned()
             .collect()
     }
 
-    /// # Panics
-    /// Panics if the internal lock is poisoned.
+    /// # Errors
+    /// Returns `ClientIdTooLong` or `TopicTooLong` if either does not fit its length field.
     pub fn add_subscription_with_data(
         &self,
         client_id: &str,
         topic: &str,
         qos: u8,
-    ) -> (MqttSubscriptionSnapshot, Vec<u8>) {
-        let mut snapshots = self.snapshots.write().unwrap();
-        let snapshot = snapshots
-            .entry(client_id.to_string())
-            .or_insert_with(|| MqttSubscriptionSnapshot::create(client_id));
-        snapshot.add_subscription(topic, qos);
-        let data = Self::serialize(snapshot);
-        (snapshot.clone(), data)
+    ) -> Result<Vec<u8>, SubscriptionCacheError> {
+        let mut snapshots = self
+            .snapshots
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        Self::add_to(&mut snapshots, client_id, topic, qos).map(Self::serialize)
     }
 
-    /// # Panics
-    /// Panics if the internal lock is poisoned.
-    ///
     /// # Errors
     /// Returns `NotFound` if the client has no subscriptions.
     pub fn remove_subscription_with_data(
@@ -394,9 +425,18 @@ impl SubscriptionCache {
         client_id: &str,
         topic: &str,
     ) -> Result<(MqttSubscriptionSnapshot, Vec<u8>), SubscriptionCacheError> {
-        let mut snapshots = self.snapshots.write().unwrap();
+        let mut snapshots = self
+            .snapshots
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
         if let Some(snapshot) = snapshots.get_mut(client_id) {
-            let _ = snapshot.remove_subscription(topic);
+            if !snapshot.remove_subscription(topic) {
+                tracing::debug!(
+                    client_id,
+                    topic,
+                    "unsubscribe for a topic the record does not hold, replicating the record as is"
+                );
+            }
             let data = Self::serialize(snapshot);
             let result = snapshot.clone();
             if snapshot.topics.is_empty() {
@@ -408,14 +448,16 @@ impl SubscriptionCache {
         }
     }
 
-    /// # Panics
-    /// Panics if the internal lock is poisoned.
     #[must_use]
     pub fn clear_client_with_data(
         &self,
         client_id: &str,
     ) -> Option<(MqttSubscriptionSnapshot, Vec<u8>)> {
-        let snapshot = self.snapshots.write().unwrap().remove(client_id)?;
+        let snapshot = self
+            .snapshots
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(client_id)?;
         let data = Self::serialize(&snapshot);
         Some((snapshot, data))
     }
@@ -429,12 +471,9 @@ impl SubscriptionCache {
     pub fn deserialize(bytes: &[u8]) -> Option<MqttSubscriptionSnapshot> {
         MqttSubscriptionSnapshot::try_from_be_bytes(bytes)
             .ok()
-            .map(|(s, _)| s)
+            .map(|(snapshot, _)| snapshot)
     }
 
-    /// # Panics
-    /// Panics if the internal lock is poisoned.
-    ///
     /// # Errors
     /// Returns `SerializationError` if deserialization fails.
     pub fn apply_replicated(
@@ -447,48 +486,68 @@ impl SubscriptionCache {
             Operation::Insert | Operation::Update => {
                 let snapshot =
                     Self::deserialize(data).ok_or(SubscriptionCacheError::SerializationError)?;
-                let mut snapshots = self.snapshots.write().unwrap();
+                let mut snapshots = self
+                    .snapshots
+                    .write()
+                    .unwrap_or_else(PoisonError::into_inner);
                 snapshots.insert(id.to_string(), snapshot);
                 Ok(())
             }
             Operation::Delete => {
-                let mut snapshots = self.snapshots.write().unwrap();
+                let mut snapshots = self
+                    .snapshots
+                    .write()
+                    .unwrap_or_else(PoisonError::into_inner);
                 snapshots.remove(id);
                 Ok(())
             }
         }
     }
 
-    /// # Panics
-    /// Panics if the internal lock is poisoned.
-    #[allow(clippy::cast_possible_truncation)]
     #[must_use]
     pub fn export_for_partition(&self, partition: PartitionId) -> Vec<u8> {
-        let snapshots = self.snapshots.read().unwrap();
-        let partition_snapshots: Vec<_> = snapshots
+        let snapshots = self
+            .snapshots
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        let frames: Vec<Vec<u8>> = snapshots
             .iter()
-            .filter(|(cid, _)| session_partition(cid) == partition)
+            .filter(|(client_id, _)| session_partition(client_id) == partition)
+            .filter_map(|(client_id, snapshot)| {
+                let frame = Self::export_frame(client_id, snapshot);
+                if frame.is_none() {
+                    tracing::warn!(
+                        client_id_len = client_id.len(),
+                        "subscription record too large for its snapshot frame, left out"
+                    );
+                }
+                frame
+            })
             .collect();
 
-        let mut buf = Vec::new();
-        buf.extend_from_slice(&(partition_snapshots.len() as u32).to_be_bytes());
-
-        for (client_id, snapshot) in partition_snapshots {
-            let id_bytes = client_id.as_bytes();
-            buf.extend_from_slice(&(id_bytes.len() as u16).to_be_bytes());
-            buf.extend_from_slice(id_bytes);
-
-            let data = snapshot.encode();
-            buf.extend_from_slice(&(data.len() as u32).to_be_bytes());
-            buf.extend_from_slice(&data);
-        }
-
+        let count = u32::try_from(frames.len()).unwrap_or(u32::MAX);
+        let mut buf = count.to_be_bytes().to_vec();
+        buf.extend(
+            frames
+                .into_iter()
+                .take(usize::try_from(count).unwrap_or(usize::MAX))
+                .flatten(),
+        );
         buf
     }
 
-    /// # Panics
-    /// Panics if the internal lock is poisoned.
-    ///
+    fn export_frame(client_id: &str, snapshot: &MqttSubscriptionSnapshot) -> Option<Vec<u8>> {
+        let id_len = u16::try_from(client_id.len()).ok()?;
+        let data = snapshot.encode();
+        let data_len = u32::try_from(data.len()).ok()?;
+        let mut frame = Vec::with_capacity(6 + client_id.len() + data.len());
+        frame.extend_from_slice(&id_len.to_be_bytes());
+        frame.extend_from_slice(client_id.as_bytes());
+        frame.extend_from_slice(&data_len.to_be_bytes());
+        frame.extend_from_slice(&data);
+        Some(frame)
+    }
+
     /// # Errors
     /// Returns `SerializationError` if UTF-8 parsing fails.
     pub fn import_subscriptions(&self, data: &[u8]) -> Result<usize, SubscriptionCacheError> {
@@ -534,7 +593,7 @@ impl SubscriptionCache {
             if let Some(snapshot) = Self::deserialize(snapshot_data) {
                 self.snapshots
                     .write()
-                    .unwrap()
+                    .unwrap_or_else(PoisonError::into_inner)
                     .insert(id.to_string(), snapshot);
                 imported += 1;
             }
@@ -543,47 +602,53 @@ impl SubscriptionCache {
         Ok(imported)
     }
 
-    /// # Panics
-    /// Panics if the internal lock is poisoned.
     pub fn clear_partition(&self, partition: PartitionId) -> usize {
-        let mut snapshots = self.snapshots.write().unwrap();
+        let mut snapshots = self
+            .snapshots
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
         let before = snapshots.len();
-        snapshots.retain(|cid, _| session_partition(cid) != partition);
+        snapshots.retain(|client_id, _| session_partition(client_id) != partition);
         before - snapshots.len()
     }
 
-    /// # Panics
-    /// Panics if the internal lock is poisoned.
     #[must_use]
-    #[allow(clippy::cast_possible_truncation)]
     pub fn query(
         &self,
-        _filter: Option<&str>,
         limit: u32,
         cursor: Option<&[u8]>,
     ) -> (Vec<MqttSubscriptionSnapshot>, bool, Option<Vec<u8>>) {
-        let snapshots = self.snapshots.read().unwrap();
-        let start_key = cursor.and_then(|c| std::str::from_utf8(c).ok());
+        let snapshots = self
+            .snapshots
+            .read()
+            .unwrap_or_else(PoisonError::into_inner);
+        let start_key = cursor.and_then(|cursor_bytes| std::str::from_utf8(cursor_bytes).ok());
+        let page_size = usize::try_from(limit).unwrap_or(usize::MAX);
 
         let mut results: Vec<_> = snapshots
             .iter()
-            .filter(|(key, _)| start_key.is_none_or(|sk| key.as_str() > sk))
-            .take(limit as usize + 1)
+            .filter(|(key, _)| start_key.is_none_or(|start| key.as_str() > start))
+            .take(page_size.saturating_add(1))
             .collect();
 
-        results.sort_by_key(|(k, _)| k.as_str());
-        let has_more = results.len() > limit as usize;
+        results.sort_by_key(|(client_id, _)| client_id.as_str());
+        let has_more = results.len() > page_size;
         if has_more {
             results.pop();
         }
 
         let next_cursor = if has_more {
-            results.last().map(|(k, _)| k.as_bytes().to_vec())
+            results
+                .last()
+                .map(|(client_id, _)| client_id.as_bytes().to_vec())
         } else {
             None
         };
 
-        let data = results.into_iter().map(|(_, v)| v.clone()).collect();
+        let data = results
+            .into_iter()
+            .map(|(_, snapshot)| snapshot.clone())
+            .collect();
         (data, has_more, next_cursor)
     }
 }
@@ -607,7 +672,7 @@ mod tests {
 
     #[test]
     fn mqtt_topic_entry_bebytes_roundtrip() {
-        let entry = MqttTopicEntry::create("sensors/+/temp", 2, true);
+        let entry = MqttTopicEntry::create("sensors/+/temp", 2, true).unwrap();
         let bytes = entry.to_be_bytes();
         let (parsed, _) = MqttTopicEntry::try_from_be_bytes(&bytes).unwrap();
         assert_eq!(entry.topic, parsed.topic);
@@ -617,9 +682,9 @@ mod tests {
 
     #[test]
     fn mqtt_subscription_snapshot_bebytes_roundtrip() {
-        let mut snapshot = MqttSubscriptionSnapshot::create("client1");
-        snapshot.add_subscription("topic/a", 1);
-        snapshot.add_subscription("sensors/+/temp", 2);
+        let mut snapshot = MqttSubscriptionSnapshot::create("client1").unwrap();
+        snapshot.add_subscription("topic/a", 1).unwrap();
+        snapshot.add_subscription("sensors/+/temp", 2).unwrap();
 
         let bytes = SubscriptionCache::serialize(&snapshot);
         let parsed = SubscriptionCache::deserialize(&bytes).unwrap();
@@ -763,7 +828,7 @@ mod tests {
         let topics: Vec<String> = cache
             .get_subscriptions("client1")
             .iter()
-            .map(|t| t.topic_str().to_string())
+            .map(|entry| entry.topic_str().to_string())
             .collect();
         assert_eq!(topics, vec!["topic/kept".to_string()]);
     }
@@ -811,7 +876,7 @@ mod tests {
         let subscribers: Vec<String> = topic_index
             .get_subscribers("topic/a")
             .iter()
-            .map(|s| s.client_id_str().to_string())
+            .map(|subscriber| subscriber.client_id_str().to_string())
             .collect();
         assert_eq!(subscribers, vec!["held-client".to_string()]);
         assert!(
@@ -852,9 +917,9 @@ mod tests {
         let topic_index = TopicIndex::new(node(2));
         let wildcard_store = WildcardStore::new(node(2));
 
-        let mut snapshot = MqttSubscriptionSnapshot::create("client1");
-        snapshot.add_subscription("sensors/a", 1);
-        snapshot.add_subscription("alerts/+", 1);
+        let mut snapshot = MqttSubscriptionSnapshot::create("client1").unwrap();
+        snapshot.add_subscription("sensors/a", 1).unwrap();
+        snapshot.add_subscription("alerts/+", 1).unwrap();
         replica
             .apply_replicated(
                 Operation::Insert,
@@ -883,7 +948,7 @@ mod tests {
         let mut topics: Vec<String> = promoted
             .get_subscriptions("client1")
             .iter()
-            .map(|t| t.topic_str().to_string())
+            .map(|entry| entry.topic_str().to_string())
             .collect();
         topics.sort();
         assert_eq!(
@@ -909,15 +974,15 @@ mod tests {
     #[test]
     fn snapshot_keeps_topics_past_its_count_and_encodes_a_consistent_prefix() {
         let topics: Vec<MqttTopicEntry> = (0..u16::MAX)
-            .map(|i| MqttTopicEntry::create(&format!("t/{i}"), 0, false))
+            .map(|index| MqttTopicEntry::create(&format!("t/{index}"), 0, false).unwrap())
             .collect();
         let mut snapshot = MqttSubscriptionSnapshot {
             topic_count: u16::MAX,
             topics,
-            ..MqttSubscriptionSnapshot::create("client1")
+            ..MqttSubscriptionSnapshot::create("client1").unwrap()
         };
 
-        snapshot.add_subscription("one/past/the/count", 0);
+        snapshot.add_subscription("one/past/the/count", 0).unwrap();
 
         assert_eq!(snapshot.topics.len(), usize::from(u16::MAX) + 1);
         assert!(snapshot.has_subscription("one/past/the/count"));
@@ -926,5 +991,156 @@ mod tests {
         assert_eq!(parsed.topics.len(), usize::from(u16::MAX));
         assert_eq!(parsed.topics[..], snapshot.topics[..usize::from(u16::MAX)]);
         assert_eq!(parsed.snapshot_version, snapshot.snapshot_version);
+    }
+
+    #[test]
+    fn a_topic_past_its_length_field_is_refused_and_never_stored() {
+        let cache = SubscriptionCache::new(node(1));
+        let long_topic = format!("{}/#", "t".repeat(usize::from(u16::MAX) + 10));
+        cache.add_subscription("c1", "short/topic", 1).unwrap();
+        let before = cache.get_snapshot("c1");
+
+        assert_eq!(
+            cache.add_subscription("c1", &long_topic, 1),
+            Err(SubscriptionCacheError::TopicTooLong)
+        );
+        assert_eq!(
+            cache.add_subscription_with_data("c1", &long_topic, 1),
+            Err(SubscriptionCacheError::TopicTooLong)
+        );
+        assert_eq!(
+            cache.add_subscription("c2", &long_topic, 1),
+            Err(SubscriptionCacheError::TopicTooLong)
+        );
+        assert_eq!(
+            cache.remove_subscription("c1", &long_topic),
+            Err(SubscriptionCacheError::NotFound)
+        );
+
+        assert_eq!(cache.get_snapshot("c1"), before);
+        assert!(cache.get_snapshot("c2").is_none());
+    }
+
+    #[test]
+    fn a_client_id_past_its_length_field_is_refused_and_never_reconciled() {
+        let cache = SubscriptionCache::new(node(1));
+        let topic_index = TopicIndex::new(node(1));
+        let wildcard_store = WildcardStore::new(node(1));
+        let long_client_id = "c".repeat(300);
+
+        assert_eq!(
+            cache.add_subscription(&long_client_id, "a/b", 1),
+            Err(SubscriptionCacheError::ClientIdTooLong)
+        );
+        assert_eq!(
+            cache.add_subscription_with_data(&long_client_id, "a/b", 1),
+            Err(SubscriptionCacheError::ClientIdTooLong)
+        );
+        let result = cache.reconcile(&topic_index, &wildcard_store, |_| true);
+
+        assert_eq!(result.index_entries_restored, 0);
+        assert!(topic_index.get_subscribers("a/b").is_empty());
+        assert!(cache.get_snapshot(&long_client_id).is_none());
+    }
+
+    #[test]
+    fn export_leaves_out_a_record_whose_id_does_not_fit_and_keeps_the_rest() {
+        let source = SubscriptionCache::new(node(1));
+        let long_client_id = "c".repeat(usize::from(u16::MAX) + 1);
+        let partition = session_partition(&long_client_id);
+        let short_client_id = (0..)
+            .map(|index| format!("short-{index}"))
+            .find(|candidate| session_partition(candidate) == partition)
+            .unwrap();
+        let mut record = MqttSubscriptionSnapshot::create("stored-under-a-long-key").unwrap();
+        record.add_subscription("long/topic", 0).unwrap();
+        source
+            .apply_replicated(
+                Operation::Insert,
+                &long_client_id,
+                &SubscriptionCache::serialize(&record),
+            )
+            .unwrap();
+        source
+            .add_subscription(&short_client_id, "short/topic", 1)
+            .unwrap();
+
+        let target = SubscriptionCache::new(node(2));
+        let imported = target
+            .import_subscriptions(&source.export_for_partition(partition))
+            .unwrap();
+
+        assert_eq!(imported, 1);
+        assert_eq!(
+            target.get_snapshot(&short_client_id),
+            source.get_snapshot(&short_client_id)
+        );
+    }
+
+    fn manager_with_a_record_past_the_topic_count() -> crate::cluster::store_manager::StoreManager {
+        let manager = crate::cluster::store_manager::StoreManager::new(node(1));
+        let topics: Vec<MqttTopicEntry> = (0..u16::MAX)
+            .map(|index| MqttTopicEntry::create(&format!("t/{index}"), 0, false).unwrap())
+            .collect();
+        let full_record = MqttSubscriptionSnapshot {
+            topic_count: u16::MAX,
+            topics,
+            snapshot_version: u64::from(u16::MAX),
+            ..MqttSubscriptionSnapshot::create("a-long").unwrap()
+        };
+        manager
+            .subscriptions
+            .snapshots
+            .write()
+            .unwrap()
+            .insert("a-long".to_string(), full_record);
+        manager
+            .subscriptions
+            .add_subscription("a-long", "one/past/the/count", 0)
+            .unwrap();
+        manager
+            .subscriptions
+            .add_subscription("b-short", "short/topic", 1)
+            .unwrap();
+        manager
+    }
+
+    #[test]
+    fn get_entity_encodes_a_record_past_the_topic_count_as_a_consistent_prefix() {
+        let manager = manager_with_a_record_past_the_topic_count();
+        let stored = manager.subscriptions.get_snapshot("a-long").unwrap();
+
+        let bytes = manager
+            .get_entity(crate::cluster::entity::SUBSCRIPTIONS, "a-long")
+            .unwrap();
+        let (parsed, consumed) = MqttSubscriptionSnapshot::try_from_be_bytes(&bytes).unwrap();
+
+        assert_eq!(consumed, bytes.len());
+        assert_eq!(parsed.topics[..], stored.topics[..usize::from(u16::MAX)]);
+        assert_eq!(parsed.snapshot_version, stored.snapshot_version);
+    }
+
+    #[test]
+    fn query_encodes_a_record_past_the_topic_count_without_corrupting_the_next_one() {
+        let manager = manager_with_a_record_past_the_topic_count();
+        let long_record = manager.subscriptions.get_snapshot("a-long").unwrap();
+        let short_record = manager.subscriptions.get_snapshot("b-short").unwrap();
+
+        let (data, has_more, _) = manager
+            .query_entity(crate::cluster::entity::SUBSCRIPTIONS, None, 10, None)
+            .unwrap();
+        let (first, first_len) = MqttSubscriptionSnapshot::try_from_be_bytes(&data).unwrap();
+        let (second, second_len) =
+            MqttSubscriptionSnapshot::try_from_be_bytes(&data[first_len..]).unwrap();
+
+        assert!(!has_more);
+        assert_eq!(first_len + second_len, data.len());
+        assert_eq!(first.client_id_str(), "a-long");
+        assert_eq!(
+            first.topics[..],
+            long_record.topics[..usize::from(u16::MAX)]
+        );
+        assert_eq!(first.snapshot_version, long_record.snapshot_version);
+        assert_eq!(second, short_record);
     }
 }
