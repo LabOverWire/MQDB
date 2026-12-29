@@ -1517,6 +1517,58 @@ mod persistence_tests {
     }
 
     #[test]
+    fn a_legacy_constraint_whose_new_key_is_pinned_stays_at_its_old_key() {
+        let db = WasmDatabase::new();
+        store_raw(
+            &db,
+            "meta/constraint/unique/e/a%5Fb",
+            &json!({"fields": ["zz"]}),
+        );
+        store_raw(
+            &db,
+            "meta/constraint/unique/e/a_b",
+            &json!({"fields": ["a_b"]}),
+        );
+        store_raw(
+            &db,
+            "meta/constraint/not_null/k%2Fj/f",
+            &json!({"field": "zz"}),
+        );
+        store_raw(
+            &db,
+            "meta/constraint/not_null/k/j/f",
+            &json!({"field": "f"}),
+        );
+        let keys = vec![
+            "meta/constraint/not_null/k%2Fj/f",
+            "meta/constraint/not_null/k/j/f",
+            "meta/constraint/unique/e/a%5Fb",
+            "meta/constraint/unique/e/a_b",
+        ];
+
+        let mut reopened = reopen(&db);
+        for _ in 0..3 {
+            assert_eq!(
+                sorted_uniques(&reopened, "e"),
+                vec![vec!["a_b".to_string()], vec!["zz".to_string()]]
+            );
+            {
+                let inner = reopened.borrow_inner().unwrap();
+                assert_eq!(
+                    inner.not_null_constraints.get("k%2Fj"),
+                    Some(&vec!["zz".to_string()])
+                );
+                assert_eq!(
+                    inner.not_null_constraints.get("k/j"),
+                    Some(&vec!["f".to_string()])
+                );
+            }
+            assert_eq!(constraint_keys(&reopened), keys);
+            reopened = reopen(&reopened);
+        }
+    }
+
+    #[test]
     fn a_constraint_under_a_legacy_and_a_current_key_loads_once() {
         let db = WasmDatabase::new();
         let fk = json!({
