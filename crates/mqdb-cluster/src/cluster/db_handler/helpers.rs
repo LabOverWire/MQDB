@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use super::DbRequestHandler;
-use crate::cluster::db::{ClusterSchema, DbDataStoreError};
+use crate::cluster::db::{ClusterSchema, DbDataStoreError, UnreadableSchema};
 use serde_json::{Value, json};
 
 impl DbRequestHandler {
@@ -116,7 +116,7 @@ pub(crate) fn validate_projection_against_schema(
 ) -> Option<(u16, String)> {
     let schema = match cluster_schema.parsed() {
         Ok(schema) => schema,
-        Err(message) => return Some((500, message)),
+        Err(e) => return Some((UnreadableSchema::CODE, e.to_string())),
     };
     let entity = &schema.entity;
     fields

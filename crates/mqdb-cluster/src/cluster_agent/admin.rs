@@ -419,9 +419,13 @@ impl ClusteredAgent {
     async fn stored_schema(
         &self,
         entity: &str,
-    ) -> Option<Result<mqdb_core::schema::Schema, String>> {
+    ) -> Option<Result<mqdb_core::schema::Schema, Response>> {
         let cluster_schema = self.controller.read().await.schema_get(entity)?;
-        Some(cluster_schema.parsed())
+        Some(
+            cluster_schema
+                .parsed()
+                .map_err(|e| Response::error(ErrorCode::Internal, e.to_string())),
+        )
     }
 
     async fn missing_schema_field(
@@ -429,22 +433,23 @@ impl ClusteredAgent {
         entity: &str,
         field: &str,
         context: &str,
-    ) -> Option<String> {
+    ) -> Option<Response> {
         let schema = match self.stored_schema(entity).await? {
             Ok(schema) => schema,
-            Err(message) => return Some(message),
+            Err(refusal) => return Some(refusal),
         };
         if field == "id" || schema.fields.contains_key(field) {
             return None;
         }
-        Some(
+        Some(Response::error(
+            ErrorCode::BadRequest,
             mqdb_core::Error::SchemaViolation {
                 entity: entity.to_string(),
                 field: field.to_string(),
                 reason: format!("{context} field does not exist in schema"),
             }
             .to_string(),
-        )
+        ))
     }
 
     async fn foreign_key_schema_conflict(
@@ -454,18 +459,18 @@ impl ClusteredAgent {
         target_entity: &str,
         target_field: &str,
         on_delete: crate::cluster::db::OnDeleteAction,
-    ) -> Option<String> {
-        if let Some(msg) = self
+    ) -> Option<Response> {
+        if let Some(refusal) = self
             .missing_schema_field(entity, field, "foreign key")
             .await
         {
-            return Some(msg);
+            return Some(refusal);
         }
-        if let Some(msg) = self
+        if let Some(refusal) = self
             .missing_schema_field(target_entity, target_field, "foreign key")
             .await
         {
-            return Some(msg);
+            return Some(refusal);
         }
         if on_delete == crate::cluster::db::OnDeleteAction::SetNull {
             return self.set_null_schema_conflict(entity, field).await;
@@ -473,16 +478,17 @@ impl ClusteredAgent {
         None
     }
 
-    async fn set_null_schema_conflict(&self, entity: &str, field: &str) -> Option<String> {
+    async fn set_null_schema_conflict(&self, entity: &str, field: &str) -> Option<Response> {
         let schema = match self.stored_schema(entity).await? {
             Ok(schema) => schema,
-            Err(message) => return Some(message),
+            Err(refusal) => return Some(refusal),
         };
         let field_def = schema.fields.get(field)?;
         if field_def.field_type == mqdb_core::schema::FieldType::Null {
             return None;
         }
-        Some(
+        Some(Response::error(
+            ErrorCode::BadRequest,
             mqdb_core::Error::SchemaViolation {
                 entity: entity.to_string(),
                 field: field.to_string(),
@@ -492,7 +498,7 @@ impl ClusteredAgent {
                 ),
             }
             .to_string(),
-        )
+        ))
     }
 
     async fn constraint_exists(&self, entity: &str, name: &str) -> bool {
@@ -594,8 +600,8 @@ impl ClusteredAgent {
                 "constraint already exists",
             ));
         }
-        if let Some(msg) = self.missing_schema_field(entity, field, "index").await {
-            return AdminReply::Ready(Response::error(ErrorCode::BadRequest, msg));
+        if let Some(refusal) = self.missing_schema_field(entity, field, "index").await {
+            return AdminReply::Ready(refusal);
         }
         let scan = self
             .controller
@@ -644,11 +650,11 @@ impl ClusteredAgent {
             );
         };
 
-        if let Some(msg) = self
+        if let Some(refusal) = self
             .foreign_key_schema_conflict(entity, field, target_entity, target_field, on_delete)
             .await
         {
-            return Response::error(ErrorCode::BadRequest, msg);
+            return refusal;
         }
 
         let Some(constraint) = crate::cluster::db::ClusterConstraint::foreign_key(
@@ -1730,6 +1736,48 @@ mod tests {
                 .schema_get(&entity)
                 .is_none()
         );
+        harness.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn constraint_adds_over_an_unreadable_stored_schema_answer_500() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let harness = ConstraintHarness::start(data_dir.path());
+        harness
+            .agent
+            .controller
+            .write()
+            .await
+            .schema_register("docs", br#"{"title":"string"}"#)
+            .await
+            .unwrap();
+        let unique = harness
+            .add(
+                "docs",
+                &json!({"type": "unique", "name": "uniq_title", "fields": ["title"]}),
+            )
+            .await;
+        let fk_source = harness
+            .add("docs", &foreign_key("docs_fk", "title", "users", "id"))
+            .await;
+        let fk_target = harness
+            .add("posts", &foreign_key("posts_fk", "doc_id", "docs", "id"))
+            .await;
+        let unreadable = "stored schema for 'docs' cannot be read (invalid type: string \"string\", expected struct FieldDefinition); set the schema again";
+        let refusal = |reply: mqdb_core::transport::Response| match reply {
+            mqdb_core::transport::Response::Error { code, message } => (code, message),
+            mqdb_core::transport::Response::Ok { data } => (200, data.to_string()),
+        };
+        assert_eq!(
+            [refusal(unique), refusal(fk_source), refusal(fk_target)],
+            [
+                (500, unreadable.to_string()),
+                (500, unreadable.to_string()),
+                (500, unreadable.to_string()),
+            ]
+        );
+        assert!(harness.names("docs").await.is_empty());
+        assert!(harness.names("posts").await.is_empty());
         harness.stop().await;
     }
 

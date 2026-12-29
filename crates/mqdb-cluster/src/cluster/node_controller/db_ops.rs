@@ -108,6 +108,30 @@ pub(crate) struct ForwardedJsonRequest<'a> {
     pub(crate) requested_owner: Option<Value>,
 }
 
+#[derive(Debug)]
+pub(crate) enum FkPlanRefusal {
+    TypedSetNull(String),
+    Unreadable(super::db::UnreadableSchema),
+}
+
+impl FkPlanRefusal {
+    fn code(&self) -> u16 {
+        match self {
+            Self::TypedSetNull(_) => 409,
+            Self::Unreadable(_) => super::db::UnreadableSchema::CODE,
+        }
+    }
+}
+
+impl std::fmt::Display for FkPlanRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TypedSetNull(message) => f.write_str(message),
+            Self::Unreadable(e) => e.fmt(f),
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct FkDeletePlan {
     effects: Vec<CascadeSideEffect>,
@@ -1297,7 +1321,7 @@ impl<T: ClusterTransport> NodeController<T> {
             .map_err(json_write_failure)?;
         let effects = self
             .prepare_fk_side_effects(results)
-            .map_err(|msg| Self::json_error(409, &msg))?;
+            .map_err(|refusal| Self::json_error(refusal.code(), &refusal.to_string()))?;
         let remote_ops: Vec<CascadeRemoteOp> = effects
             .iter()
             .filter_map(|effect| match effect {
@@ -1334,7 +1358,7 @@ impl<T: ClusterTransport> NodeController<T> {
     pub(crate) fn prepare_fk_side_effects(
         &self,
         results: &[super::fk::FkReverseLookupResult],
-    ) -> Result<Vec<CascadeSideEffect>, String> {
+    ) -> Result<Vec<CascadeSideEffect>, FkPlanRefusal> {
         use crate::cluster::db::{OnDeleteAction, data_partition};
         let mut effects = Vec::new();
         for r in results {
@@ -1374,17 +1398,17 @@ impl<T: ClusterTransport> NodeController<T> {
         Ok(effects)
     }
 
-    fn reject_typed_set_null(&self, entity: &str, field: &str) -> Result<(), String> {
+    fn reject_typed_set_null(&self, entity: &str, field: &str) -> Result<(), FkPlanRefusal> {
         let Some(cluster_schema) = self.schema_get(entity) else {
             return Ok(());
         };
-        let schema = cluster_schema.parsed()?;
+        let schema = cluster_schema.parsed().map_err(FkPlanRefusal::Unreadable)?;
         if let Some(field_def) = schema.fields.get(field)
             && field_def.field_type != mqdb_core::schema::FieldType::Null
         {
-            return Err(format!(
+            return Err(FkPlanRefusal::TypedSetNull(format!(
                 "on_delete=set_null would write null into typed field '{field}' of '{entity}'; delete blocked"
-            ));
+            )));
         }
         Ok(())
     }

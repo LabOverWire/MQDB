@@ -80,9 +80,9 @@ impl ClusterSchema {
     }
 
     /// # Errors
-    /// Returns a message naming the entity if the stored bytes are neither a
-    /// schema nor a field map that agent mode would accept.
-    pub fn parsed(&self) -> Result<Schema, String> {
+    /// Returns `UnreadableSchema` if the stored bytes are neither a schema nor
+    /// a field map that agent mode would accept.
+    pub fn parsed(&self) -> Result<Schema, UnreadableSchema> {
         let entity = self.entity_str();
         let from_field_map = || {
             serde_json::from_slice::<serde_json::Value>(&self.data)
@@ -94,11 +94,34 @@ impl ClusterSchema {
                 ..schema
             })
             .or_else(|_| from_field_map())
-            .map_err(|e| {
-                format!("stored schema for '{entity}' cannot be read ({e}); set the schema again")
+            .map_err(|e| UnreadableSchema {
+                entity: entity.to_string(),
+                reason: e.to_string(),
             })
     }
 }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnreadableSchema {
+    entity: String,
+    reason: String,
+}
+
+impl UnreadableSchema {
+    pub const CODE: u16 = 500;
+}
+
+impl std::fmt::Display for UnreadableSchema {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "stored schema for '{}' cannot be read ({}); set the schema again",
+            self.entity, self.reason
+        )
+    }
+}
+
+impl std::error::Error for UnreadableSchema {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SchemaStoreError {

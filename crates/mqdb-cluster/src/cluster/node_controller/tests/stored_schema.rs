@@ -111,6 +111,20 @@ async fn a_legacy_field_map_schema_checks_filter_projection_and_set_null_fields(
     );
 }
 
+const UNREADABLE: &str = "stored schema for 'docs' cannot be read (invalid type: string \"string\", expected struct FieldDefinition); set the schema again";
+
+fn code_and_message(reply: &Value) -> (Value, Value) {
+    (reply["code"].clone(), reply["message"].clone())
+}
+
+fn planned_refusal(ctrl: &NodeController<MockTransport>, lookup: FkReverseLookupResult) -> Value {
+    let origin = crate::cluster::node_controller::db_ops::EventOrigin::new(None, None);
+    match ctrl.plan_fk_delete("users", "u1", &[lookup], origin) {
+        Ok(_) => json!("planned"),
+        Err(payload) => serde_json::from_slice(&payload).unwrap(),
+    }
+}
+
 #[tokio::test]
 async fn an_unreadable_stored_schema_refuses_schema_checked_operations() {
     let mut ctrl = docs_with_stored_schema(br#"{"title":"string"}"#).await;
@@ -128,31 +142,76 @@ async fn an_unreadable_stored_schema_refuses_schema_checked_operations() {
         &json!({"filters": [{"field": "title", "op": "eq", "value": "x"}]}),
     )
     .await;
-    let set_null = ctrl.prepare_fk_side_effects(&[set_null_reply()]).is_err();
+    let read = reply(&mut ctrl, "$DB/docs/d1", &json!({"projection": ["title"]})).await;
+    let set_null = planned_refusal(&ctrl, set_null_reply());
+    let cross_owned_cascade = planned_refusal(
+        &ctrl,
+        FkReverseLookupResult {
+            on_delete: OnDeleteAction::Cascade,
+            referencing_ids: Vec::new(),
+            cross_owned_ids: vec!["d1".to_string()],
+            ..set_null_reply()
+        },
+    );
+
+    let refused = (json!(500), json!(UNREADABLE));
+    assert_eq!(
+        [
+            code_and_message(&create),
+            code_and_message(&update),
+            code_and_message(&list),
+            code_and_message(&read),
+            code_and_message(&set_null),
+            code_and_message(&cross_owned_cascade),
+        ],
+        [
+            refused.clone(),
+            refused.clone(),
+            refused.clone(),
+            refused.clone(),
+            refused.clone(),
+            refused,
+        ]
+    );
+    assert_eq!(
+        (stored_title(&ctrl, "c1"), stored_title(&ctrl, "d1")),
+        (None, Some(json!("a")))
+    );
+}
+
+#[tokio::test]
+async fn deleting_a_referenced_parent_answers_500_when_the_child_schema_is_unreadable() {
+    let mut ctrl = create_test_controller(node(1), MockTransport::new(node(1)));
+    make_all_primary(&mut ctrl, node(1));
+    ctrl.constraint_add(
+        &crate::cluster::db::ClusterConstraint::foreign_key(
+            "docs",
+            "docs_author_fk",
+            "author_id",
+            "users",
+            "id",
+            OnDeleteAction::SetNull,
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    let user = serde_json::to_vec(&json!({"name": "u"})).unwrap();
+    ctrl.db_create("users", "u1", &user, 1000).await.unwrap();
+    let doc = serde_json::to_vec(&json!({"title": "a", "author_id": "u1"})).unwrap();
+    ctrl.db_create("docs", "d1", &doc, 1000).await.unwrap();
+    ctrl.schema_register("docs", br#"{"title":"string"}"#)
+        .await
+        .unwrap();
+
+    let delete = reply(&mut ctrl, "$DB/users/u1/delete", &json!({})).await;
 
     assert_eq!(
         (
-            create["code"].clone(),
-            stored_title(&ctrl, "c1"),
-            update["code"].clone(),
-            stored_title(&ctrl, "d1"),
-            list["code"].clone(),
-            set_null,
+            code_and_message(&delete),
+            ctrl.db_get("users", "u1").is_some()
         ),
-        (
-            json!(500),
-            None,
-            json!(500),
-            Some(json!("a")),
-            json!(500),
-            true
-        ),
-        "{create} {update} {list}"
-    );
-    assert_eq!(
-        create["message"],
-        json!(
-            "stored schema for 'docs' cannot be read (invalid type: string \"string\", expected struct FieldDefinition); set the schema again"
-        )
+        ((json!(500), json!(UNREADABLE)), true),
+        "{delete}"
     );
 }

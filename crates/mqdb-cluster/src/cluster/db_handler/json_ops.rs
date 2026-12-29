@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use super::super::PartitionId;
-use super::super::db::{self, data_partition};
+use super::super::db::{self, UnreadableSchema, data_partition};
 use super::super::db_topic::DbTopicOperation;
 #[cfg(feature = "http-api")]
 use super::super::node_controller::ShareResolveContinuation;
@@ -68,7 +68,7 @@ impl DbRequestHandler {
     ) -> Option<Vec<u8>> {
         let schema = match controller.stores().schema_get(entity)?.parsed() {
             Ok(schema) => schema,
-            Err(message) => return Some(Self::json_error(500, &message)),
+            Err(e) => return Some(Self::json_error(UnreadableSchema::CODE, &e.to_string())),
         };
         if let Err(e) = schema.validate(data) {
             return Some(Self::json_error(400, &e.to_string()));
@@ -83,7 +83,7 @@ impl DbRequestHandler {
     ) -> Option<Vec<u8>> {
         let schema = match controller.stores().schema_get(entity)?.parsed() {
             Ok(schema) => schema,
-            Err(message) => return Some(Self::json_error(500, &message)),
+            Err(e) => return Some(Self::json_error(UnreadableSchema::CODE, &e.to_string())),
         };
         for filter in filters {
             if filter.field != "id" && !schema.fields.contains_key(&filter.field) {
