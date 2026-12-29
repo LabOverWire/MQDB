@@ -53,6 +53,17 @@ fn text_field<'v>(data: &'v serde_json::Value, name: &str) -> Option<&'v str> {
     data.get(name).and_then(serde_json::Value::as_str)
 }
 
+pub(crate) enum KeyPlacement {
+    Movable,
+    Pinned,
+}
+
+fn legacy_entity<'k>(entity_and_name: &'k str, legacy_name: &str) -> Option<&'k str> {
+    entity_and_name
+        .strip_suffix(legacy_name)
+        .and_then(|rest| rest.strip_suffix('/'))
+}
+
 pub(crate) enum StoredConstraint {
     Unique { entity: String, fields: Vec<String> },
     NotNull { entity: String, field: String },
@@ -102,7 +113,10 @@ impl StoredConstraint {
             .map_err(|e| JsValue::from_str(&format!("serialization error: {e}")))
     }
 
-    pub(crate) fn from_stored(key: &[u8], value: &[u8]) -> Result<Option<Self>, JsValue> {
+    pub(crate) fn from_stored(
+        key: &[u8],
+        value: &[u8],
+    ) -> Result<Option<(Self, KeyPlacement)>, JsValue> {
         let key_str = std::str::from_utf8(key)
             .map_err(|e| JsValue::from_str(&format!("invalid key: {e}")))?;
         let rest = key_str
@@ -117,38 +131,53 @@ impl StoredConstraint {
         }
         let data: serde_json::Value = serde_json::from_slice(value)
             .map_err(|e| JsValue::from_str(&format!("invalid constraint: {e}")))?;
-        let entity = text_field(&data, "entity")
-            .unwrap_or(key_entity)
-            .to_string();
+        let entity_and_name = rest.split_once('/').map_or("", |(_, tail)| tail);
+        let placed = |legacy_name: &str| match text_field(&data, "entity") {
+            Some(entity) => (entity.to_string(), KeyPlacement::Movable),
+            None => match legacy_entity(entity_and_name, legacy_name) {
+                Some(entity) => (entity.to_string(), KeyPlacement::Movable),
+                None => (key_entity.to_string(), KeyPlacement::Pinned),
+            },
+        };
 
         Ok(match constraint_type {
             "unique" => data
                 .get("fields")
                 .and_then(serde_json::Value::as_array)
-                .map(|fields| Self::Unique {
-                    entity,
-                    fields: fields
+                .map(|fields| {
+                    let fields: Vec<String> = fields
                         .iter()
                         .filter_map(|v| v.as_str().map(String::from))
-                        .collect(),
+                        .collect();
+                    let (entity, placement) = placed(&fields.join("_"));
+                    (Self::Unique { entity, fields }, placement)
                 }),
-            "not_null" => text_field(&data, "field").map(|field| Self::NotNull {
-                entity,
-                field: field.to_string(),
+            "not_null" => text_field(&data, "field").map(|field| {
+                let (entity, placement) = placed(field);
+                (
+                    Self::NotNull {
+                        entity,
+                        field: field.to_string(),
+                    },
+                    placement,
+                )
             }),
-            _ => Some(Self::ForeignKey(ForeignKeyEntry {
-                source_entity: text_field(&data, "source_entity")
-                    .unwrap_or(key_entity)
-                    .to_string(),
-                source_field: text_field(&data, "source_field")
-                    .unwrap_or(key_name)
-                    .to_string(),
-                target_entity: text_field(&data, "target_entity").unwrap_or("").to_string(),
-                target_field: text_field(&data, "target_field")
-                    .unwrap_or("id")
-                    .to_string(),
-                on_delete: parse_on_delete(text_field(&data, "on_delete").unwrap_or("")),
-            })),
+            _ => Some((
+                Self::ForeignKey(ForeignKeyEntry {
+                    source_entity: text_field(&data, "source_entity")
+                        .unwrap_or(key_entity)
+                        .to_string(),
+                    source_field: text_field(&data, "source_field")
+                        .unwrap_or(key_name)
+                        .to_string(),
+                    target_entity: text_field(&data, "target_entity").unwrap_or("").to_string(),
+                    target_field: text_field(&data, "target_field")
+                        .unwrap_or("id")
+                        .to_string(),
+                    on_delete: parse_on_delete(text_field(&data, "on_delete").unwrap_or("")),
+                }),
+                KeyPlacement::Movable,
+            )),
         })
     }
 
@@ -1401,6 +1430,90 @@ mod persistence_tests {
             Some(&vec!["name".to_string()])
         );
         assert_eq!(constraint_key_count(&reopened), 6);
+    }
+
+    fn constraint_keys(db: &WasmDatabase) -> Vec<String> {
+        ready(db.storage.prefix_scan(b"meta/constraint/"))
+            .unwrap()
+            .into_iter()
+            .map(|(key, _)| String::from_utf8(key).unwrap())
+            .collect()
+    }
+
+    #[test]
+    fn legacy_unique_on_slashed_entity_keeps_its_entity() {
+        let db = WasmDatabase::new();
+        store_raw(
+            &db,
+            "meta/constraint/unique/a/b/c",
+            &json!({"fields": ["c"]}),
+        );
+
+        let reopened = reopen(&db);
+        assert_eq!(
+            sorted_uniques(&reopened, "a/b"),
+            vec![vec!["c".to_string()]]
+        );
+        assert!(sorted_uniques(&reopened, "a").is_empty());
+        assert_eq!(
+            constraint_keys(&reopened),
+            vec!["meta/constraint/unique/a%2Fb/c"]
+        );
+        assert_eq!(
+            sorted_uniques(&reopen(&reopened), "a/b"),
+            vec![vec!["c".to_string()]]
+        );
+    }
+
+    #[test]
+    fn legacy_not_null_on_slashed_entity_keeps_its_entity() {
+        let db = WasmDatabase::new();
+        store_raw(
+            &db,
+            "meta/constraint/not_null/a/b/c",
+            &json!({"field": "c"}),
+        );
+
+        let reopened = reopen(&db);
+        let inner = reopened.borrow_inner().unwrap();
+        assert_eq!(
+            inner.not_null_constraints.get("a/b"),
+            Some(&vec!["c".to_string()])
+        );
+        assert!(!inner.not_null_constraints.contains_key("a"));
+        assert_eq!(
+            constraint_keys(&reopened),
+            vec!["meta/constraint/not_null/a%2Fb/c"]
+        );
+    }
+
+    #[test]
+    fn a_legacy_key_that_does_not_end_with_its_fields_stays_where_it_is() {
+        let db = WasmDatabase::new();
+        store_raw(
+            &db,
+            "meta/constraint/unique/x/y/z",
+            &json!({"fields": ["q"]}),
+        );
+        store_raw(&db, "meta/constraint/not_null/x/y", &json!({"field": "q"}));
+
+        let reopened = reopen(&db);
+        assert_eq!(sorted_uniques(&reopened, "x"), vec![vec!["q".to_string()]]);
+        assert_eq!(
+            reopened
+                .borrow_inner()
+                .unwrap()
+                .not_null_constraints
+                .get("x"),
+            Some(&vec!["q".to_string()])
+        );
+        assert_eq!(
+            constraint_keys(&reopened),
+            vec![
+                "meta/constraint/not_null/x/y",
+                "meta/constraint/unique/x/y/z",
+            ]
+        );
     }
 
     #[test]

@@ -19,7 +19,7 @@ mod tests;
 pub use cursor::WasmCursor;
 pub use indexeddb::{IndexedDbBackend, IndexedDbBatch};
 
-use constraints::StoredConstraint;
+use constraints::{KeyPlacement, StoredConstraint};
 use indexeddb::IndexedDbBackend as IdbBackend;
 use mqdb_core::storage::{AsyncStorageBackend, Storage};
 use mqdb_core::{
@@ -161,9 +161,15 @@ impl WasmDatabase {
             .prefix_scan(constraints::CONSTRAINT_PREFIX.as_bytes())
             .await?;
         let mut stored = Vec::new();
+        let mut pinned = HashSet::new();
         for (key, value) in items {
-            if let Some(constraint) = StoredConstraint::from_stored(&key, &value)? {
-                stored.push((key, constraint));
+            match StoredConstraint::from_stored(&key, &value)? {
+                Some((constraint, KeyPlacement::Movable)) => stored.push((key, constraint)),
+                Some((constraint, KeyPlacement::Pinned)) => {
+                    pinned.insert(key.clone());
+                    stored.push((key, constraint));
+                }
+                None => {}
             }
         }
 
@@ -177,7 +183,7 @@ impl WasmDatabase {
         let mut rekeyed = Vec::new();
         for (key, constraint) in stored {
             let current = constraint.key();
-            if key == current {
+            if key == current || pinned.contains(&key) || pinned.contains(&current) {
                 loaded.push(constraint);
                 continue;
             }
