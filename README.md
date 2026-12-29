@@ -479,7 +479,7 @@ The check runs when a client subscribes and when a persistent session resumes. A
 | `$DB/_admin/restore` | Not served online; returns an error pointing to `mqdb restore --db` |
 | `$DB/_admin/consumer-groups` | List consumer groups |
 | `$DB/_admin/consumer-groups/{name}` | Show consumer group details |
-| `$DB/_admin/record/{entity}/delete` | Delete the record stored under the payload's `id`, for ids no topic can address (see below) |
+| `$DB/_admin/record/{entity}/delete` | Delete the record stored under the payload's `id`, for ids no topic can address (see the record id rules under CRUD operations) |
 
 #### Subscription Management
 

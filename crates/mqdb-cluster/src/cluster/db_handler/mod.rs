@@ -71,7 +71,7 @@ fn parse_request(topic: &str, payload: &[u8]) -> Result<Option<ParsedDbTopic>, S
                     operation: DbTopicOperation::JsonDelete { entity, id },
                 })
             })
-            .map_err(|e| e.to_string()),
+            .map_err(|error| error.to_string()),
         _ => Ok(ParsedDbTopic::parse(topic)),
     }
 }

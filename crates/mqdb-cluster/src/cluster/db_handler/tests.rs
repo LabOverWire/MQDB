@@ -5752,8 +5752,10 @@ async fn admin_record_delete_on_a_non_primary_is_forwarded_with_the_stored_id() 
         .lock()
         .unwrap()
         .iter()
-        .find_map(|(to, m)| match m {
-            ClusterMessage::JsonDbRequest { request, .. } if *to == node2 => Some(request.clone()),
+        .find_map(|(target, message)| match message {
+            ClusterMessage::JsonDbRequest { request, .. } if *target == node2 => {
+                Some(request.clone())
+            }
             _ => None,
         })
         .expect("delete forwarded to the primary");

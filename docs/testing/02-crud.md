@@ -139,7 +139,7 @@ mqdb list notes --user admin --pass admin123
 
 **Expected:** every create answers `"status": "error"`, `"code": 400`, and a message naming the reason (empty, the character, or reserved). The list answers `"status": "ok"` without any of them. Ids such as `update`, `shares` or `Create` are accepted.
 
-A record already stored with a `/` in its id, by an older version or a logical restore, no longer breaks `list` in agent mode: a list answers `"status": "ok"` and includes it whenever it matches the filter. It cannot be read or deleted by its topic, but an admin can delete it by the id in the payload (#455):
+A record already stored with a `/` in its id, by an older version or a logical restore, no longer breaks `list` in agent mode: a list answers `"status": "ok"` and includes it whenever it matches the filter. It cannot be read or deleted by its topic, but an admin can delete it by the id in the payload (#455). This step needs the agent from 01-setup's "Start with Full Authentication Stack" (`--admin-users admin`), a user `alice` added with `mqdb passwd alice -b alice123 -f ./passwd.txt` and no ACL grant on `$DB/_admin/#`, and a database that already holds `notes` record `a/b`, written by mqdb 0.8.70 or earlier or by an application's `Database::restore_logical` (creates refuse such ids now):
 
 ```bash
 mosquitto_rr -h 127.0.0.1 -p 1883 -u admin -P admin123 \

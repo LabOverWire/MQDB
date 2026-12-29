@@ -132,7 +132,7 @@ async fn admin_record_delete_removes_records_no_topic_can_address_for_admins_onl
     let mut records: Vec<Value> = UNADDRESSABLE_IDS
         .iter()
         .enumerate()
-        .map(|(n, id)| json!({ "id": id, "tag": "x", "code": format!("c{n}") }))
+        .map(|(position, id)| json!({ "id": id, "tag": "x", "code": format!("c{position}") }))
         .collect();
     records.push(json!({ "id": "ok1", "tag": "x", "code": "keep" }));
     restore(&db, &backups, &records).await;
