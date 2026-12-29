@@ -7,7 +7,10 @@ use crate::database::{Database, is_valid_backup_name};
 use crate::response_limit::{ReplyKind, publish_reply};
 use crate::vault_backend::{VaultBackend, VaultError};
 use mqdb_core::constraint::Constraint;
-use mqdb_core::protocol::{AdminOperation, build_request, parse_admin_topic, parse_db_topic};
+use mqdb_core::protocol::{
+    AdminOperation, DbOp, DbOperation, build_request, parse_admin_topic, parse_db_topic,
+    record_delete_id,
+};
 use mqdb_core::transport::Response;
 use mqdb_core::types::{OwnershipConfig, ScopeConfig};
 use mqtt5::QoS;
@@ -242,8 +245,8 @@ async fn is_request_accepted(
     true
 }
 
-fn admin_context<'a>(ctx: &MessageContext<'a>, message: &'a Message) -> AdminContext<'a> {
-    AdminContext {
+fn request_context<'a>(ctx: &MessageContext<'a>, message: &'a Message) -> RequestContext<'a> {
+    RequestContext {
         db: ctx.db,
         client: ctx.client,
         message,
@@ -260,21 +263,6 @@ fn admin_context<'a>(ctx: &MessageContext<'a>, message: &'a Message) -> AdminCon
         session_store: ctx.session_store,
         #[cfg(feature = "http-api")]
         jti_revocation: ctx.jti_revocation,
-    }
-}
-
-async fn reply_read_error(client: &MqttClient, message: &Message, response: &Response) {
-    if let Some(response_topic) = &message.properties.response_topic
-        && let Ok(payload) = serde_json::to_vec(response)
-    {
-        publish_response(
-            client,
-            response_topic,
-            message.properties.correlation_data.as_deref(),
-            payload,
-            ReplyKind::Read,
-        )
-        .await;
     }
 }
 
@@ -302,11 +290,6 @@ fn with_remote_parent(span: tracing::Span, message: &Message) -> tracing::Span {
 }
 
 pub(super) async fn handle_message(ctx: &MessageContext<'_>, message: Message) {
-    let db = ctx.db;
-    let client = ctx.client;
-    let ownership = ctx.ownership;
-    let vault_backend = ctx.vault_backend;
-    let topic = &message.topic;
     let sender_uid = user_property(&message, "x-mqtt-sender");
     let mqtt_client_id = user_property(&message, "x-mqtt-client-id");
 
@@ -314,23 +297,35 @@ pub(super) async fn handle_message(ctx: &MessageContext<'_>, message: Message) {
         return;
     }
 
-    if let Some(admin_op) = parse_admin_topic(topic) {
-        handle_admin_operation(&admin_context(ctx, &message), admin_op).await;
+    let request_ctx = request_context(ctx, &message);
+
+    if let Some(admin_op) = parse_admin_topic(&message.topic) {
+        handle_admin_operation(&request_ctx, admin_op).await;
         return;
     }
 
-    let Some(op) = parse_db_topic(topic) else {
-        warn!("Invalid $DB topic format: {}", topic);
+    let Some(op) = parse_db_topic(&message.topic) else {
+        warn!("Invalid $DB topic format: {}", message.topic);
         return;
     };
+
+    let response = execute_db_operation(&request_ctx, &op).await;
+    reply(&request_ctx, &response, ReplyKind::from(op.operation)).await;
+}
+
+async fn execute_db_operation(ctx: &RequestContext<'_>, op: &DbOperation) -> Response {
+    let db = ctx.db;
+    let ownership = ctx.ownership;
+    let vault_backend = ctx.vault_backend;
+    let message = ctx.message;
+    let sender_uid = user_property(message, "x-mqtt-sender");
+    let mqtt_client_id = user_property(message, "x-mqtt-client-id");
 
     let request = match build_request(op.clone(), &message.payload) {
         Ok(r) => r,
         Err(e) => {
-            warn!("Failed to build request from {}: {}", topic, e);
-            let response = Response::error(mqdb_core::ErrorCode::BadRequest, e.to_string());
-            reply_read_error(client, &message, &response).await;
-            return;
+            warn!("Failed to build request from {}: {}", message.topic, e);
+            return Response::error(mqdb_core::ErrorCode::BadRequest, e.to_string());
         }
     };
 
@@ -346,10 +341,7 @@ pub(super) async fn handle_message(ctx: &MessageContext<'_>, message: Message) {
             .await
         {
             Ok((r, vc)) => (r, vc),
-            Err(vault_err) => {
-                reply_read_error(client, &message, &vault_error_to_response(&vault_err)).await;
-                return;
-            }
+            Err(vault_err) => return vault_error_to_response(&vault_err),
         }
     } else {
         (request, None)
@@ -358,10 +350,7 @@ pub(super) async fn handle_message(ctx: &MessageContext<'_>, message: Message) {
     #[cfg(feature = "http-api")]
     let request = match resolve_share_request(db, ctx.identity_crypto, request).await {
         Ok(request) => request,
-        Err(response) => {
-            reply_read_error(client, &message, &response).await;
-            return;
-        }
+        Err(response) => return response,
     };
 
     let span = info_span!(
@@ -372,7 +361,7 @@ pub(super) async fn handle_message(ctx: &MessageContext<'_>, message: Message) {
     );
 
     #[cfg(feature = "opentelemetry")]
-    let span = with_remote_parent(span, &message);
+    let span = with_remote_parent(span, message);
 
     let mut response = db
         .execute_with_sender(
@@ -399,28 +388,47 @@ pub(super) async fn handle_message(ctx: &MessageContext<'_>, message: Message) {
     }
 
     #[cfg(feature = "http-api")]
-    if matches!(op.operation, mqdb_core::protocol::DbOp::Shares)
+    if matches!(op.operation, DbOp::Shares)
         && let Some(crypto) = ctx.identity_crypto
     {
         decrypt_shares_grantee_email(crypto, &mut response);
     }
 
-    if let Some(response_topic) = &message.properties.response_topic {
-        match serde_json::to_vec(&response) {
-            Ok(payload) => {
-                publish_response(
-                    client,
-                    response_topic,
-                    message.properties.correlation_data.as_deref(),
-                    payload,
-                    ReplyKind::from(op.operation),
-                )
-                .await;
-            }
-            Err(e) => {
-                error!("Failed to serialize response: {}", e);
-            }
+    response
+}
+
+async fn reply(ctx: &RequestContext<'_>, response: &Response, kind: ReplyKind) {
+    let Some(response_topic) = &ctx.message.properties.response_topic else {
+        return;
+    };
+    match serde_json::to_vec(response) {
+        Ok(payload) => {
+            publish_response(
+                ctx.client,
+                response_topic,
+                ctx.message.properties.correlation_data.as_deref(),
+                payload,
+                kind,
+            )
+            .await;
         }
+        Err(e) => {
+            error!("Failed to serialize response: {e}");
+        }
+    }
+}
+
+async fn delete_stored_record(ctx: &RequestContext<'_>, entity: String) -> Response {
+    match record_delete_id(&ctx.message.payload) {
+        Ok(id) => {
+            let op = DbOperation {
+                entity,
+                operation: DbOp::Delete,
+                id: Some(id),
+            };
+            execute_db_operation(ctx, &op).await
+        }
+        Err(e) => Response::error(mqdb_core::ErrorCode::BadRequest, e.to_string()),
     }
 }
 
@@ -453,7 +461,7 @@ fn vault_error_to_response(err: &VaultError) -> Response {
     }
 }
 
-struct AdminContext<'a> {
+struct RequestContext<'a> {
     db: &'a Database,
     client: &'a MqttClient,
     message: &'a Message,
@@ -480,12 +488,12 @@ fn parse_admin_payload(message: &Message) -> Result<Value, Response> {
         .map_err(|e| Response::error(mqdb_core::ErrorCode::BadRequest, e.to_string()))
 }
 
-async fn handle_admin_operation(ctx: &AdminContext<'_>, op: AdminOperation) {
+async fn handle_admin_operation(ctx: &RequestContext<'_>, op: AdminOperation) {
     let reply_kind = ReplyKind::from(&op);
     let payload = match parse_admin_payload(ctx.message) {
         Ok(v) => v,
         Err(response) => {
-            reply_read_error(ctx.client, ctx.message, &response).await;
+            reply(ctx, &response, ReplyKind::Read).await;
             return;
         }
     };
@@ -536,6 +544,7 @@ async fn handle_admin_operation(ctx: &AdminContext<'_>, op: AdminOperation) {
             handle_acl_assignment_list(ctx.auth_providers, &payload).await
         }
         AdminOperation::IndexAdd { entity } => handle_index_add(ctx.db, entity, &payload).await,
+        AdminOperation::RecordDelete { entity } => delete_stored_record(ctx, entity).await,
         AdminOperation::Catalog => handle_catalog(ctx.db, ctx.ownership, ctx.scope_config).await,
         AdminOperation::VaultEnable
         | AdminOperation::VaultUnlock
@@ -559,23 +568,7 @@ async fn handle_admin_operation(ctx: &AdminContext<'_>, op: AdminOperation) {
         }
     };
 
-    if let Some(response_topic) = &ctx.message.properties.response_topic {
-        match serde_json::to_vec(&response) {
-            Ok(payload) => {
-                publish_response(
-                    ctx.client,
-                    response_topic,
-                    ctx.message.properties.correlation_data.as_deref(),
-                    payload,
-                    reply_kind,
-                )
-                .await;
-            }
-            Err(e) => {
-                error!("Failed to serialize admin response: {e}");
-            }
-        }
-    }
+    reply(ctx, &response, reply_kind).await;
 }
 
 async fn handle_schema_set(db: &Database, entity: String, payload: Value) -> Response {
@@ -1292,7 +1285,7 @@ fn extract_sender(message: &Message) -> Option<&str> {
 }
 
 async fn dispatch_vault_admin_mqtt(
-    ctx: &AdminContext<'_>,
+    ctx: &RequestContext<'_>,
     op: &AdminOperation,
     payload: &Value,
 ) -> Response {
@@ -1369,7 +1362,7 @@ async fn dispatch_vault_admin_mqtt(
 }
 
 #[cfg(feature = "http-api")]
-fn invalidate_http_sessions(ctx: &AdminContext<'_>, canonical_id: &str) {
+fn invalidate_http_sessions(ctx: &RequestContext<'_>, canonical_id: &str) {
     let (Some(sessions), Some(jtis)) = (ctx.session_store, ctx.jti_revocation) else {
         return;
     };
@@ -1378,7 +1371,7 @@ fn invalidate_http_sessions(ctx: &AdminContext<'_>, canonical_id: &str) {
 }
 
 #[cfg(feature = "http-api")]
-async fn handle_password_change_mqtt(ctx: &AdminContext<'_>, payload: &Value) -> Response {
+async fn handle_password_change_mqtt(ctx: &RequestContext<'_>, payload: &Value) -> Response {
     use serde_json::json;
 
     let Some(canonical_id) = extract_sender(ctx.message) else {
@@ -1545,7 +1538,7 @@ async fn expire_open_challenges(db: &Database, target_hash: &str) {
 }
 
 #[cfg(feature = "http-api")]
-async fn handle_password_reset_start_mqtt(ctx: &AdminContext<'_>, payload: &Value) -> Response {
+async fn handle_password_reset_start_mqtt(ctx: &RequestContext<'_>, payload: &Value) -> Response {
     use serde_json::json;
 
     let Some(canonical_id) = extract_sender(ctx.message) else {
@@ -1909,7 +1902,7 @@ async fn store_reset_password(
 }
 
 #[cfg(feature = "http-api")]
-async fn handle_password_reset_submit_mqtt(ctx: &AdminContext<'_>, payload: &Value) -> Response {
+async fn handle_password_reset_submit_mqtt(ctx: &RequestContext<'_>, payload: &Value) -> Response {
     use serde_json::json;
 
     let Some(canonical_id) = extract_sender(ctx.message) else {

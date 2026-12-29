@@ -13,6 +13,7 @@ use super::node_controller::{
     NodeController, PendingFkDeleteWork, PendingFkWork, PendingUniqueWork,
 };
 use super::transport::ClusterTransport;
+use mqdb_core::protocol::{AdminOperation, parse_admin_topic, record_delete_id};
 use mqdb_core::types::OwnershipConfig;
 use mqdb_vault::VaultKeyStore;
 use std::sync::Arc;
@@ -61,6 +62,28 @@ impl DbPublishResult {
     }
 }
 
+fn parse_request(topic: &str, payload: &[u8]) -> Result<Option<ParsedDbTopic>, String> {
+    match parse_admin_topic(topic) {
+        Some(AdminOperation::RecordDelete { entity }) => record_delete_id(payload)
+            .map(|id| {
+                Some(ParsedDbTopic {
+                    partition: None,
+                    operation: DbTopicOperation::JsonDelete { entity, id },
+                })
+            })
+            .map_err(|error| error.to_string()),
+        _ => Ok(ParsedDbTopic::parse(topic)),
+    }
+}
+
+#[must_use]
+pub fn is_record_delete_topic(topic: &str) -> bool {
+    matches!(
+        parse_admin_topic(topic),
+        Some(AdminOperation::RecordDelete { .. })
+    )
+}
+
 pub enum FkCheckCompletion {
     Done(Option<DbPublishResponse>),
     NeedUniqueCheck(Box<PendingUniqueWork>),
@@ -102,41 +125,41 @@ impl DbRequestHandler {
         payload: &[u8],
         ctx: &MqttRequestContext<'_>,
     ) -> DbPublishResult {
-        let Some(parsed) = ParsedDbTopic::parse(topic) else {
-            return DbPublishResult::NoResponse;
-        };
-
-        let response_payload = match parsed.operation {
-            DbTopicOperation::QueryRequest { .. } | DbTopicOperation::QueryResponse { .. } => {
-                return DbPublishResult::NoResponse;
-            }
-            ref op if op.is_binary() => {
-                match self
-                    .handle_binary_operation(controller, &parsed, payload)
-                    .await
-                {
-                    Some(payload) => payload,
-                    None => return DbPublishResult::NoResponse,
+        let response_payload = match parse_request(topic, payload) {
+            Err(message) => Self::json_error(400, &message),
+            Ok(None) => return DbPublishResult::NoResponse,
+            Ok(Some(parsed)) => match parsed.operation {
+                DbTopicOperation::QueryRequest { .. } | DbTopicOperation::QueryResponse { .. } => {
+                    return DbPublishResult::NoResponse;
                 }
-            }
-            ref op => {
-                match self
-                    .handle_json_operation(controller, op, payload, ctx)
-                    .await
-                {
-                    json_ops::JsonOpResult::Response(payload) => payload,
-                    json_ops::JsonOpResult::NoResponse => return DbPublishResult::NoResponse,
-                    json_ops::JsonOpResult::PendingUniqueCheck(pending) => {
-                        return DbPublishResult::PendingUniqueCheck(pending);
-                    }
-                    json_ops::JsonOpResult::PendingFkCheck(pending) => {
-                        return DbPublishResult::PendingFkCheck(pending);
-                    }
-                    json_ops::JsonOpResult::PendingFkDelete(pending) => {
-                        return DbPublishResult::PendingFkDelete(pending);
+                ref op if op.is_binary() => {
+                    match self
+                        .handle_binary_operation(controller, &parsed, payload)
+                        .await
+                    {
+                        Some(payload) => payload,
+                        None => return DbPublishResult::NoResponse,
                     }
                 }
-            }
+                ref op => {
+                    match self
+                        .handle_json_operation(controller, op, payload, ctx)
+                        .await
+                    {
+                        json_ops::JsonOpResult::Response(payload) => payload,
+                        json_ops::JsonOpResult::NoResponse => return DbPublishResult::NoResponse,
+                        json_ops::JsonOpResult::PendingUniqueCheck(pending) => {
+                            return DbPublishResult::PendingUniqueCheck(pending);
+                        }
+                        json_ops::JsonOpResult::PendingFkCheck(pending) => {
+                            return DbPublishResult::PendingFkCheck(pending);
+                        }
+                        json_ops::JsonOpResult::PendingFkDelete(pending) => {
+                            return DbPublishResult::PendingFkDelete(pending);
+                        }
+                    }
+                }
+            },
         };
 
         let Some(resp_topic) = ctx.response_topic else {

@@ -3426,3 +3426,56 @@ async fn constraint_add_refuses_a_constraint_too_large_to_store() {
     assert!(result.is_err());
     assert!(ctrl.constraint_list("users").is_empty());
 }
+
+#[tokio::test]
+async fn change_events_are_routed_only_for_ids_that_are_valid_topic_levels() {
+    use crate::cluster::db_handler::{DbRequestHandler, MqttRequestContext};
+
+    let node1 = NodeId::validated(1).unwrap();
+    let mut ctrl = create_test_controller(node1, MockTransport::new(node1));
+    make_all_primary(&mut ctrl, node1);
+    let ids = ["", "a/b", "a+b", "a#b", "a\0b", "events", "after"];
+    for id in ids {
+        ctrl.db_create("items", id, br#"{"v":1}"#, 1000)
+            .await
+            .unwrap();
+    }
+    let before = routed_change_events(&ctrl).len();
+
+    for id in ids {
+        let payload = serde_json::to_vec(&serde_json::json!({"id": id})).unwrap();
+        let reply = DbRequestHandler::new(node1)
+            .handle_publish(
+                &mut ctrl,
+                "$DB/_admin/record/items/delete",
+                &payload,
+                &MqttRequestContext {
+                    response_topic: Some("resp/t"),
+                    correlation_data: None,
+                    sender: Some("root"),
+                    client_id: Some("root-client"),
+                },
+            )
+            .await;
+        let crate::cluster::db_handler::DbPublishResult::Response(reply) = reply else {
+            panic!("{id:?}: the delete got no direct reply");
+        };
+        let reply: serde_json::Value = serde_json::from_slice(&reply.payload).unwrap();
+        assert_eq!(reply["status"], "ok", "{id:?}: {reply}");
+        assert!(ctrl.db_get("items", id).is_none(), "{id:?}");
+    }
+
+    let routed = routed_change_events(&ctrl).split_off(before);
+    for event in &routed {
+        assert!(
+            !event.topic.contains(['+', '#', '\0']),
+            "routed on {:?}",
+            event.topic
+        );
+    }
+    let deleted: Vec<&str> = routed
+        .iter()
+        .filter_map(|event| event.event["id"].as_str())
+        .collect();
+    assert_eq!(deleted, ["", "a/b", "events", "after"]);
+}
