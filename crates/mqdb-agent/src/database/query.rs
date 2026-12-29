@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use super::Database;
-use super::crud::VisibleChildren;
+use super::crud::{ReadAccess, VisibleChildren};
 use mqdb_core::entity::Entity;
 use mqdb_core::error::{Error, Result};
 use mqdb_core::index::IndexManager;
@@ -205,6 +205,7 @@ impl Database {
                 projection,
             },
             RowScope::All,
+            None,
         )
         .await
     }
@@ -215,6 +216,7 @@ impl Database {
         &self,
         query: ListQuery,
         mut scope: RowScope<'_>,
+        access: Option<&ReadAccess<'_>>,
     ) -> Result<Vec<Value>> {
         let ListQuery {
             entity: entity_name,
@@ -252,7 +254,7 @@ impl Database {
 
         if !includes.is_empty() {
             for entity in &mut paginated {
-                self.load_includes(entity, &entity_name, &includes, 0)
+                self.load_includes(entity, &entity_name, &includes, access)
                     .await?;
             }
         }
@@ -667,39 +669,31 @@ impl Database {
         entity: &'a mut Value,
         entity_name: &'a str,
         includes: &'a [String],
-        depth: usize,
+        access: Option<&'a ReadAccess<'a>>,
     ) -> Pin<Box<dyn Future<Output = Result<()>> + 'a + Send>> {
         Box::pin(async move {
-            const MAX_DEPTH: usize = 3;
-
-            if depth >= MAX_DEPTH {
-                return Ok(());
-            }
-
             let registry = self.relationship_registry.read().await;
 
             for include_field in includes {
                 if let Some(rel) = registry.get(entity_name, include_field)
-                    && let Some(id_value) = entity.get(&rel.field_suffix)
-                    && let Some(id_str) = id_value.as_str()
+                    && let Some(related_id) = entity.get(&rel.field_suffix).and_then(Value::as_str)
                 {
+                    let related_id = related_id.to_string();
                     match self
-                        .read(rel.target_entity.clone(), id_str.to_string(), vec![], None)
-                        .await
+                        .readable_record(&rel.target_entity, &related_id, access)
+                        .await?
                     {
-                        Ok(related_entity) => {
+                        Some(related_entity) => {
                             if let Value::Object(obj) = entity {
                                 obj.insert(rel.field.clone(), related_entity);
                             }
                         }
-                        Err(Error::NotFound { .. }) => {
-                            tracing::warn!(
-                                "related entity not found: {}/{}",
-                                rel.target_entity,
-                                id_str
+                        None => {
+                            tracing::debug!(
+                                "related entity not included: {}/{related_id}",
+                                rel.target_entity
                             );
                         }
-                        Err(e) => return Err(e),
                     }
                 }
             }
