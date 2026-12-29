@@ -365,15 +365,24 @@ impl ClusteredAgent {
     }
 
     async fn handle_schema_set(&self, entity: &str, payload: &[u8]) -> Response {
-        let schema = match serde_json::from_slice(payload)
+        let fields = if payload.is_empty() {
+            Ok(Value::Null)
+        } else {
+            serde_json::from_slice(payload)
+        };
+        let schema = match fields
             .and_then(|fields| mqdb_core::schema::Schema::from_field_map(entity, fields))
         {
             Ok(schema) => schema,
-            Err(e) => return Response::error(ErrorCode::BadRequest, e.to_string()),
+            Err(parse_error) => {
+                return Response::error(ErrorCode::BadRequest, parse_error.to_string());
+            }
         };
         let schema_bytes = match serde_json::to_vec(&schema) {
             Ok(bytes) => bytes,
-            Err(e) => return Response::error(ErrorCode::Internal, e.to_string()),
+            Err(encode_error) => {
+                return Response::error(ErrorCode::Internal, encode_error.to_string());
+            }
         };
         let mut ctrl = self.controller.write().await;
 
@@ -390,10 +399,10 @@ impl ClusteredAgent {
         };
         match stored {
             Ok(_) => Response::ok(json!({"message": message})),
-            Err(e @ crate::cluster::db::SchemaStoreError::TooLarge) => {
-                Response::error(ErrorCode::PayloadTooLarge, e.to_string())
+            Err(too_large @ crate::cluster::db::SchemaStoreError::TooLarge) => {
+                Response::error(ErrorCode::PayloadTooLarge, too_large.to_string())
             }
-            Err(e) => Response::error(ErrorCode::Internal, e.to_string()),
+            Err(store_error) => Response::error(ErrorCode::Internal, store_error.to_string()),
         }
     }
 
@@ -424,7 +433,7 @@ impl ClusteredAgent {
         Some(
             cluster_schema
                 .parsed()
-                .map_err(|e| Response::error(ErrorCode::Internal, e.to_string())),
+                .map_err(|unreadable| Response::error(ErrorCode::Internal, unreadable.to_string())),
         )
     }
 
@@ -1659,8 +1668,12 @@ mod tests {
             .await;
 
         let stored = harness.agent.controller.read().await.schema_get("docs");
-        let schema: mqdb_core::schema::Schema =
-            serde_json::from_slice(&stored.map(|s| s.data).unwrap_or_default()).unwrap();
+        let schema: mqdb_core::schema::Schema = serde_json::from_slice(
+            &stored
+                .map(|cluster_schema| cluster_schema.data)
+                .unwrap_or_default(),
+        )
+        .unwrap();
         let expected = mqdb_core::schema::Schema::new("docs").add_field(
             mqdb_core::schema::FieldDefinition::new("title", mqdb_core::schema::FieldType::Number),
         );
@@ -1697,6 +1710,8 @@ mod tests {
                 .await;
             assert_refused(&reply, message);
         }
+        let empty = harness.agent.handle_schema_set("docs", b"").await;
+        assert_refused(&empty, "invalid type: null, expected a map");
         assert!(
             harness
                 .agent

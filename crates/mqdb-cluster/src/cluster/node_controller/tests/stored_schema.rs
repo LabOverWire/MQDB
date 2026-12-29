@@ -119,7 +119,13 @@ fn code_and_message(reply: &Value) -> (Value, Value) {
 
 fn planned_refusal(ctrl: &NodeController<MockTransport>, lookup: FkReverseLookupResult) -> Value {
     let origin = crate::cluster::node_controller::db_ops::EventOrigin::new(None, None);
-    match ctrl.plan_fk_delete("users", "u1", &[lookup], origin) {
+    match ctrl.plan_fk_delete(
+        "users",
+        "u1",
+        &[lookup],
+        origin,
+        crate::cluster::node_controller::db_ops::DeleteRequester::Client,
+    ) {
         Ok(_) => json!("planned"),
         Err(payload) => serde_json::from_slice(&payload).unwrap(),
     }
@@ -213,5 +219,140 @@ async fn deleting_a_referenced_parent_answers_500_when_the_child_schema_is_unrea
         ),
         ((json!(500), json!(UNREADABLE)), true),
         "{delete}"
+    );
+}
+
+async fn docs_primary_with_unreadable_note_schema() -> NodeController<MockTransport> {
+    let mut ctrl = create_test_controller(node(1), MockTransport::new(node(1)));
+    make_all_primary(&mut ctrl, node(1));
+    ctrl.constraint_add(
+        &crate::cluster::db::ClusterConstraint::foreign_key(
+            "notes",
+            "notes_doc_fk",
+            "doc_id",
+            "docs",
+            "id",
+            OnDeleteAction::SetNull,
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    let doc = serde_json::to_vec(&json!({"title": "a"})).unwrap();
+    ctrl.db_create("docs", "d1", &doc, 1000).await.unwrap();
+    let note = serde_json::to_vec(&json!({"title": "n", "doc_id": "d1"})).unwrap();
+    ctrl.db_create("notes", "n1", &note, 1000).await.unwrap();
+    ctrl.schema_register("notes", br#"{"title":"string"}"#)
+        .await
+        .unwrap();
+    ctrl
+}
+
+async fn remote_cascade_delete(receiver: &mut NodeController<MockTransport>) -> (bool, Value) {
+    let partition = crate::cluster::db::data_partition("docs", "d1");
+    let mut origin = create_test_controller(node(2), MockTransport::new(node(2)));
+    let mut map = PartitionMap::default();
+    map.set(
+        partition,
+        crate::cluster::PartitionAssignment::new(node(1), vec![], Epoch::new(1)),
+    );
+    origin.update_partition_map(map);
+    let acked = origin
+        .send_cascade_request(
+            partition,
+            crate::cluster::protocol::JsonDbOp::Delete,
+            "docs",
+            "d1",
+            &[],
+            crate::cluster::node_controller::db_ops::EventOrigin::new(None, None),
+        )
+        .await
+        .unwrap();
+    let request = origin
+        .transport()
+        .sent_messages()
+        .into_iter()
+        .find_map(|(_, message)| match message {
+            ClusterMessage::JsonDbRequest { request, .. } => Some(request),
+            _ => None,
+        })
+        .unwrap();
+    let already_sent = receiver.transport().sent_messages().len();
+    receiver
+        .handle_json_db_request(node(2), partition, &request)
+        .await;
+    let reply = receiver
+        .transport()
+        .sent_messages()
+        .into_iter()
+        .skip(already_sent)
+        .find_map(|(to, message)| match message {
+            ClusterMessage::JsonDbResponse(response) if to == node(2) => Some(response),
+            _ => None,
+        })
+        .unwrap();
+    origin.handle_json_db_response(&reply).await;
+    let answer: Value = serde_json::from_slice(&reply.payload).unwrap();
+    (acked.await.unwrap(), answer["code"].clone())
+}
+
+fn note_doc_id(ctrl: &NodeController<MockTransport>) -> Value {
+    let record = ctrl.db_get("notes", "n1").unwrap();
+    serde_json::from_slice::<Value>(&record.data).unwrap()["doc_id"].clone()
+}
+
+#[tokio::test]
+async fn a_remote_cascade_delete_over_an_unreadable_schema_stays_pending_until_the_schema_is_set() {
+    let mut receiver = docs_primary_with_unreadable_note_schema().await;
+
+    let refused = remote_cascade_delete(&mut receiver).await;
+    let held = (
+        receiver.db_get("docs", "d1").is_some(),
+        note_doc_id(&receiver),
+    );
+    receiver
+        .schema_update("notes", br#"{"title":{"type":"string"}}"#)
+        .await
+        .unwrap();
+    let retried = remote_cascade_delete(&mut receiver).await;
+
+    assert_eq!(
+        (
+            refused,
+            held,
+            retried.0,
+            receiver.db_get("docs", "d1").is_some(),
+            note_doc_id(&receiver),
+        ),
+        (
+            (false, json!(503)),
+            (true, json!("d1")),
+            true,
+            false,
+            Value::Null,
+        )
+    );
+}
+
+#[tokio::test]
+async fn a_client_delete_over_an_unreadable_schema_still_answers_500() {
+    let mut receiver = docs_primary_with_unreadable_note_schema().await;
+
+    let delete = reply(&mut receiver, "$DB/docs/d1/delete", &json!({})).await;
+
+    assert_eq!(
+        (
+            code_and_message(&delete),
+            receiver.db_get("docs", "d1").is_some()
+        ),
+        (
+            (
+                json!(500),
+                json!(
+                    "stored schema for 'notes' cannot be read (invalid type: string \"string\", expected struct FieldDefinition); set the schema again"
+                )
+            ),
+            true
+        )
     );
 }

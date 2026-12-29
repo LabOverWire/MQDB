@@ -116,7 +116,7 @@ pub(crate) fn validate_projection_against_schema(
 ) -> Option<(u16, String)> {
     let schema = match cluster_schema.parsed() {
         Ok(schema) => schema,
-        Err(e) => return Some((UnreadableSchema::CODE, e.to_string())),
+        Err(unreadable) => return Some((UnreadableSchema::CODE, unreadable.to_string())),
     };
     let entity = &schema.entity;
     fields

@@ -114,11 +114,28 @@ pub(crate) enum FkPlanRefusal {
     Unreadable(super::db::UnreadableSchema),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DeleteRequester {
+    Client,
+    Cascade,
+}
+
+impl DeleteRequester {
+    pub(crate) fn of_response_topic(response_topic: &str) -> Self {
+        if response_topic.starts_with("_mqdb/cascade_ack/") {
+            Self::Cascade
+        } else {
+            Self::Client
+        }
+    }
+}
+
 impl FkPlanRefusal {
-    fn code(&self) -> u16 {
-        match self {
-            Self::TypedSetNull(_) => 409,
-            Self::Unreadable(_) => super::db::UnreadableSchema::CODE,
+    fn code(&self, requester: DeleteRequester) -> u16 {
+        match (self, requester) {
+            (Self::TypedSetNull(_), _) => 409,
+            (Self::Unreadable(_), DeleteRequester::Cascade) => 503,
+            (Self::Unreadable(_), DeleteRequester::Client) => super::db::UnreadableSchema::CODE,
         }
     }
 }
@@ -1219,7 +1236,8 @@ impl<T: ClusterTransport> NodeController<T> {
             Err(msg) => return (Self::json_error(409, &msg), None),
         };
         let origin = EventOrigin::of(request);
-        let plan = match self.plan_fk_delete(entity, id, &all_results, origin) {
+        let requester = DeleteRequester::of_response_topic(&request.response_topic);
+        let plan = match self.plan_fk_delete(entity, id, &all_results, origin, requester) {
             Ok(plan) => plan,
             Err(payload) => return (payload, None),
         };
@@ -1316,12 +1334,13 @@ impl<T: ClusterTransport> NodeController<T> {
         id: &str,
         results: &[super::fk::FkReverseLookupResult],
         origin: EventOrigin<'_>,
+        requester: DeleteRequester,
     ) -> Result<FkDeletePlan, Vec<u8>> {
         self.require_primary_role(entity, id)
             .map_err(json_write_failure)?;
         let effects = self
             .prepare_fk_side_effects(results)
-            .map_err(|refusal| Self::json_error(refusal.code(), &refusal.to_string()))?;
+            .map_err(|refusal| Self::json_error(refusal.code(requester), &refusal.to_string()))?;
         let remote_ops: Vec<CascadeRemoteOp> = effects
             .iter()
             .filter_map(|effect| match effect {
@@ -2443,7 +2462,8 @@ impl<T: ClusterTransport> NodeController<T> {
         };
         let origin = EventOrigin::new(sender.as_deref(), client_id.as_deref());
 
-        let plan = match self.plan_fk_delete(&entity, &id, &side_effects, origin) {
+        let requester = DeleteRequester::of_response_topic(&response_topic);
+        let plan = match self.plan_fk_delete(&entity, &id, &side_effects, origin, requester) {
             Ok(plan) => plan,
             Err(payload) => {
                 self.send_json_db_reply(

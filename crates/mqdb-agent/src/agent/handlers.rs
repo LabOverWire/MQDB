@@ -575,7 +575,9 @@ async fn handle_schema_set(db: &Database, entity: String, payload: Value) -> Res
     use serde_json::json;
     let schema = match mqdb_core::schema::Schema::from_field_map(entity, payload) {
         Ok(schema) => schema,
-        Err(e) => return Response::error(mqdb_core::ErrorCode::BadRequest, e.to_string()),
+        Err(parse_error) => {
+            return Response::error(mqdb_core::ErrorCode::BadRequest, parse_error.to_string());
+        }
     };
     match db.add_schema(schema).await {
         Ok(()) => Response::ok(json!({"message": "schema set"})),
@@ -2505,6 +2507,10 @@ mod admin_store_failure {
                 "unknown variant `text`, expected one of `String`, `string`, `Number`, `number`, `Boolean`, `boolean`, `Array`, `array`, `Object`, `object`, `Null`, `null`",
             ),
             (json!([1]), "invalid type: sequence, expected a map"),
+            (
+                serde_json::Value::Null,
+                "invalid type: null, expected a map",
+            ),
         ];
         let mut refusals = Vec::new();
         for (payload, _) in &cases {

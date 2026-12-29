@@ -94,9 +94,9 @@ impl ClusterSchema {
                 ..schema
             })
             .or_else(|_| from_field_map())
-            .map_err(|e| UnreadableSchema {
+            .map_err(|parse_error| UnreadableSchema {
                 entity: entity.to_string(),
-                reason: e.to_string(),
+                reason: parse_error.to_string(),
             })
     }
 }

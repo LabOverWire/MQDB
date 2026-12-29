@@ -6,7 +6,9 @@ use super::super::db::{self, UnreadableSchema, data_partition};
 use super::super::db_topic::DbTopicOperation;
 #[cfg(feature = "http-api")]
 use super::super::node_controller::ShareResolveContinuation;
-use super::super::node_controller::db_ops::{EventOrigin, FkDeletePlan, ForwardedJsonRequest};
+use super::super::node_controller::db_ops::{
+    DeleteRequester, EventOrigin, FkDeletePlan, ForwardedJsonRequest,
+};
 use super::super::node_controller::{
     FkCheckContinuation, FkDeleteContinuation, NodeController, PendingFkDeleteWork, PendingFkWork,
     PendingUniqueWork, PendingUpdate, RemoteReserveResult, UniqueCheckContinuation,
@@ -68,7 +70,12 @@ impl DbRequestHandler {
     ) -> Option<Vec<u8>> {
         let schema = match controller.stores().schema_get(entity)?.parsed() {
             Ok(schema) => schema,
-            Err(e) => return Some(Self::json_error(UnreadableSchema::CODE, &e.to_string())),
+            Err(unreadable) => {
+                return Some(Self::json_error(
+                    UnreadableSchema::CODE,
+                    &unreadable.to_string(),
+                ));
+            }
         };
         if let Err(e) = schema.validate(data) {
             return Some(Self::json_error(400, &e.to_string()));
@@ -83,7 +90,12 @@ impl DbRequestHandler {
     ) -> Option<Vec<u8>> {
         let schema = match controller.stores().schema_get(entity)?.parsed() {
             Ok(schema) => schema,
-            Err(e) => return Some(Self::json_error(UnreadableSchema::CODE, &e.to_string())),
+            Err(unreadable) => {
+                return Some(Self::json_error(
+                    UnreadableSchema::CODE,
+                    &unreadable.to_string(),
+                ));
+            }
         };
         for filter in filters {
             if filter.field != "id" && !schema.fields.contains_key(&filter.field) {
@@ -1276,6 +1288,7 @@ impl DbRequestHandler {
             id,
             &all_results,
             EventOrigin::new(sender, client_id),
+            DeleteRequester::Client,
         ) {
             Ok(plan) => plan,
             Err(payload) => return JsonOpResult::Response(payload),
@@ -1741,6 +1754,7 @@ impl DbRequestHandler {
                     &id,
                     &side_effects,
                     EventOrigin::new(sender.as_deref(), client_id.as_deref()),
+                    DeleteRequester::Client,
                 ) {
                     Ok(plan) => plan,
                     Err(payload) => {
