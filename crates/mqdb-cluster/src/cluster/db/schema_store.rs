@@ -43,19 +43,25 @@ impl From<u8> for SchemaState {
 }
 
 impl ClusterSchema {
-    #[allow(clippy::cast_possible_truncation)]
-    #[must_use]
-    pub fn create(entity: &str, schema_version: u64, state: SchemaState, data: &[u8]) -> Self {
-        let entity_bytes = entity.as_bytes().to_vec();
-        Self {
+    /// # Errors
+    /// Returns `TooLarge` if the entity name does not fit in a `u16` length or
+    /// the schema data does not fit in a `u32` length.
+    pub fn create(
+        entity: &str,
+        schema_version: u64,
+        state: SchemaState,
+        data: &[u8],
+    ) -> Result<Self, SchemaStoreError> {
+        let too_large = |_| SchemaStoreError::TooLarge;
+        Ok(Self {
             version: 1,
-            entity_len: entity_bytes.len() as u16,
-            entity: entity_bytes,
+            entity_len: u16::try_from(entity.len()).map_err(too_large)?,
+            entity: entity.as_bytes().to_vec(),
             schema_version,
             state: state as u8,
-            data_len: data.len() as u32,
+            data_len: u32::try_from(data.len()).map_err(too_large)?,
             data: data.to_vec(),
-        }
+        })
     }
 
     #[must_use]
@@ -101,6 +107,7 @@ pub enum SchemaStoreError {
     SerializationError,
     InvalidState,
     StoreFailed,
+    TooLarge,
 }
 
 impl std::fmt::Display for SchemaStoreError {
@@ -111,6 +118,7 @@ impl std::fmt::Display for SchemaStoreError {
             Self::SerializationError => write!(f, "serialization error"),
             Self::InvalidState => write!(f, "invalid schema state"),
             Self::StoreFailed => write!(f, "the schema could not be stored"),
+            Self::TooLarge => write!(f, "the schema or its entity name is too large to store"),
         }
     }
 }
@@ -150,12 +158,7 @@ impl SchemaStore {
         if self.schemas.read().unwrap().contains_key(entity) {
             return Err(SchemaStoreError::AlreadyExists);
         }
-        Ok(ClusterSchema::create(
-            entity,
-            1,
-            SchemaState::Active,
-            schema_data,
-        ))
+        ClusterSchema::create(entity, 1, SchemaState::Active, schema_data)
     }
 
     /// # Panics
@@ -177,12 +180,12 @@ impl SchemaStore {
     ) -> Result<ClusterSchema, SchemaStoreError> {
         let schemas = self.schemas.read().unwrap();
         let existing = schemas.get(entity).ok_or(SchemaStoreError::NotFound)?;
-        Ok(ClusterSchema::create(
+        ClusterSchema::create(
             entity,
             existing.schema_version + 1,
             SchemaState::Active,
             schema_data,
-        ))
+        )
     }
 
     /// # Panics
@@ -193,13 +196,10 @@ impl SchemaStore {
     pub fn drop_schema(&self, entity: &str) -> Result<ClusterSchema, SchemaStoreError> {
         let mut schemas = self.schemas.write().unwrap();
         let existing = schemas.get(entity).ok_or(SchemaStoreError::NotFound)?;
-
-        let schema = ClusterSchema::create(
-            entity,
-            existing.schema_version,
-            SchemaState::Dropped,
-            &existing.data,
-        );
+        let schema = ClusterSchema {
+            state: SchemaState::Dropped as u8,
+            ..existing.clone()
+        };
         schemas.insert(entity.to_string(), schema.clone());
         Ok(schema)
     }
@@ -271,8 +271,13 @@ impl SchemaStore {
 
     /// # Panics
     /// Panics if the internal lock is poisoned.
-    #[must_use]
-    pub fn export_for_partition(&self, partition: PartitionId) -> Vec<u8> {
+    ///
+    /// # Errors
+    /// Returns `TooLarge` if a length does not fit its field in the export.
+    pub fn export_for_partition(
+        &self,
+        partition: PartitionId,
+    ) -> Result<Vec<u8>, SchemaStoreError> {
         let schemas = self.schemas.read().unwrap();
         let iter = schemas.iter().filter(|(_, s)| s.partition() == partition);
         Self::serialize_entries(iter)
@@ -287,32 +292,42 @@ impl SchemaStore {
     ///
     /// # Panics
     /// Panics if the internal lock is poisoned.
-    #[must_use]
-    pub fn export_all(&self) -> Vec<u8> {
+    ///
+    /// # Errors
+    /// Returns `TooLarge` if a length does not fit its field in the export.
+    pub fn export_all(&self) -> Result<Vec<u8>, SchemaStoreError> {
         let schemas = self.schemas.read().unwrap();
         Self::serialize_entries(schemas.iter())
     }
 
-    #[allow(clippy::cast_possible_truncation)]
-    fn serialize_entries<'a, I>(iter: I) -> Vec<u8>
+    fn serialize_entries<'a, I>(iter: I) -> Result<Vec<u8>, SchemaStoreError>
     where
         I: Iterator<Item = (&'a String, &'a ClusterSchema)>,
     {
+        let too_large = |_| SchemaStoreError::TooLarge;
         let entries: Vec<_> = iter.collect();
         let mut buf = Vec::new();
-        buf.extend_from_slice(&(entries.len() as u32).to_be_bytes());
+        buf.extend_from_slice(
+            &u32::try_from(entries.len())
+                .map_err(too_large)?
+                .to_be_bytes(),
+        );
 
         for (key, schema) in entries {
             let key_bytes = key.as_bytes();
-            buf.extend_from_slice(&(key_bytes.len() as u16).to_be_bytes());
+            buf.extend_from_slice(
+                &u16::try_from(key_bytes.len())
+                    .map_err(too_large)?
+                    .to_be_bytes(),
+            );
             buf.extend_from_slice(key_bytes);
 
             let data = Self::serialize(schema);
-            buf.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            buf.extend_from_slice(&u32::try_from(data.len()).map_err(too_large)?.to_be_bytes());
             buf.extend_from_slice(&data);
         }
 
-        buf
+        Ok(buf)
     }
 
     /// # Panics
@@ -416,7 +431,8 @@ mod tests {
 
     #[test]
     fn cluster_schema_bebytes_roundtrip() {
-        let schema = ClusterSchema::create("users", 1, SchemaState::Active, b"{\"fields\":[]}");
+        let schema =
+            ClusterSchema::create("users", 1, SchemaState::Active, b"{\"fields\":[]}").unwrap();
         let bytes = SchemaStore::serialize(&schema);
         let parsed = SchemaStore::deserialize(&bytes).unwrap();
 
@@ -487,7 +503,7 @@ mod tests {
     #[test]
     fn apply_replicated_insert() {
         let store = SchemaStore::new(node(1));
-        let schema = ClusterSchema::create("orders", 1, SchemaState::Active, b"{}");
+        let schema = ClusterSchema::create("orders", 1, SchemaState::Active, b"{}").unwrap();
         let data = SchemaStore::serialize(&schema);
 
         store
@@ -518,7 +534,7 @@ mod tests {
             "test prerequisite: schemas must span more than one partition"
         );
 
-        let payload = src.export_for_partition(target_partition);
+        let payload = src.export_for_partition(target_partition).unwrap();
         assert!(!payload.is_empty());
 
         let imported = dst.import_schemas(&payload).unwrap();
@@ -555,7 +571,7 @@ mod tests {
             "test prerequisite: schemas must span more than one partition"
         );
 
-        let payload = src.export_all();
+        let payload = src.export_all().unwrap();
         let imported = dst.import_schemas(&payload).unwrap();
         assert_eq!(imported, entities.len());
 

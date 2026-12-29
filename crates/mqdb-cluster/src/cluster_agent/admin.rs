@@ -377,16 +377,23 @@ impl ClusteredAgent {
         };
         let mut ctrl = self.controller.write().await;
 
-        if ctrl.schema_get(entity).is_some() {
-            match ctrl.schema_update(entity, &schema_bytes).await {
-                Ok(_) => Response::ok(json!({"message": "schema updated"})),
-                Err(e) => Response::error(ErrorCode::Internal, e.to_string()),
-            }
+        let (stored, message) = if ctrl.schema_get(entity).is_some() {
+            (
+                ctrl.schema_update(entity, &schema_bytes).await,
+                "schema updated",
+            )
         } else {
-            match ctrl.schema_register(entity, &schema_bytes).await {
-                Ok(_) => Response::ok(json!({"message": "schema set"})),
-                Err(e) => Response::error(ErrorCode::Internal, e.to_string()),
+            (
+                ctrl.schema_register(entity, &schema_bytes).await,
+                "schema set",
+            )
+        };
+        match stored {
+            Ok(_) => Response::ok(json!({"message": message})),
+            Err(e @ crate::cluster::db::SchemaStoreError::TooLarge) => {
+                Response::error(ErrorCode::PayloadTooLarge, e.to_string())
             }
+            Err(e) => Response::error(ErrorCode::Internal, e.to_string()),
         }
     }
 
@@ -1691,6 +1698,36 @@ mod tests {
                 .read()
                 .await
                 .schema_get("docs")
+                .is_none()
+        );
+        harness.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_schema_whose_entity_name_cannot_be_stored_is_refused_with_413() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let harness = ConstraintHarness::start(data_dir.path());
+        let entity = "e".repeat(usize::from(u16::MAX) + 1);
+        let reply = harness
+            .agent
+            .handle_schema_set(&entity, br#"{"title":{"type":"string"}}"#)
+            .await;
+        match reply {
+            mqdb_core::transport::Response::Error { code, message } => assert_eq!(
+                (code, message.as_str()),
+                (413, "the schema or its entity name is too large to store")
+            ),
+            mqdb_core::transport::Response::Ok { data } => {
+                panic!("expected a 413 refusal, got ok: {data}")
+            }
+        }
+        assert!(
+            harness
+                .agent
+                .controller
+                .read()
+                .await
+                .schema_get(&entity)
                 .is_none()
         );
         harness.stop().await;

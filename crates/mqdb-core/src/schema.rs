@@ -202,7 +202,7 @@ pub struct SchemaRegistry {
 }
 
 impl SchemaRegistry {
-    #[allow(clippy::must_use_candidate)]
+    #[must_use]
     pub fn new() -> Self {
         Self {
             schemas: HashMap::new(),
