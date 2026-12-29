@@ -49,13 +49,15 @@ fn written_by_normal_paths(backend: &Arc<dyn StorageBackend>) -> StoreManager {
     );
     persist(
         &store,
-        store.add_subscription_replicated(CLIENT, EXACT_TOPIC, 1).1,
+        store
+            .add_subscription_replicated(CLIENT, EXACT_TOPIC, 1)
+            .unwrap(),
     );
     persist(
         &store,
         store
             .add_subscription_replicated(CLIENT, WILDCARD_TOPIC, 1)
-            .1,
+            .unwrap(),
     );
     store
         .subscribe_wildcard_replicated(
