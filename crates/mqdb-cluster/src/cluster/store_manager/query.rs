@@ -5,7 +5,7 @@ use bebytes::BeBytes;
 
 use super::{StoreApplyError, StoreManager};
 use crate::cluster::db::DbDataStore;
-use crate::cluster::{TopicIndex, entity};
+use crate::cluster::{MqttSubscriptionSnapshot, TopicIndex, entity};
 
 pub type QueryPage = (Vec<u8>, bool, Option<Vec<u8>>);
 
@@ -22,17 +22,26 @@ impl StoreManager {
         match entity {
             entity::SESSIONS => {
                 let (sessions, has_more, next_cursor) = self.sessions.query(filter, limit, cursor);
-                let data = sessions.into_iter().flat_map(|s| s.to_be_bytes()).collect();
+                let data = sessions
+                    .into_iter()
+                    .flat_map(|session| session.to_be_bytes())
+                    .collect();
                 Ok((data, has_more, next_cursor))
             }
             entity::RETAINED => {
                 let (messages, has_more, next_cursor) = self.retained.query(filter, limit, cursor);
-                let data = messages.into_iter().flat_map(|m| m.to_be_bytes()).collect();
+                let data = messages
+                    .into_iter()
+                    .flat_map(|message| message.to_be_bytes())
+                    .collect();
                 Ok((data, has_more, next_cursor))
             }
             entity::SUBSCRIPTIONS => {
-                let (subs, has_more, next_cursor) = self.subscriptions.query(filter, limit, cursor);
-                let data = subs.into_iter().flat_map(|s| s.to_be_bytes()).collect();
+                let (subs, has_more, next_cursor) = self.subscriptions.query(limit, cursor);
+                let data = subs
+                    .iter()
+                    .flat_map(MqttSubscriptionSnapshot::encode)
+                    .collect();
                 Ok((data, has_more, next_cursor))
             }
             entity::TOPIC_INDEX => {
@@ -46,17 +55,26 @@ impl StoreManager {
             }
             entity::WILDCARDS => {
                 let (entries, has_more, next_cursor) = self.wildcards.query(limit, cursor);
-                let data = entries.into_iter().flat_map(|e| e.to_be_bytes()).collect();
+                let data = entries
+                    .into_iter()
+                    .flat_map(|entry| entry.to_be_bytes())
+                    .collect();
                 Ok((data, has_more, next_cursor))
             }
             entity::INFLIGHT => {
                 let (messages, has_more, next_cursor) = self.inflight.query(filter, limit, cursor);
-                let data = messages.into_iter().flat_map(|m| m.to_be_bytes()).collect();
+                let data = messages
+                    .into_iter()
+                    .flat_map(|message| message.to_be_bytes())
+                    .collect();
                 Ok((data, has_more, next_cursor))
             }
             entity::OFFSETS => {
                 let (offsets, has_more, next_cursor) = self.offsets.query(limit, cursor);
-                let data = offsets.into_iter().flat_map(|o| o.to_be_bytes()).collect();
+                let data = offsets
+                    .into_iter()
+                    .flat_map(|offset| offset.to_be_bytes())
+                    .collect();
                 Ok((data, has_more, next_cursor))
             }
             entity::DB_DATA => {
@@ -65,7 +83,7 @@ impl StoreManager {
                     self.db_data.query(entity_type, filter, limit, cursor);
                 let data = entities
                     .into_iter()
-                    .flat_map(|e| DbDataStore::serialize(&e))
+                    .flat_map(|record| DbDataStore::serialize(&record))
                     .collect();
                 Ok((data, has_more, next_cursor))
             }
@@ -75,7 +93,7 @@ impl StoreManager {
                     self.db_data.query(entity_type, filter, limit, cursor);
                 let data = entities
                     .into_iter()
-                    .flat_map(|e| DbDataStore::serialize(&e))
+                    .flat_map(|record| DbDataStore::serialize(&record))
                     .collect();
                 Ok((data, has_more, next_cursor))
             }
@@ -84,18 +102,23 @@ impl StoreManager {
     }
 
     fn extract_db_entity_type(filter: Option<&str>) -> Option<&str> {
-        filter.and_then(|f| {
-            f.strip_prefix("entity_type=")
-                .map(|v| v.trim().trim_matches('"').trim_matches('\''))
+        filter.and_then(|filter_text| {
+            filter_text
+                .strip_prefix("entity_type=")
+                .map(|value| value.trim().trim_matches('"').trim_matches('\''))
         })
     }
 
     #[must_use]
     pub fn get_entity(&self, entity: &str, id: &str) -> Option<Vec<u8>> {
         match entity {
-            entity::SESSIONS => self.sessions.get(id).map(|s| s.to_be_bytes()),
-            entity::RETAINED => self.retained.get(id).map(|m| m.to_be_bytes()),
-            entity::SUBSCRIPTIONS => self.subscriptions.get_snapshot(id).map(|s| s.to_be_bytes()),
+            entity::SESSIONS => self.sessions.get(id).map(|session| session.to_be_bytes()),
+            entity::RETAINED => self.retained.get(id).map(|message| message.to_be_bytes()),
+            entity::SUBSCRIPTIONS => self
+                .subscriptions
+                .get_snapshot(id)
+                .as_ref()
+                .map(MqttSubscriptionSnapshot::encode),
             entity::TOPIC_INDEX => self
                 .topics
                 .get_entry(id)
@@ -106,7 +129,7 @@ impl StoreManager {
                 if parts.len() == 2 {
                     self.db_data
                         .get(parts[0], parts[1])
-                        .map(|e| DbDataStore::serialize(&e))
+                        .map(|record| DbDataStore::serialize(&record))
                 } else {
                     None
                 }
