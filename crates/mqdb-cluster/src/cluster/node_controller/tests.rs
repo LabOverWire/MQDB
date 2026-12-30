@@ -134,9 +134,10 @@ impl ClusterTransport for MockTransport {
         }
         let mut encoded = Vec::new();
         message.encode_payload(&mut encoded);
-        if encoded.len() > crate::cluster::quic_transport::MAX_MESSAGE_SIZE {
+        let frame_size = crate::cluster::quic_transport::MESSAGE_HEADER_SIZE + encoded.len();
+        if frame_size > crate::cluster::quic_transport::MAX_MESSAGE_SIZE {
             return Err(super::super::transport::TransportError::MessageTooLarge {
-                size: encoded.len(),
+                size: frame_size,
                 max: crate::cluster::quic_transport::MAX_MESSAGE_SIZE,
             });
         }
@@ -2869,6 +2870,7 @@ async fn forwarded_write_without_a_response_topic_keeps_no_vault_decrypt() {
             }
         )
         .await
+        .is_ok()
     );
     assert!(ctrl.pending_vault_decrypts.is_empty());
 
@@ -2887,6 +2889,7 @@ async fn forwarded_write_without_a_response_topic_keeps_no_vault_decrypt() {
             },
         )
         .await
+        .is_ok()
     );
     assert_eq!(ctrl.pending_vault_decrypts.len(), 1);
 }

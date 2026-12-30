@@ -5777,9 +5777,10 @@ async fn a_create_too_large_to_replicate_gets_413_on_the_primary() {
     let node1 = NodeId::validated(1).unwrap();
     let handler = DbRequestHandler::new(node1);
     let mut ctrl = setup_controller_all_partitions();
-    let payload =
-        serde_json::to_vec(&serde_json::json!({"id": "big", "pad": "x".repeat(6 * 1024 * 1024)}))
-            .unwrap();
+    let payload = serde_json::to_vec(
+        &serde_json::json!({"id": "big", "pad": "x".repeat(10 * 1024 * 1024 + 1024)}),
+    )
+    .unwrap();
 
     let response = handler
         .handle_publish(&mut ctrl, "$DB/docs/create", &payload, &share_ctx("alice"))
@@ -5789,4 +5790,105 @@ async fn a_create_too_large_to_replicate_gets_413_on_the_primary() {
     let reply = parse_json_response(&response.payload);
     assert_eq!(reply["code"], 413, "{}", reply["message"]);
     assert!(ctrl.db_get("docs", "big").is_none());
+}
+
+async fn set_null_cascade_on_a_child_of(
+    pad_bytes: usize,
+) -> (serde_json::Value, serde_json::Value) {
+    use super::super::db::{ClusterConstraint, OnDeleteAction};
+    let handler = DbRequestHandler::new(NodeId::validated(1).unwrap());
+    let mut ctrl = setup_controller_all_partitions();
+    ctrl.db_create("users", "u1", br#"{"name":"Alice"}"#, 1000)
+        .await
+        .unwrap();
+    let post =
+        serde_json::to_vec(&serde_json::json!({"author_id": "u1", "pad": "x".repeat(pad_bytes)}))
+            .unwrap();
+    ctrl.db_create("posts", "p1", &post, 1000).await.unwrap();
+    let fk = ClusterConstraint::foreign_key(
+        "posts",
+        "posts_author_fk",
+        "author_id",
+        "users",
+        "id",
+        OnDeleteAction::SetNull,
+    )
+    .unwrap();
+    ctrl.constraint_add(&fk).await.unwrap();
+    let response = handler
+        .handle_publish(
+            &mut ctrl,
+            "$DB/users/u1/delete",
+            &[],
+            &MqttRequestContext {
+                response_topic: Some("resp/t"),
+                correlation_data: None,
+                sender: None,
+                client_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    let reply = parse_json_response(&response.payload);
+    let stored: serde_json::Value =
+        serde_json::from_slice(&ctrl.db_get("posts", "p1").unwrap().data).unwrap();
+    (reply, stored)
+}
+
+#[tokio::test]
+async fn a_set_null_cascade_nulls_a_child_too_large_to_carry_its_change_event() {
+    let (reply, stored) = set_null_cascade_on_a_child_of(6 * 1024 * 1024).await;
+    assert_eq!(reply["status"], "ok");
+    assert!(stored["author_id"].is_null(), "{}", stored["author_id"]);
+}
+
+#[tokio::test]
+async fn a_local_cascade_set_null_on_a_child_too_large_to_carry_its_change_event_succeeds() {
+    let mut ctrl = setup_controller_all_partitions();
+    let post = serde_json::to_vec(
+        &serde_json::json!({"author_id": "u1", "pad": "x".repeat(6 * 1024 * 1024)}),
+    )
+    .unwrap();
+    ctrl.db_create("posts", "p1", &post, 1000).await.unwrap();
+
+    let nulled = ctrl
+        .execute_local_cascade_set_null(
+            "posts",
+            "p1",
+            "author_id",
+            "u1",
+            2000,
+            crate::cluster::node_controller::db_ops::EventOrigin::default(),
+        )
+        .await;
+
+    assert!(nulled);
+}
+
+#[tokio::test]
+async fn a_record_near_the_frame_limit_stored_without_an_event_can_be_deleted() {
+    let handler = DbRequestHandler::new(NodeId::validated(1).unwrap());
+    let mut ctrl = setup_controller_all_partitions();
+    let record =
+        serde_json::to_vec(&serde_json::json!({"pad": "x".repeat(10 * 1024 * 1024 - 2048)}))
+            .unwrap();
+    ctrl.db_create("blobs", "b1", &record, 1000).await.unwrap();
+
+    let response = handler
+        .handle_publish(
+            &mut ctrl,
+            "$DB/blobs/b1/delete",
+            &[],
+            &MqttRequestContext {
+                response_topic: Some("resp/t"),
+                correlation_data: None,
+                sender: None,
+                client_id: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(parse_json_response(&response.payload)["status"], "ok");
+    assert!(ctrl.db_get("blobs", "b1").is_none());
 }

@@ -149,6 +149,31 @@ pub(crate) fn change_event_record(event: &ChangeEvent) -> Option<ChangeEventReco
     })
 }
 
+pub(crate) enum ForwardRefusal {
+    Unavailable,
+    TooLarge { frame_size: usize },
+}
+
+impl ForwardRefusal {
+    pub(crate) fn reply(&self) -> Vec<u8> {
+        match self {
+            Self::Unavailable => crate::cluster::db_handler::DbRequestHandler::json_error(
+                503,
+                "partition not local and forwarding failed",
+            ),
+            Self::TooLarge { frame_size } => {
+                crate::cluster::db_handler::DbRequestHandler::json_error(
+                    413,
+                    &format!(
+                        "request too large to forward: it needs {frame_size} bytes, over the {} byte cluster frame limit",
+                        crate::cluster::quic_transport::MAX_MESSAGE_SIZE
+                    ),
+                )
+            }
+        }
+    }
+}
+
 pub(crate) enum CascadeSideEffect {
     LocalDelete {
         entity: String,
@@ -2568,7 +2593,7 @@ impl<T: ClusterTransport> NodeController<T> {
         &mut self,
         partition: PartitionId,
         forwarded: ForwardedJsonRequest<'_>,
-    ) -> bool {
+    ) -> Result<(), ForwardRefusal> {
         let ForwardedJsonRequest {
             op,
             entity,
@@ -2588,7 +2613,7 @@ impl<T: ClusterTransport> NodeController<T> {
                 partition = partition.get(),
                 "forward_failed_no_primary"
             );
-            return false;
+            return Err(ForwardRefusal::Unavailable);
         };
 
         if primary == self.node_id {
@@ -2600,7 +2625,7 @@ impl<T: ClusterTransport> NodeController<T> {
                 replica_role = ?replica_role,
                 "forward_failed_primary_is_self"
             );
-            return false;
+            return Err(ForwardRefusal::Unavailable);
         }
 
         let request_id = self.pending_constraints.allocate_request_id();
@@ -2624,7 +2649,7 @@ impl<T: ClusterTransport> NodeController<T> {
                 entity,
                 "forward_failed_request_too_long"
             );
-            return false;
+            return Err(ForwardRefusal::Unavailable);
         }
 
         if let Some(sender_id) = origin.sender
@@ -2667,7 +2692,12 @@ impl<T: ClusterTransport> NodeController<T> {
                 ?e,
                 "forward_json_request_failed"
             );
-            return false;
+            return Err(match e {
+                TransportError::MessageTooLarge { size, .. } => {
+                    ForwardRefusal::TooLarge { frame_size: size }
+                }
+                _ => ForwardRefusal::Unavailable,
+            });
         }
 
         tracing::info!(
@@ -2679,7 +2709,7 @@ impl<T: ClusterTransport> NodeController<T> {
             entity,
             "forward_json_request_sent"
         );
-        true
+        Ok(())
     }
 
     #[cfg(test)]

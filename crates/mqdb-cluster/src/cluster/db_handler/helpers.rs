@@ -10,7 +10,7 @@ impl DbRequestHandler {
         Self::json_error(503, "partition is not ready on this node")
     }
 
-    pub(super) fn json_error(code: u16, message: &str) -> Vec<u8> {
+    pub(crate) fn json_error(code: u16, message: &str) -> Vec<u8> {
         let result = json!({
             "status": "error",
             "code": code,

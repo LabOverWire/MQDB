@@ -578,6 +578,7 @@ async fn forward_create(
                 },
             )
             .await
+            .is_ok()
     );
     assert_eq!(forwarder.pending_vault_decrypts.len(), 1);
     let request = forwarder
@@ -696,6 +697,7 @@ async fn back_to_back_vault_forwards_each_keep_their_decrypt_entry() {
                     },
                 )
                 .await
+                .is_ok()
         );
     }
     let ids: std::collections::HashSet<u64> = forwarder
@@ -930,6 +932,7 @@ async fn a_forwarded_client_update_drops_the_fk_expected_field() {
                 },
             )
             .await
+            .is_ok()
     );
 
     let sent: Vec<Value> = forwarder

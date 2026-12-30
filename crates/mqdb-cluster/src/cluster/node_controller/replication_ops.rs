@@ -2,7 +2,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use super::super::entity;
-use super::super::protocol::{self, ChangeEventRecord, ReplicationAck, ReplicationWrite};
+use super::super::protocol::{
+    self, CatchupResponse, ChangeEventRecord, ReplicationAck, ReplicationWrite,
+};
 use super::super::quorum::{QuorumResult, QuorumTracker};
 use super::super::replication::{ReplicaRole, ReplicaState};
 use super::super::store_manager::{HeldPrimaries, StoreApplyError, StoreManager};
@@ -609,7 +611,9 @@ impl<T: ClusterTransport> NodeController<T> {
                 .map(|bytes| ReplicationWrite::EVENT_TRAILER_HEADER_SIZE + bytes.len())
         });
         event_size.map_or(usize::MAX, |event_size| {
-            crate::cluster::quic_transport::MESSAGE_HEADER_SIZE
+            (crate::cluster::quic_transport::MESSAGE_HEADER_SIZE
+                + CatchupResponse::HEADER_SIZE
+                + CatchupResponse::WRITE_LENGTH_SIZE)
                 .saturating_add(write_size)
                 .saturating_add(event_size)
         })
@@ -617,7 +621,7 @@ impl<T: ClusterTransport> NodeController<T> {
 
     pub(crate) async fn write_or_forward_with_event(
         &mut self,
-        mut write: ReplicationWrite,
+        write: ReplicationWrite,
         event: Option<ChangeEventRecord>,
         extra_outbox: &[(Vec<u8>, Vec<u8>)],
     ) -> Result<(), ReplicationError> {
@@ -646,7 +650,7 @@ impl<T: ClusterTransport> NodeController<T> {
             return self.broadcast_write(&write).await;
         }
 
-        let frame_size = Self::replication_frame_size(&write, event.as_ref());
+        let frame_size = Self::replication_frame_size(&write, None);
         if frame_size > crate::cluster::quic_transport::MAX_MESSAGE_SIZE {
             tracing::warn!(
                 ?partition,
@@ -656,7 +660,34 @@ impl<T: ClusterTransport> NodeController<T> {
             );
             return Err(ReplicationError::TooLarge { frame_size });
         }
+        let (event, untracked_event) = if Self::replication_frame_size(&write, event.as_ref())
+            <= crate::cluster::quic_transport::MAX_MESSAGE_SIZE
+        {
+            (event, None)
+        } else {
+            (None, event)
+        };
 
+        let routed = self
+            .route_partitioned_write(write, event, extra_outbox, start)
+            .await;
+        if routed.is_ok()
+            && let Some(record) = untracked_event
+        {
+            self.publish_change_event_too_large_to_replicate(partition, record)
+                .await;
+        }
+        routed
+    }
+
+    async fn route_partitioned_write(
+        &mut self,
+        mut write: ReplicationWrite,
+        event: Option<ChangeEventRecord>,
+        extra_outbox: &[(Vec<u8>, Vec<u8>)],
+        start: std::time::Instant,
+    ) -> Result<(), ReplicationError> {
+        let partition = write.partition;
         if self.waiting_to_take(partition) && extra_outbox.is_empty() {
             write.event = event;
             let own = self.node_id;
