@@ -4,7 +4,9 @@
 use super::*;
 use crate::cluster::protocol::{CatchupResponse, ChangeEventRecord, JsonDbOp, JsonDbRequest};
 use crate::cluster::quic_transport::{MAX_MESSAGE_SIZE, MESSAGE_HEADER_SIZE};
+use crate::cluster::test_support::put_record;
 use crate::cluster::{PartitionAssignment, PartitionMap, entity};
+use mqdb_core::events::ChangeEvent;
 use serde_json::{Value, json};
 
 const ENTITY: &str = "docs";
@@ -240,7 +242,7 @@ async fn a_write_forwarded_without_its_event_is_not_refused_for_the_event() {
     );
     let event = ChangeEventRecord {
         topic: format!("$DB/{ENTITY}/events/{ID}"),
-        payload: serde_json::to_vec(&mqdb_core::events::ChangeEvent::create(
+        payload: serde_json::to_vec(&ChangeEvent::create(
             ENTITY.to_string(),
             ID.to_string(),
             serde_json::from_slice(&six_mib).unwrap(),
@@ -306,7 +308,7 @@ async fn a_create_too_large_to_forward_to_the_primary_gets_413() {
 async fn a_delete_event_for_a_record_stored_over_the_frame_limit_is_sent_without_the_record() {
     let (mut ctrl, _) = primary_with_replica();
     let stored_before_the_limit = record_of(10 * 1024 * 1024 + 512 * 1024);
-    crate::cluster::test_support::put_record(
+    put_record(
         &ctrl.stores.db_data,
         ENTITY,
         ID,
@@ -314,7 +316,7 @@ async fn a_delete_event_for_a_record_stored_over_the_frame_limit_is_sent_without
         1000,
     );
     let (_, write) = ctrl.db_delete_prepare(ENTITY, ID).unwrap();
-    let event = mqdb_core::events::ChangeEvent::delete(
+    let event = ChangeEvent::delete(
         ENTITY.to_string(),
         ID.to_string(),
         serde_json::from_slice(&stored_before_the_limit).unwrap(),
