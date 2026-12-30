@@ -746,3 +746,53 @@ async fn a_write_with_an_event_the_primary_cannot_store_publishes_no_event() {
     assert!(replication_writes_sent(&primary).is_empty());
     assert_eq!(backend.keys_containing(ID).unwrap(), 0);
 }
+
+#[tokio::test]
+async fn an_event_too_large_to_replicate_with_its_record_keeps_its_place_in_the_delivery_order() {
+    let mut ctrl = controller(1);
+    let partition = primary_with(&mut ctrl, &[]);
+    watch(&ctrl, "remote-watcher", node(2));
+    upgraded(&mut ctrl, node(2));
+    commit(&mut ctrl, 1).await;
+    commit(&mut ctrl, 2).await;
+    let big = serde_json::json!({"id": ID, "n": 3, "pad": "x".repeat(6 * 1024 * 1024)});
+    let bytes = serde_json::to_vec(&big).unwrap();
+    let write = ctrl
+        .stores
+        .db_update_write(ENTITY, ID, &bytes, 0)
+        .unwrap()
+        .1;
+    let event = ChangeEvent::update(ENTITY.to_string(), ID.to_string(), big);
+
+    assert_eq!(ctrl.db_commit(write, &event).await, Ok(()));
+    for acked in [1, 2] {
+        ctrl.transport.inject_message(
+            node(2),
+            ClusterMessage::ChangeEventAck(ChangeEventMark::new(partition, EventId::new(1, acked))),
+        );
+        ctrl.process_messages().await;
+    }
+
+    let mut delivered_to_node2: Vec<String> = ctrl
+        .transport
+        .sent_messages()
+        .into_iter()
+        .filter_map(|(to, message)| match message {
+            ClusterMessage::ChangeEvent(delivery) if to == node(2) => {
+                let payload: serde_json::Value =
+                    serde_json::from_slice(&delivery.record.payload).unwrap();
+                Some(format!(
+                    "tracked {} n={}",
+                    delivery.id.sequence, payload["data"]["n"]
+                ))
+            }
+            ClusterMessage::ForwardedPublish(_) if to == node(2) => Some("untracked".to_string()),
+            _ => None,
+        })
+        .collect();
+    delivered_to_node2.dedup();
+    assert_eq!(
+        delivered_to_node2,
+        ["tracked 1 n=1", "tracked 2 n=2", "tracked 3 n=null"]
+    );
+}

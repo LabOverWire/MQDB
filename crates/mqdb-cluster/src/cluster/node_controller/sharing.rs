@@ -713,8 +713,8 @@ impl<T: ClusterTransport> NodeController<T> {
             self.transport
                 .queue_local_response(cont.response_topic, out, 0, cont.correlation_data)
                 .await;
-        } else {
-            self.forward_json_db_request(
+        } else if let Err(refusal) = self
+            .forward_json_db_request(
                 partition,
                 ForwardedJsonRequest {
                     op: JsonDbOp::Share,
@@ -727,7 +727,16 @@ impl<T: ClusterTransport> NodeController<T> {
                     requested_owner: None,
                 },
             )
-            .await;
+            .await
+        {
+            self.transport
+                .queue_local_response(
+                    cont.response_topic,
+                    refusal.reply(),
+                    0,
+                    cont.correlation_data,
+                )
+                .await;
         }
     }
 }

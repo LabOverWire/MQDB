@@ -10,7 +10,7 @@ impl DbRequestHandler {
         Self::json_error(503, "partition is not ready on this node")
     }
 
-    pub(super) fn json_error(code: u16, message: &str) -> Vec<u8> {
+    pub(crate) fn json_error(code: u16, message: &str) -> Vec<u8> {
         let result = json!({
             "status": "error",
             "code": code,
@@ -63,6 +63,7 @@ pub(crate) fn update_payload_error(payload: &[u8]) -> Option<String> {
 pub(crate) fn json_write_failure(error: DbDataStoreError) -> Vec<u8> {
     match error {
         DbDataStoreError::NotPrimary => DbRequestHandler::json_error(503, &error.to_string()),
+        DbDataStoreError::TooLarge { .. } => DbRequestHandler::json_error(413, &error.to_string()),
         _ => DbRequestHandler::json_error(500, "internal error"),
     }
 }
