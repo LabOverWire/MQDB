@@ -37,7 +37,7 @@ The broker publishes a serialized `ChangeEvent` on every write, to `$DB/{entity}
 ```
 
 - `operation`: `"Create"`, `"Update"`, or `"Delete"` (capitalized)
-- `data`: the record after a Create or Update, and the deleted record on a Delete. In cluster mode, an event for a record over about 5 MiB is sent with `"data": null` because it cannot be replicated together with the record; read the record by `id` (or, for a Delete, drop it from local state by `id`).
+- `data`: the record after a Create or Update, and the deleted record on a Delete. In cluster mode, a Create or Update event for a record over about 5 MiB is sent with `"data": null` because it cannot be replicated together with the record; read the record by `id`. A Delete event keeps the deleted record.
 - Filter events by `data.diagramId` to route to the correct open diagram; an event with `"data": null` has to be resolved by `id` first, or it would be dropped
 
 ---
