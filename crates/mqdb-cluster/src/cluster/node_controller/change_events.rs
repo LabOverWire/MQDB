@@ -396,19 +396,6 @@ impl<T: ClusterTransport> NodeController<T> {
         self.deliver_change_event(routed(record)).await;
     }
 
-    pub(super) async fn publish_change_event_too_large_to_replicate(
-        &self,
-        partition: PartitionId,
-        record: ChangeEventRecord,
-    ) {
-        tracing::warn!(
-            partition = partition.get(),
-            topic = %record.topic,
-            "the write cannot carry its change event within the cluster frame limit, publishing the event untracked"
-        );
-        self.deliver_change_event(routed(record)).await;
-    }
-
     pub(super) async fn forward_write_with_change_event(
         &mut self,
         primary: NodeId,

@@ -55,30 +55,6 @@ fn frame_of(write: &ReplicationWrite) -> usize {
     MESSAGE_HEADER_SIZE + write.to_bytes().map_or(usize::MAX, |bytes| bytes.len())
 }
 
-fn watch_entity_events(ctrl: &NodeController<MockTransport>) {
-    ctrl.stores()
-        .topics
-        .subscribe(
-            &format!("$DB/{ENTITY}/events/#"),
-            "watcher",
-            PartitionId::ZERO,
-            1,
-        )
-        .unwrap();
-    ctrl.stores().client_locations.connect_here("watcher");
-}
-
-fn event_topics_delivered(ctrl: &NodeController<MockTransport>) -> Vec<String> {
-    ctrl.transport
-        .queued_publishes()
-        .into_iter()
-        .filter_map(|publish| match publish {
-            QueuedPublish::Routed(routed) => Some(routed.topic),
-            QueuedPublish::Plain(..) => None,
-        })
-        .collect()
-}
-
 async fn json_create(
     ctrl: &mut NodeController<MockTransport>,
     partition: PartitionId,
@@ -148,10 +124,8 @@ async fn a_json_create_too_large_to_replicate_gets_413_and_is_not_stored() {
 }
 
 #[tokio::test]
-async fn a_create_too_large_to_carry_its_change_event_is_replicated_without_it_and_the_event_is_published()
- {
+async fn a_create_too_large_to_carry_its_change_event_carries_it_without_the_record_data() {
     let (mut ctrl, partition) = primary_with_replica();
-    watch_entity_events(&ctrl);
 
     let reply = json_create(&mut ctrl, partition, create_payload_of(6 * 1024 * 1024)).await;
 
@@ -159,11 +133,15 @@ async fn a_create_too_large_to_carry_its_change_event_is_replicated_without_it_a
     assert!(ctrl.db_get(ENTITY, ID).is_some());
     let writes = replicated_writes(&ctrl);
     assert_eq!(writes.len(), 1);
-    assert!(writes[0].event.is_none());
     assert!(frame_of(&writes[0]) <= MAX_MESSAGE_SIZE);
+    let event: Value = serde_json::from_slice(&writes[0].event.as_ref().unwrap().payload).unwrap();
     assert_eq!(
-        event_topics_delivered(&ctrl),
-        [format!("$DB/{ENTITY}/events/{ID}")]
+        (
+            event["operation"].clone(),
+            event["id"].clone(),
+            event["data"].clone()
+        ),
+        (json!("Create"), json!(ID), Value::Null)
     );
 }
 
@@ -262,7 +240,12 @@ async fn a_write_forwarded_without_its_event_is_not_refused_for_the_event() {
     );
     let event = ChangeEventRecord {
         topic: format!("$DB/{ENTITY}/events/{ID}"),
-        payload: six_mib,
+        payload: serde_json::to_vec(&mqdb_core::events::ChangeEvent::create(
+            ENTITY.to_string(),
+            ID.to_string(),
+            serde_json::from_slice(&six_mib).unwrap(),
+        ))
+        .unwrap(),
         user_properties: vec![],
         order_key: format!("{ENTITY}/{ID}"),
     };

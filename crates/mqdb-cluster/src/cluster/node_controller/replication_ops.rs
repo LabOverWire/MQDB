@@ -621,7 +621,7 @@ impl<T: ClusterTransport> NodeController<T> {
 
     pub(crate) async fn write_or_forward_with_event(
         &mut self,
-        write: ReplicationWrite,
+        mut write: ReplicationWrite,
         event: Option<ChangeEventRecord>,
         extra_outbox: &[(Vec<u8>, Vec<u8>)],
     ) -> Result<(), ReplicationError> {
@@ -650,7 +650,16 @@ impl<T: ClusterTransport> NodeController<T> {
             return self.broadcast_write(&write).await;
         }
 
-        let frame_size = Self::replication_frame_size(&write, None);
+        let event = match event {
+            Some(record)
+                if Self::replication_frame_size(&write, Some(&record))
+                    > crate::cluster::quic_transport::MAX_MESSAGE_SIZE =>
+            {
+                Some(record.without_record_data())
+            }
+            other => other,
+        };
+        let frame_size = Self::replication_frame_size(&write, event.as_ref());
         if frame_size > crate::cluster::quic_transport::MAX_MESSAGE_SIZE {
             tracing::warn!(
                 ?partition,
@@ -660,34 +669,7 @@ impl<T: ClusterTransport> NodeController<T> {
             );
             return Err(ReplicationError::TooLarge { frame_size });
         }
-        let (event, untracked_event) = if Self::replication_frame_size(&write, event.as_ref())
-            <= crate::cluster::quic_transport::MAX_MESSAGE_SIZE
-        {
-            (event, None)
-        } else {
-            (None, event)
-        };
 
-        let routed = self
-            .route_partitioned_write(write, event, extra_outbox, start)
-            .await;
-        if routed.is_ok()
-            && let Some(record) = untracked_event
-        {
-            self.publish_change_event_too_large_to_replicate(partition, record)
-                .await;
-        }
-        routed
-    }
-
-    async fn route_partitioned_write(
-        &mut self,
-        mut write: ReplicationWrite,
-        event: Option<ChangeEventRecord>,
-        extra_outbox: &[(Vec<u8>, Vec<u8>)],
-        start: std::time::Instant,
-    ) -> Result<(), ReplicationError> {
-        let partition = write.partition;
         if self.waiting_to_take(partition) && extra_outbox.is_empty() {
             write.event = event;
             let own = self.node_id;
