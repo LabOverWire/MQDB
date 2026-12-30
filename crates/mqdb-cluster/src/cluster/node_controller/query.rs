@@ -8,6 +8,7 @@ use super::protocol::{
 use super::query_coordinator::QueryCoordinator;
 use super::{
     ClusterMessage, ClusterTransport, NodeController, NodeId, PartitionId, PendingScatterRequest,
+    ScatterListQuery,
 };
 use mqdb_core::types::MAX_LIST_RESULTS;
 
@@ -65,19 +66,7 @@ impl<T: ClusterTransport> NodeController<T> {
         self.query_coordinator.check_timeouts(now)
     }
 
-    #[allow(clippy::missing_panics_doc, clippy::too_many_arguments)]
-    pub async fn start_scatter_list_query(
-        &mut self,
-        entity: &str,
-        payload: &[u8],
-        client_response_topic: String,
-        correlation_data: Option<Vec<u8>>,
-        filters: Vec<mqdb_core::Filter>,
-        sorts: Vec<mqdb_core::SortOrder>,
-        projection: Option<Vec<String>>,
-        pagination: Option<mqdb_core::Pagination>,
-        sender: Option<&str>,
-    ) -> bool {
+    pub async fn start_scatter_list_query(&mut self, query: ScatterListQuery) -> bool {
         let alive_nodes = self.heartbeat.alive_nodes();
         let remote_nodes: Vec<NodeId> = alive_nodes
             .into_iter()
@@ -88,13 +77,15 @@ impl<T: ClusterTransport> NodeController<T> {
             return false;
         }
 
-        #[allow(clippy::cast_possible_truncation)]
         let request_id = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos() as u64);
+            .map_or(0, |elapsed| {
+                u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX)
+            });
 
+        let entity = query.entity.as_str();
         let vault_eligible = mqdb_vault::transform::is_vault_eligible(entity, &self.ownership);
-        let scatter_payload: &[u8] = if vault_eligible { b"" } else { payload };
+        let scatter_payload: &[u8] = if vault_eligible { b"" } else { &query.payload };
 
         let local_results = self.handle_json_list_local(entity, scatter_payload);
         let local_items: Vec<serde_json::Value> =
@@ -111,15 +102,15 @@ impl<T: ClusterTransport> NodeController<T> {
         let pending = PendingScatterRequest {
             expected_count: remote_nodes.len(),
             received: local_items,
-            client_response_topic,
-            correlation_data,
+            client_response_topic: query.client_response_topic,
+            correlation_data: query.correlation_data,
             created_at_ms: self.current_time,
-            filters,
-            sorts,
-            projection,
-            pagination,
+            filters: query.filters,
+            sorts: query.sorts,
+            projection: query.projection,
+            pagination: query.pagination,
             entity: entity.to_string(),
-            vault_sender: sender.map(str::to_string),
+            vault_sender: query.sender,
             #[cfg(feature = "http-api")]
             continuation: None,
         };
@@ -171,11 +162,27 @@ impl<T: ClusterTransport> NodeController<T> {
             return;
         };
 
-        items.truncate(MAX_LIST_RESULTS);
-        let remaining_capacity = MAX_LIST_RESULTS.saturating_sub(pending.received.len());
-        pending
-            .received
-            .extend(items.into_iter().take(remaining_capacity));
+        let sorted_capacity =
+            if mqdb_vault::transform::is_vault_eligible(&pending.entity, &self.ownership) {
+                None
+            } else {
+                Self::sorted_list_capacity(&pending.sorts, pending.pagination.as_ref())
+            };
+        match sorted_capacity {
+            Some(capacity) => {
+                let mut merged = std::mem::take(&mut pending.received);
+                merged.extend(items);
+                pending.received =
+                    Self::keep_sorted_top(Self::dedup_list_items(merged), &pending.sorts, capacity);
+            }
+            None => {
+                items.truncate(MAX_LIST_RESULTS);
+                let remaining_capacity = MAX_LIST_RESULTS.saturating_sub(pending.received.len());
+                pending
+                    .received
+                    .extend(items.into_iter().take(remaining_capacity));
+            }
+        }
         pending.expected_count = pending.expected_count.saturating_sub(1);
 
         if pending.expected_count == 0
@@ -187,18 +194,7 @@ impl<T: ClusterTransport> NodeController<T> {
                     .await;
                 return;
             }
-            let mut seen_ids = std::collections::HashSet::new();
-            let mut deduped: Vec<serde_json::Value> = completed
-                .received
-                .into_iter()
-                .filter(|item| {
-                    if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
-                        seen_ids.insert(id.to_string())
-                    } else {
-                        true
-                    }
-                })
-                .collect();
+            let mut deduped = Self::dedup_list_items(completed.received);
             if let Some(ref vault_sender) = completed.vault_sender
                 && mqdb_vault::transform::is_vault_eligible(&completed.entity, &self.ownership)
                 && let Some(key_bytes) = self.vault_key_store.get(vault_sender)
@@ -223,28 +219,14 @@ impl<T: ClusterTransport> NodeController<T> {
                 }
             }
 
-            let mut filtered: Vec<serde_json::Value> = deduped
-                .into_iter()
-                .filter(|item| {
-                    if let Some(data) = item.get("data") {
-                        Self::matches_filters(data, &completed.filters)
-                    } else {
-                        false
-                    }
-                })
-                .collect();
+            let rows = Self::finish_list_rows(
+                deduped,
+                &completed.filters,
+                &completed.sorts,
+                completed.pagination.as_ref(),
+            );
 
-            Self::sort_list_items(&mut filtered, &completed.sorts);
-            if let Some(ref pagination) = completed.pagination {
-                filtered = filtered
-                    .into_iter()
-                    .skip(pagination.offset)
-                    .take(pagination.limit)
-                    .collect();
-            }
-            filtered.truncate(MAX_LIST_RESULTS);
-
-            let projected = Self::apply_list_projection(filtered, completed.projection.as_deref());
+            let projected = Self::apply_list_projection(rows, completed.projection.as_deref());
             let flattened = crate::cluster::db_handler::helpers::flatten_list_items(projected);
 
             let result = serde_json::json!({
@@ -289,6 +271,67 @@ impl<T: ClusterTransport> NodeController<T> {
                 pending.correlation_data,
             )
             .await;
+    }
+
+    pub(crate) fn sorted_list_capacity(
+        sorts: &[mqdb_core::SortOrder],
+        pagination: Option<&mqdb_core::Pagination>,
+    ) -> Option<usize> {
+        if sorts.is_empty() {
+            return None;
+        }
+        let requested_end =
+            pagination.map_or(usize::MAX, |page| page.offset.saturating_add(page.limit));
+        Some(requested_end.min(MAX_LIST_RESULTS))
+    }
+
+    pub(crate) fn keep_sorted_top(
+        mut items: Vec<serde_json::Value>,
+        sorts: &[mqdb_core::SortOrder],
+        capacity: usize,
+    ) -> Vec<serde_json::Value> {
+        Self::sort_list_items(&mut items, sorts);
+        items.truncate(capacity);
+        items
+    }
+
+    pub(crate) fn dedup_list_items(items: Vec<serde_json::Value>) -> Vec<serde_json::Value> {
+        let mut seen_ids = std::collections::HashSet::new();
+        items
+            .into_iter()
+            .filter(
+                |item| match item.get("id").and_then(serde_json::Value::as_str) {
+                    Some(id) => seen_ids.insert(id.to_string()),
+                    None => true,
+                },
+            )
+            .collect()
+    }
+
+    pub(crate) fn finish_list_rows(
+        items: Vec<serde_json::Value>,
+        filters: &[mqdb_core::Filter],
+        sorts: &[mqdb_core::SortOrder],
+        pagination: Option<&mqdb_core::Pagination>,
+    ) -> Vec<serde_json::Value> {
+        let mut rows: Vec<serde_json::Value> = items
+            .into_iter()
+            .filter(|item| {
+                item.get("data")
+                    .is_some_and(|data| Self::matches_filters(data, filters))
+            })
+            .collect();
+        Self::sort_list_items(&mut rows, sorts);
+        let mut paged: Vec<serde_json::Value> = match pagination {
+            Some(page) => rows
+                .into_iter()
+                .skip(page.offset)
+                .take(page.limit)
+                .collect(),
+            None => rows,
+        };
+        paged.truncate(MAX_LIST_RESULTS);
+        paged
     }
 
     pub(crate) fn apply_list_projection(

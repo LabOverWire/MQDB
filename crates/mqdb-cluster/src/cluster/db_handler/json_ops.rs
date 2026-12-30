@@ -9,7 +9,8 @@ use super::super::node_controller::ShareResolveContinuation;
 use super::super::node_controller::db_ops::{EventOrigin, FkDeletePlan, ForwardedJsonRequest};
 use super::super::node_controller::{
     FkCheckContinuation, FkDeleteContinuation, NodeController, PendingFkDeleteWork, PendingFkWork,
-    PendingUniqueWork, PendingUpdate, RemoteReserveResult, UniqueCheckContinuation,
+    PendingUniqueWork, PendingUpdate, RemoteReserveResult, ScatterListQuery,
+    UniqueCheckContinuation,
 };
 use super::super::protocol::JsonDbOp;
 use super::super::transport::ClusterTransport;
@@ -1372,26 +1373,9 @@ impl DbRequestHandler {
             ));
         }
 
-        let pagination: Option<mqdb_core::Pagination> = parsed_data.as_ref().and_then(|d| {
-            d.get("pagination")
-                .and_then(|v| serde_json::from_value(v.clone()).ok())
-                .or_else(|| {
-                    let limit = d
-                        .get("limit")
-                        .and_then(Value::as_u64)
-                        .and_then(|v| usize::try_from(v).ok());
-                    let offset = d
-                        .get("offset")
-                        .and_then(Value::as_u64)
-                        .and_then(|v| usize::try_from(v).ok());
-                    match (limit, offset) {
-                        (Some(l), Some(o)) => Some(mqdb_core::Pagination::new(l, o)),
-                        (Some(l), None) => Some(mqdb_core::Pagination::new(l, 0)),
-                        (None, Some(o)) => Some(mqdb_core::Pagination::new(usize::MAX, o)),
-                        (None, None) => None,
-                    }
-                })
-        });
+        let pagination = parsed_data
+            .as_ref()
+            .and_then(mqdb_core::protocol::list_pagination);
 
         if !filters.is_empty()
             && let Some(err) = Self::validate_filter_fields(controller, entity, &filters)
@@ -1436,21 +1420,21 @@ impl DbRequestHandler {
 
         if has_remote_nodes {
             let started = controller
-                .start_scatter_list_query(
-                    entity,
-                    &scatter_payload,
-                    response_topic.to_string(),
-                    correlation_data.map(<[u8]>::to_vec),
-                    if hydrate_entity.is_some() {
+                .start_scatter_list_query(ScatterListQuery {
+                    entity: entity.to_string(),
+                    payload: scatter_payload,
+                    client_response_topic: response_topic.to_string(),
+                    correlation_data: correlation_data.map(<[u8]>::to_vec),
+                    filters: if hydrate_entity.is_some() {
                         Vec::new()
                     } else {
                         filters.clone()
                     },
-                    sorts.clone(),
-                    projection.clone(),
-                    pagination.clone(),
-                    sender,
-                )
+                    sorts: sorts.clone(),
+                    projection: projection.clone(),
+                    pagination: pagination.clone(),
+                    sender: sender.map(str::to_string),
+                })
                 .await;
 
             if started {

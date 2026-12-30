@@ -504,6 +504,28 @@ fn extract_read_options(data: &Value) -> (Vec<String>, Option<Vec<String>>) {
     (includes, projection)
 }
 
+#[must_use]
+pub fn list_pagination(data: &Value) -> Option<Pagination> {
+    data.get("pagination")
+        .and_then(|value| serde_json::from_value(value.clone()).ok())
+        .or_else(|| {
+            let limit = data
+                .get("limit")
+                .and_then(Value::as_u64)
+                .map(|value| usize::try_from(value).unwrap_or(usize::MAX));
+            let offset = data
+                .get("offset")
+                .and_then(Value::as_u64)
+                .map(|value| usize::try_from(value).unwrap_or(usize::MAX));
+            match (limit, offset) {
+                (Some(limit), Some(offset)) => Some(Pagination::new(limit, offset)),
+                (Some(limit), None) => Some(Pagination::new(limit, 0)),
+                (None, Some(offset)) => Some(Pagination::new(usize::MAX, offset)),
+                (None, None) => None,
+            }
+        })
+}
+
 fn extract_list_options(data: &Value) -> ListOptions {
     let filters: Vec<Filter> = data
         .get("filters")
@@ -515,25 +537,7 @@ fn extract_list_options(data: &Value) -> ListOptions {
         .and_then(|v| serde_json::from_value(v.clone()).ok())
         .unwrap_or_default();
 
-    let pagination: Option<Pagination> = data
-        .get("pagination")
-        .and_then(|v| serde_json::from_value(v.clone()).ok())
-        .or_else(|| {
-            let limit = data
-                .get("limit")
-                .and_then(serde_json::Value::as_u64)
-                .map(|v| usize::try_from(v).unwrap_or(usize::MAX));
-            let offset = data
-                .get("offset")
-                .and_then(serde_json::Value::as_u64)
-                .map(|v| usize::try_from(v).unwrap_or(usize::MAX));
-            match (limit, offset) {
-                (Some(l), Some(o)) => Some(Pagination::new(l, o)),
-                (Some(l), None) => Some(Pagination::new(l, 0)),
-                (None, Some(o)) => Some(Pagination::new(usize::MAX, o)),
-                (None, None) => None,
-            }
-        });
+    let pagination = list_pagination(data);
 
     let includes = data
         .get("includes")

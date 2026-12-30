@@ -47,7 +47,7 @@ use super::write_log::PartitionWriteLog;
 use super::{Epoch, NodeId, PartitionId, PartitionMap};
 use db_ops::EventOrigin;
 use mqdb_core::storage::StorageBackend;
-use mqdb_core::types::{MAX_LIST_RESULTS, OwnershipConfig, ScopeConfig};
+use mqdb_core::types::{OwnershipConfig, ScopeConfig};
 use mqdb_vault::VaultKeyStore;
 pub use pending_update::PendingUpdate;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -91,6 +91,18 @@ pub struct PendingVaultDecrypt {
     pub sender: String,
     pub op: String,
     pub created_at_ms: u64,
+}
+
+pub struct ScatterListQuery {
+    pub entity: String,
+    pub payload: Vec<u8>,
+    pub client_response_topic: String,
+    pub correlation_data: Option<Vec<u8>>,
+    pub filters: Vec<mqdb_core::Filter>,
+    pub sorts: Vec<mqdb_core::SortOrder>,
+    pub projection: Option<Vec<String>>,
+    pub pagination: Option<mqdb_core::Pagination>,
+    pub sender: Option<String>,
 }
 
 pub struct PendingScatterRequest {
@@ -884,33 +896,14 @@ impl<T: ClusterTransport> NodeController<T> {
                     "scatter request timed out, sending partial results"
                 );
 
-                let mut seen_ids = std::collections::HashSet::new();
-                let deduped: Vec<serde_json::Value> = pending
-                    .received
-                    .into_iter()
-                    .filter(|item| {
-                        if let Some(id) = item.get("id").and_then(|v| v.as_str()) {
-                            seen_ids.insert(id.to_string())
-                        } else {
-                            true
-                        }
-                    })
-                    .collect();
+                let rows = Self::finish_list_rows(
+                    Self::dedup_list_items(pending.received),
+                    &pending.filters,
+                    &pending.sorts,
+                    pending.pagination.as_ref(),
+                );
 
-                let mut filtered: Vec<serde_json::Value> = deduped
-                    .into_iter()
-                    .filter(|item| {
-                        if let Some(data) = item.get("data") {
-                            Self::matches_filters(data, &pending.filters)
-                        } else {
-                            false
-                        }
-                    })
-                    .collect();
-                filtered.truncate(MAX_LIST_RESULTS);
-
-                let projected =
-                    Self::apply_list_projection(filtered, pending.projection.as_deref());
+                let projected = Self::apply_list_projection(rows, pending.projection.as_deref());
                 let flattened = crate::cluster::db_handler::helpers::flatten_list_items(projected);
 
                 let result = serde_json::json!({

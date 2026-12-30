@@ -3289,6 +3289,7 @@ mod retained_query_load;
 mod retained_query_sweep;
 mod snapshot;
 mod snapshot_replace;
+mod sorted_scatter_list;
 mod stale_log;
 mod store_failure;
 mod topic_broadcast;

@@ -282,17 +282,17 @@ async fn a_list_through_a_peer_returns_what_a_node_waiting_on_another_partition_
     let mut peer = controller(1);
     heard(&mut peer, node(2));
     assert!(
-        peer.start_scatter_list_query(
-            ENTITY,
-            b"{}",
-            "resp/client".to_string(),
-            None,
-            Vec::new(),
-            Vec::new(),
-            None,
-            None,
-            None,
-        )
+        peer.start_scatter_list_query(ScatterListQuery {
+            entity: ENTITY.to_string(),
+            payload: b"{}".to_vec(),
+            client_response_topic: "resp/client".to_string(),
+            correlation_data: None,
+            filters: Vec::new(),
+            sorts: Vec::new(),
+            projection: None,
+            pagination: None,
+            sender: None,
+        })
         .await
     );
     deliver(&peer, &mut holder).await;
