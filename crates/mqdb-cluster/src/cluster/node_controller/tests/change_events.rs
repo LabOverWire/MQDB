@@ -765,11 +765,13 @@ async fn an_event_too_large_to_replicate_with_its_record_keeps_its_place_in_the_
     let event = ChangeEvent::update(ENTITY.to_string(), ID.to_string(), big);
 
     assert_eq!(ctrl.db_commit(write, &event).await, Ok(()));
-    ctrl.transport.inject_message(
-        node(2),
-        ClusterMessage::ChangeEventAck(ChangeEventMark::new(partition, EventId::new(1, 1))),
-    );
-    ctrl.process_messages().await;
+    for acked in [1, 2] {
+        ctrl.transport.inject_message(
+            node(2),
+            ClusterMessage::ChangeEventAck(ChangeEventMark::new(partition, EventId::new(1, acked))),
+        );
+        ctrl.process_messages().await;
+    }
 
     let mut delivered_to_node2: Vec<String> = ctrl
         .transport
@@ -777,12 +779,20 @@ async fn an_event_too_large_to_replicate_with_its_record_keeps_its_place_in_the_
         .into_iter()
         .filter_map(|(to, message)| match message {
             ClusterMessage::ChangeEvent(delivery) if to == node(2) => {
-                Some(format!("tracked {}", delivery.id.sequence))
+                let payload: serde_json::Value =
+                    serde_json::from_slice(&delivery.record.payload).unwrap();
+                Some(format!(
+                    "tracked {} n={}",
+                    delivery.id.sequence, payload["data"]["n"]
+                ))
             }
             ClusterMessage::ForwardedPublish(_) if to == node(2) => Some("untracked".to_string()),
             _ => None,
         })
         .collect();
     delivered_to_node2.dedup();
-    assert_eq!(delivered_to_node2, ["tracked 1", "tracked 2"]);
+    assert_eq!(
+        delivered_to_node2,
+        ["tracked 1 n=1", "tracked 2 n=2", "tracked 3 n=null"]
+    );
 }

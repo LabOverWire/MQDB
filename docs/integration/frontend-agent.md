@@ -24,7 +24,7 @@ The server does not provide diagram-specific mutation topics, `seq`/`up_to_seq` 
 
 ## Change Event Format
 
-The broker publishes a serialized `ChangeEvent` to `$DB/{entity}/events/{id}` on every write. Subscribe with `$DB/{entity}/events/#`.
+The broker publishes a serialized `ChangeEvent` on every write, to `$DB/{entity}/events/p{partition}/{id}` in agent mode and to `$DB/{entity}/events/{id}` in cluster mode. Subscribe with `$DB/{entity}/events/#`, which matches both.
 
 ```json
 {
@@ -37,8 +37,8 @@ The broker publishes a serialized `ChangeEvent` to `$DB/{entity}/events/{id}` on
 ```
 
 - `operation`: `"Create"`, `"Update"`, or `"Delete"` (capitalized)
-- `data`: present on Create/Update, absent on Delete
-- Filter events by `data.diagramId` to route to the correct open diagram
+- `data`: the record after a Create or Update, and the deleted record on a Delete. In cluster mode, an event for a record over about 5 MiB is sent with `"data": null` because it cannot be replicated together with the record; read the record by `id` (or, for a Delete, drop it from local state by `id`).
+- Filter events by `data.diagramId` to route to the correct open diagram; an event with `"data": null` has to be resolved by `id` first, or it would be dropped
 
 ---
 

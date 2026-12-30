@@ -26,8 +26,8 @@ The broker publishes a `ChangeEvent` JSON payload to MQTT on every write:
 
 | Mode | Topic format | Example |
 |------|-------------|---------|
-| Agent (standalone) | `$DB/{entity}/events/{id}` | `$DB/nodes/events/node-123` |
-| Cluster | `$DB/{entity}/events/p{partition}/{id}` | `$DB/nodes/events/p3/node-123` |
+| Agent (standalone) | `$DB/{entity}/events/p{partition}/{id}` | `$DB/nodes/events/p3/node-123` |
+| Cluster | `$DB/{entity}/events/{id}` | `$DB/nodes/events/node-123` |
 
 Subscribe with `$DB/{entity}/events/#` to receive all events for an entity regardless of mode.
 
@@ -45,7 +45,7 @@ Subscribe with `$DB/{entity}/events/#` to receive all events for an entity regar
 ```
 
 - `operation`: `"Create"`, `"Update"`, or `"Delete"`
-- `data`: present on Create/Update, absent on Delete
+- `data`: the record after a Create or Update, and the deleted record on a Delete. In cluster mode, an event for a record over about 5 MiB is sent with `"data": null`; read the record by `id`.
 - `operation_id`: UUID for echo suppression (frontend can match against its own writes)
 
 ---
