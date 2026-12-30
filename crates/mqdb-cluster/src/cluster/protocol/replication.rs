@@ -23,6 +23,7 @@ impl ReplicationWrite {
     pub const VERSION: u8 = 1;
     pub const WIDE_VERSION: u8 = 2;
     const EVENT_TRAILER: u8 = 1;
+    pub const EVENT_TRAILER_HEADER_SIZE: usize = 5;
 
     #[must_use]
     pub fn new(

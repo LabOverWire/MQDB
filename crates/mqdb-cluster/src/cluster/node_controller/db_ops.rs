@@ -330,6 +330,9 @@ impl<T: ClusterTransport> NodeController<T> {
                 | ReplicationError::QuorumFailed
                 | ReplicationError::Timeout
                 | ReplicationError::StoreFailed => super::db::DbDataStoreError::StoreFailed,
+                ReplicationError::TooLarge { frame_size } => {
+                    super::db::DbDataStoreError::TooLarge { frame_size }
+                }
             })
     }
 

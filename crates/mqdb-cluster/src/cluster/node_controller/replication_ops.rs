@@ -598,6 +598,23 @@ impl<T: ClusterTransport> NodeController<T> {
             })
     }
 
+    pub(crate) fn replication_frame_size(
+        write: &ReplicationWrite,
+        event: Option<&ChangeEventRecord>,
+    ) -> usize {
+        let write_size = write.to_bytes().map_or(usize::MAX, |bytes| bytes.len());
+        let event_size = event.map_or(Some(0), |record| {
+            record
+                .to_bytes()
+                .map(|bytes| ReplicationWrite::EVENT_TRAILER_HEADER_SIZE + bytes.len())
+        });
+        event_size.map_or(usize::MAX, |event_size| {
+            crate::cluster::quic_transport::MESSAGE_HEADER_SIZE
+                .saturating_add(write_size)
+                .saturating_add(event_size)
+        })
+    }
+
     pub(crate) async fn write_or_forward_with_event(
         &mut self,
         mut write: ReplicationWrite,
@@ -627,6 +644,17 @@ impl<T: ClusterTransport> NodeController<T> {
 
         if is_broadcast_entity(&write.entity) {
             return self.broadcast_write(&write).await;
+        }
+
+        let frame_size = Self::replication_frame_size(&write, event.as_ref());
+        if frame_size > crate::cluster::quic_transport::MAX_MESSAGE_SIZE {
+            tracing::warn!(
+                ?partition,
+                entity = ?write.entity,
+                frame_size,
+                "refusing a write too large to replicate"
+            );
+            return Err(ReplicationError::TooLarge { frame_size });
         }
 
         if self.waiting_to_take(partition) && extra_outbox.is_empty() {

@@ -5771,3 +5771,22 @@ async fn admin_record_delete_on_a_non_primary_is_forwarded_with_the_stored_id() 
         .await;
     assert!(primary.db_get("items", id).is_none());
 }
+
+#[tokio::test]
+async fn a_create_too_large_to_replicate_gets_413_on_the_primary() {
+    let node1 = NodeId::validated(1).unwrap();
+    let handler = DbRequestHandler::new(node1);
+    let mut ctrl = setup_controller_all_partitions();
+    let payload =
+        serde_json::to_vec(&serde_json::json!({"id": "big", "pad": "x".repeat(6 * 1024 * 1024)}))
+            .unwrap();
+
+    let response = handler
+        .handle_publish(&mut ctrl, "$DB/docs/create", &payload, &share_ctx("alice"))
+        .await
+        .unwrap();
+
+    let reply = parse_json_response(&response.payload);
+    assert_eq!(reply["code"], 413, "{}", reply["message"]);
+    assert!(ctrl.db_get("docs", "big").is_none());
+}

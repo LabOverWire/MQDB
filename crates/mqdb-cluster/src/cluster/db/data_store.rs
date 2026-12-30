@@ -107,6 +107,7 @@ pub enum DbDataStoreError {
     SerializationError,
     NotPrimary,
     StoreFailed,
+    TooLarge { frame_size: usize },
 }
 
 impl std::fmt::Display for DbDataStoreError {
@@ -117,6 +118,11 @@ impl std::fmt::Display for DbDataStoreError {
             Self::SerializationError => write!(f, "serialization error"),
             Self::NotPrimary => write!(f, "this node is not the partition primary"),
             Self::StoreFailed => write!(f, "the write could not be stored"),
+            Self::TooLarge { frame_size } => write!(
+                f,
+                "record too large to replicate: the write needs {frame_size} bytes, over the {} byte cluster frame limit",
+                crate::cluster::quic_transport::MAX_MESSAGE_SIZE
+            ),
         }
     }
 }

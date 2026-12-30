@@ -3283,6 +3283,7 @@ mod promoted_transfer;
 mod refusal_ack;
 mod remote_fk_unique;
 mod replicate_write_store_failure;
+mod replication_frame_limit;
 mod reply_correlation;
 mod retained_query;
 mod retained_query_load;

@@ -1816,6 +1816,7 @@ pub enum ReplicationError {
     QuorumFailed,
     Timeout,
     StoreFailed,
+    TooLarge { frame_size: usize },
 }
 
 impl std::fmt::Display for ReplicationError {
@@ -1826,6 +1827,11 @@ impl std::fmt::Display for ReplicationError {
             Self::QuorumFailed => write!(f, "quorum failed"),
             Self::Timeout => write!(f, "replication timeout"),
             Self::StoreFailed => write!(f, "failed to apply write to the local store"),
+            Self::TooLarge { frame_size } => write!(
+                f,
+                "the replication write needs {frame_size} bytes, over the {} byte cluster frame limit",
+                crate::cluster::quic_transport::MAX_MESSAGE_SIZE
+            ),
         }
     }
 }

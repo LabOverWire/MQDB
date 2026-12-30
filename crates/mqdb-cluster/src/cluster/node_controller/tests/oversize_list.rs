@@ -137,7 +137,8 @@ async fn a_peer_refusal_of_a_scatter_list_reaches_the_client() {
 
 #[tokio::test]
 async fn a_forwarded_update_too_large_to_echo_is_acknowledged_without_the_record() {
-    let partition = crate::cluster::db::data_partition("grow", "k");
+    let id_without_change_event = "k+1";
+    let partition = crate::cluster::db::data_partition("grow", id_without_change_event);
     let mut ctrl = create_test_controller(node(2), MockTransport::new(node(2)));
     ctrl.become_primary(partition, Epoch::new(1));
     let mut map = crate::cluster::PartitionMap::default();
@@ -146,15 +147,22 @@ async fn a_forwarded_update_too_large_to_echo_is_acknowledged_without_the_record
         crate::cluster::PartitionAssignment::new(node(2), Vec::new(), Epoch::new(1)),
     );
     ctrl.update_partition_map(map);
-    let original = serde_json::to_vec(&json!({"a": "x".repeat(8 * 1024 * 1024)})).unwrap();
-    put_record(&ctrl.stores.db_data, "grow", "k", &original, 1000);
+    let original = serde_json::to_vec(&json!({"a": "x".repeat(7 * 1024 * 1024)})).unwrap();
+    put_record(
+        &ctrl.stores.db_data,
+        "grow",
+        id_without_change_event,
+        &original,
+        1000,
+    );
+    let long_response_topic = format!("resp/{}", "t".repeat(65_000));
     let request = JsonDbRequest {
         request_id: 9,
         op: JsonDbOp::Update,
         entity: "grow".to_string(),
-        id: Some("k".to_string()),
-        payload: serde_json::to_vec(&json!({"d": "y".repeat(3 * 1024 * 1024)})).unwrap(),
-        response_topic: RESPONSE_TOPIC.to_string(),
+        id: Some(id_without_change_event.to_string()),
+        payload: serde_json::to_vec(&json!({"d": "y".repeat(3 * 1024 * 1024 - 30_000)})).unwrap(),
+        response_topic: long_response_topic,
         correlation_data: None,
         sender: None,
         client_id: None,
@@ -175,11 +183,13 @@ async fn a_forwarded_update_too_large_to_echo_is_acknowledged_without_the_record
             _ => None,
         })
         .collect();
-    let stored: Value = serde_json::from_slice(&ctrl.db_get("grow", "k").unwrap().data).unwrap();
+    let stored: Value =
+        serde_json::from_slice(&ctrl.db_get("grow", id_without_change_event).unwrap().data)
+            .unwrap();
     assert!(stored.get("d").is_some(), "the update was not applied");
     assert_eq!(replies.len(), 1);
     assert_eq!(replies[0]["status"], "ok", "{}", replies[0]["message"]);
-    assert_eq!(replies[0]["data"]["id"], "k");
+    assert_eq!(replies[0]["data"]["id"], id_without_change_event);
     assert!(
         replies[0]["data"].get("_version").is_some(),
         "{}",
