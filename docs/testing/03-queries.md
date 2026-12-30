@@ -235,6 +235,31 @@ mqdb list products \
 
 **Expected:** Error `"validation error: too many filters: 17 exceeds maximum of 16"` from any node (same format as agent mode).
 
+### Sorted List Past the Cap (Cluster)
+
+With two nodes each node holds every record, so each node's part of a list exceeds 10,000 rows. Start a fresh 2-node cluster and create 10,001 records, waiting for each reply (a unique response topic per request keeps the replies apart):
+
+```bash
+mqdb dev start-cluster --nodes 2 --clean --db-prefix /tmp/mqdb-sorted --passwd /tmp/passwd.txt --license /path/to/license.key
+sleep 10
+for i in $(seq 0 10000); do printf '{"id":"i%05d","n":%d}\0' "$i" "$i"; done \
+    | xargs -0 -P 8 -I{} sh -c 'mosquitto_rr -h 127.0.0.1 -p 1883 -u admin -P admin -q 1 -t "\$DB/items/create" -e "seed/$$" -m "$1" -W 10 > /dev/null' _ {}
+```
+
+An unsorted list still stops at 10,000 rows. Find a record it leaves out, give it the highest `n`, then list sorted by `n` from each node:
+
+```bash
+mqdb list items --user admin --pass admin --broker 127.0.0.1:1884 \
+    | python3 -c 'import sys,json; got={r["id"] for r in json.load(sys.stdin)["data"]}; print(next(f"i{n:05d}" for n in range(10001) if f"i{n:05d}" not in got))'
+mqdb update items <printed id> --data '{"n":999999}' --user admin --pass admin
+mqdb list items --sort n:desc --limit 1 --user admin --pass admin --broker 127.0.0.1:1883
+mqdb list items --sort n:desc --limit 1 --user admin --pass admin --broker 127.0.0.1:1884
+mqdb list items --sort n:desc --limit 2 --offset 1 --user admin --pass admin --broker 127.0.0.1:1884
+mqdb dev kill --db-prefix /tmp/mqdb-sorted
+```
+
+**Expected:** both sorted lists with limit 1 return the updated record with `"n": 999999`, and the offset list returns `n` 10000 and 9999. Each node and the node answering the client keep the first `offset + limit` rows in sort order, up to 10,000, before cutting.
+
 ### Verification Checklist
 
 - [ ] 17 filters returns 400 error with correct message
@@ -243,6 +268,7 @@ mqdb list products \
 - [ ] 4 sort fields succeeds (boundary)
 - [ ] >10,000 results silently truncated to 10,000
 - [ ] Limit errors reproduced from non-primary cluster node
+- [ ] Cluster sorted list past 10,000 rows returns the top rows by sort from every node
 
 ---
 

@@ -2471,9 +2471,17 @@ impl<T: ClusterTransport> NodeController<T> {
             .and_then(|d| d.get("primary_only"))
             .and_then(serde_json::Value::as_bool)
             .unwrap_or(false);
+        let sorts: Vec<mqdb_core::SortOrder> = payload_value
+            .as_ref()
+            .and_then(|d| d.get("sort"))
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        let pagination = payload_value
+            .as_ref()
+            .and_then(mqdb_core::protocol::list_pagination);
 
         let entities = self.db_list(entity);
-        let mut items: Vec<serde_json::Value> = entities
+        let items: Vec<serde_json::Value> = entities
             .iter()
             .filter(|e| {
                 !primary_only
@@ -2506,7 +2514,10 @@ impl<T: ClusterTransport> NodeController<T> {
                 }
             })
             .collect();
-        items.truncate(MAX_LIST_RESULTS);
+        let items = match Self::sorted_list_capacity(&sorts, pagination.as_ref()) {
+            Some(capacity) => Self::keep_sorted_top(items, &sorts, capacity),
+            None => items.into_iter().take(MAX_LIST_RESULTS).collect(),
+        };
 
         let result = if primary_only {
             let primary_partitions: Vec<u16> = PartitionId::all()

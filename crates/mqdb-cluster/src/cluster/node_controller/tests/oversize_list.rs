@@ -86,17 +86,17 @@ async fn a_peer_refusal_of_a_scatter_list_reaches_the_client() {
         0,
     );
     assert!(
-        ctrl.start_scatter_list_query(
-            "bigdocs",
-            b"{}",
-            RESPONSE_TOPIC.to_string(),
-            Some(b"corr".to_vec()),
-            Vec::new(),
-            Vec::new(),
-            None,
-            None,
-            None,
-        )
+        ctrl.start_scatter_list_query(ScatterListQuery {
+            entity: "bigdocs".to_string(),
+            payload: b"{}".to_vec(),
+            client_response_topic: RESPONSE_TOPIC.to_string(),
+            correlation_data: Some(b"corr".to_vec()),
+            filters: Vec::new(),
+            sorts: Vec::new(),
+            projection: None,
+            pagination: None,
+            sender: None,
+        })
         .await
     );
     let request_id = *ctrl.pending_scatter_requests.keys().next().unwrap();
@@ -200,20 +200,20 @@ async fn a_scatter_list_sorts_by_id() {
         0,
     );
     assert!(
-        ctrl.start_scatter_list_query(
-            "rows",
-            b"{}",
-            RESPONSE_TOPIC.to_string(),
-            None,
-            Vec::new(),
-            vec![mqdb_core::SortOrder::new(
+        ctrl.start_scatter_list_query(ScatterListQuery {
+            entity: "rows".to_string(),
+            payload: b"{}".to_vec(),
+            client_response_topic: RESPONSE_TOPIC.to_string(),
+            correlation_data: None,
+            filters: Vec::new(),
+            sorts: vec![mqdb_core::SortOrder::new(
                 "id".to_string(),
                 mqdb_core::SortDirection::Desc
             )],
-            None,
-            None,
-            None,
-        )
+            projection: None,
+            pagination: None,
+            sender: None,
+        })
         .await
     );
     let request_id = *ctrl.pending_scatter_requests.keys().next().unwrap();

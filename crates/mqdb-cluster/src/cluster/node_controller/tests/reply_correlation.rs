@@ -21,17 +21,17 @@ fn peer_hearing_node_two() -> NodeController<MockTransport> {
 
 async fn start_scatter_list(ctrl: &mut NodeController<MockTransport>, correlation: &[u8]) -> u64 {
     assert!(
-        ctrl.start_scatter_list_query(
-            "item",
-            b"{}",
-            RESPONSE_TOPIC.to_string(),
-            Some(correlation.to_vec()),
-            Vec::new(),
-            Vec::new(),
-            None,
-            None,
-            None,
-        )
+        ctrl.start_scatter_list_query(ScatterListQuery {
+            entity: "item".to_string(),
+            payload: b"{}".to_vec(),
+            client_response_topic: RESPONSE_TOPIC.to_string(),
+            correlation_data: Some(correlation.to_vec()),
+            filters: Vec::new(),
+            sorts: Vec::new(),
+            projection: None,
+            pagination: None,
+            sender: None,
+        })
         .await
     );
     *ctrl.pending_scatter_requests.keys().next().unwrap()

@@ -6,6 +6,7 @@ use crate::cluster::db::{ClusterConstraint, data_partition};
 use crate::cluster::node_controller::unique_scan::{
     PRIMARY_ONLY_LIST, UniqueScan, UniqueScanFailure, UniqueScanResult,
 };
+use mqdb_core::types::MAX_LIST_RESULTS;
 use serde_json::{Value, json};
 
 fn node(id: u16) -> NodeId {
