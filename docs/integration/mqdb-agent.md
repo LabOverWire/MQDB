@@ -45,7 +45,7 @@ Subscribe with `$DB/{entity}/events/#` to receive all events for an entity regar
 ```
 
 - `operation`: `"Create"`, `"Update"`, or `"Delete"`
-- `data`: the record after a Create or Update, and the deleted record on a Delete. In cluster mode, a Create or Update event for a record over about 5 MiB is sent with `"data": null`; read the record by `id`. A Delete event keeps the deleted record, except for a record over 10 MiB stored by an older version, whose Delete event also has `"data": null`.
+- `data`: the record after a Create or Update, and the deleted record on a Delete. In cluster mode, a Create or Update event for a record over about 5 MiB is sent with `"data": null`; read the record by `id`. A Delete event keeps the deleted record unless that record is itself close to or over 10 MiB (within a few hundred bytes of the limit, or larger when stored by an older version), in which case it also has `"data": null`.
 - `operation_id`: UUID for echo suppression (frontend can match against its own writes)
 
 ---
