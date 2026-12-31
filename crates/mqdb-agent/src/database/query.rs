@@ -364,10 +364,13 @@ impl Database {
         if sort.is_empty() {
             return RowSink::first(page);
         }
-        let capacity = page
-            .offset
-            .saturating_add(page.limit)
-            .min(self.config.max_sort_buffer);
+        let capacity = match page.limit {
+            0 => 0,
+            limit => page
+                .offset
+                .saturating_add(limit)
+                .min(self.config.max_sort_buffer),
+        };
         RowSink::best(sort, page, capacity)
     }
 

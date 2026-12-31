@@ -1488,10 +1488,9 @@ DatabaseConfig::new("db")
 
 **Memory-Constrained:**
 ```rust
-DatabaseConfig::new("db")
-    .with_max_cursor_buffer(100)
-    .with_max_sort_buffer(1000)
-    .with_event_channel_capacity(100)
+let mut config = DatabaseConfig::new("db").with_event_capacity(100);
+config.max_cursor_buffer = 100;
+config.max_sort_buffer = 1000;
 ```
 
 ---

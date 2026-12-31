@@ -1214,7 +1214,7 @@ async fn test_list_cap_is_a_page_size_on_every_list_shape() {
             filtered: false,
         },
     ];
-    let limits = [1, 5, 1000, usize::MAX];
+    let limits = [0, 1, 5, 1000, usize::MAX];
 
     for max_list_results in [10, 50] {
         for max_sort_buffer in [30, 60, 200] {
