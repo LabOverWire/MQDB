@@ -254,8 +254,8 @@ async fn a_missing_intermediate_record_answers_as_a_missing_parent() {
     );
     assert_code(&read(&db, "diagrams", "ghost", "alice").await, 404);
 
-    assert_code(&read(&db, "ports", "dangling", "alice").await, 400);
-    assert_code(&update(&db, "ports", "dangling", "alice").await, 400);
+    assert_code(&read(&db, "ports", "dangling", "alice").await, 404);
+    assert_code(&update(&db, "ports", "dangling", "alice").await, 404);
     assert_code(
         &create(
             &db,
@@ -264,9 +264,18 @@ async fn a_missing_intermediate_record_answers_as_a_missing_parent() {
             "alice",
         )
         .await,
-        400,
+        404,
     );
     assert_code(&read(&db, "nodes", "loose", "alice").await, 400);
+    for sender in ["alice", "mallory"] {
+        match read(&db, "ports", "dangling", sender).await {
+            Response::Error { code, message } => {
+                assert_eq!(code, 404, "{message}");
+                assert!(!message.contains("loose"), "{message}");
+            }
+            Response::Ok { data } => panic!("expected 404, answered ok: {data}"),
+        }
+    }
 
     assert_eq!(list_ids(&db, "ports", "alice").await, vec!["p1"]);
 }

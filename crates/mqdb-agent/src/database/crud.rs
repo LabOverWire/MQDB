@@ -968,6 +968,13 @@ impl Database {
             .iter()
             .try_fold(parent_id.to_string(), |id, (entity, fk_field)| {
                 self.parent_ref(entity, &id, fk_field)
+                    .map_err(|error| match error {
+                        Error::Validation(_) => Error::NotFound {
+                            entity: (*entity).to_string(),
+                            id,
+                        },
+                        other => other,
+                    })
             })
     }
 

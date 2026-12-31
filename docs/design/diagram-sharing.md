@@ -371,8 +371,8 @@ both auth and recipient computation.
 
 A parent entity may itself be derived (`ports=nodeId>nodes,nodes=diagramId>diagrams`).
 `parent` above is then the first record up the chain whose entity has an owner field,
-reached by following each parent reference; a missing record or reference on the way
-answers as a missing parent (404 or 400), and a chain that reaches an entity with neither
+reached by following each parent reference; a missing record, or a missing or non-string
+reference on a record above the requested child, answers as a missing parent (404), and a chain that reaches an entity with neither
 an owner field nor a derivation leaves the child Global. A derivation map with a cycle is
 refused at startup.
 
