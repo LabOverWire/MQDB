@@ -1430,14 +1430,15 @@ pub struct DatabaseConfig {
     pub path: PathBuf,                          // Database directory
     pub durability: DurabilityMode,             // Flush strategy (default: Immediate)
     pub event_channel_capacity: usize,          // Broadcast buffer (default: 1000)
-    pub max_list_results: Option<usize>,        // Prevent huge result sets (default: Some(10000))
+    pub max_list_results: Option<usize>,        // Max rows in one list page (default: Some(10000))
     pub max_subscriptions: Option<usize>,       // Limit active subs (default: Some(1000))
     pub ttl_cleanup_interval_secs: Option<u64>, // Background task (default: Some(60))
     pub max_cursor_buffer: usize,               // Cursor memory limit (default: 100)
-    pub max_sort_buffer: usize,                 // Max entities for in-memory sort (default: 10000)
+    pub max_sort_buffer: usize,                 // Max rows a sorted list keeps; its pages end there (default: 10000)
     pub outbox: OutboxConfig,                   // Outbox settings (see below)
     pub shared_subscription: SharedSubscriptionConfig, // Shared subscription settings
     pub spawn_background_tasks: bool,           // Enable background tasks (default: true)
+    pub passphrase: Option<String>,             // Encryption at rest passphrase (default: None)
 }
 
 pub struct OutboxConfig {
@@ -1488,10 +1489,9 @@ DatabaseConfig::new("db")
 
 **Memory-Constrained:**
 ```rust
-DatabaseConfig::new("db")
-    .with_max_cursor_buffer(100)
-    .with_max_sort_buffer(1000)
-    .with_event_channel_capacity(100)
+let mut config = DatabaseConfig::new("db").with_event_capacity(100);
+config.max_cursor_buffer = 100;
+config.max_sort_buffer = 1000;
 ```
 
 ---
