@@ -573,17 +573,12 @@ async fn handle_admin_operation(ctx: &RequestContext<'_>, op: AdminOperation) {
 
 async fn handle_schema_set(db: &Database, entity: String, payload: Value) -> Response {
     use serde_json::json;
-    let mut fields: std::collections::HashMap<String, mqdb_core::schema::FieldDefinition> =
-        match serde_json::from_value(payload) {
-            Ok(f) => f,
-            Err(e) => return Response::error(mqdb_core::ErrorCode::BadRequest, e.to_string()),
-        };
-    for (key, def) in &mut fields {
-        if def.name.is_empty() {
-            def.name.clone_from(key);
+    let schema = match mqdb_core::schema::Schema::from_field_map(entity, payload) {
+        Ok(schema) => schema,
+        Err(parse_error) => {
+            return Response::error(mqdb_core::ErrorCode::BadRequest, parse_error.to_string());
         }
-    }
-    let schema = mqdb_core::schema::Schema::with_fields(entity, fields);
+    };
     match db.add_schema(schema).await {
         Ok(()) => Response::ok(json!({"message": "schema set"})),
         Err(e) => Response::error(mqdb_core::ErrorCode::Internal, e.to_string()),
@@ -2493,6 +2488,43 @@ mod admin_store_failure {
             (code(&missing_fields), code(&unknown_after_schema)),
             (400, 400)
         );
+    }
+
+    #[tokio::test]
+    async fn schema_payloads_that_are_not_a_field_map_are_refused_with_the_parse_error() {
+        let db = memory_db().await;
+        let cases = [
+            (
+                json!({"title": "string"}),
+                "invalid type: string \"string\", expected struct FieldDefinition",
+            ),
+            (
+                json!({"entity": "docs", "fields": {"title": {"field_type": "String"}}}),
+                "invalid type: string \"docs\", expected struct FieldDefinition",
+            ),
+            (
+                json!({"title": {"type": "text"}}),
+                "unknown variant `text`, expected one of `String`, `string`, `Number`, `number`, `Boolean`, `boolean`, `Array`, `array`, `Object`, `object`, `Null`, `null`",
+            ),
+            (json!([1]), "invalid type: sequence, expected a map"),
+            (
+                serde_json::Value::Null,
+                "invalid type: null, expected a map",
+            ),
+        ];
+        let mut refusals = Vec::new();
+        for (payload, _) in &cases {
+            match super::handle_schema_set(&db, "docs".into(), payload.clone()).await {
+                Response::Error { code, message } => refusals.push((code, message)),
+                Response::Ok { data } => panic!("{payload} was accepted: {data}"),
+            }
+        }
+        let expected: Vec<(u16, String)> = cases
+            .iter()
+            .map(|(_, message)| (400, (*message).to_string()))
+            .collect();
+        assert_eq!(refusals, expected);
+        assert!(db.get_schema("docs").await.is_none());
     }
 
     async fn memory_db() -> Database {
