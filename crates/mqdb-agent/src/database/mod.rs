@@ -28,7 +28,7 @@ use mqdb_core::outbox::Outbox;
 use mqdb_core::relationship::RelationshipRegistry;
 use mqdb_core::schema::SchemaRegistry;
 use mqdb_core::storage::Storage;
-use mqdb_core::types::OwnershipConfig;
+use mqdb_core::types::{OwnershipConfig, ScopeConfig};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tokio::sync::{Mutex, RwLock, watch};
@@ -58,6 +58,7 @@ pub struct Database {
     config: Arc<DatabaseConfig>,
     shutdown_tx: watch::Sender<bool>,
     expiry_ownership: watch::Sender<Arc<OwnershipConfig>>,
+    expiry_scope: watch::Sender<Arc<ScopeConfig>>,
     background_handles: Arc<std::sync::Mutex<Vec<JoinHandle<()>>>>,
 }
 
@@ -165,6 +166,7 @@ impl Database {
             config: Arc::new(config),
             shutdown_tx: watch::Sender::new(false),
             expiry_ownership: watch::Sender::new(Arc::new(OwnershipConfig::default())),
+            expiry_scope: watch::Sender::new(Arc::new(ScopeConfig::default())),
             background_handles: Arc::new(std::sync::Mutex::new(Vec::new())),
         };
         let handles = db.spawn_background_tasks();
@@ -177,6 +179,10 @@ impl Database {
 
     pub(crate) fn set_expiry_ownership(&self, ownership: Arc<OwnershipConfig>) {
         self.expiry_ownership.send_replace(ownership);
+    }
+
+    pub(crate) fn set_expiry_scope(&self, scope: Arc<ScopeConfig>) {
+        self.expiry_scope.send_replace(scope);
     }
 
     pub fn shutdown(&self) {

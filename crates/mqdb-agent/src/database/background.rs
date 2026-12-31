@@ -6,7 +6,6 @@ use super::{CallerContext, Database};
 use crate::consumer_group::ConsumerGroup;
 use crate::outbox_processor::OutboxProcessor;
 use mqdb_core::entity::Entity;
-use mqdb_core::types::ScopeConfig;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -132,7 +131,7 @@ impl Database {
 
     pub(super) async fn reap_expired(&self, stored: &[u8], entity: &Entity) -> bool {
         let ownership = Arc::clone(&self.expiry_ownership.borrow());
-        let scope_config = ScopeConfig::default();
+        let scope_config = Arc::clone(&self.expiry_scope.borrow());
         let caller = CallerContext {
             sender: None,
             client_id: None,

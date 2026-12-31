@@ -207,3 +207,23 @@ async fn an_expired_parent_stays_while_a_restricting_child_references_it() {
     assert_eq!(db.ttl_cleanup_pass(after_expiry()).await, 1);
     assert_eq!(answer(&read(&db, "p", "alice").await), json!(404));
 }
+
+#[tokio::test]
+async fn the_expiry_event_uses_the_configured_event_scope() {
+    let (_tmp, db) = open_with(&[]).await;
+    db.set_expiry_scope(Arc::new(ScopeConfig::parse("lists=list_id").unwrap()));
+    create(&db, json!({"id": "a", "list_id": "L1", "ttl_secs": 1})).await;
+    let mut rx = db.event_receiver();
+    assert_eq!(db.ttl_cleanup_pass(after_expiry()).await, 1);
+    let scopes: Vec<(String, Option<(String, String)>)> = docs_events(&mut rx)
+        .into_iter()
+        .map(|event| (event.id, event.scope))
+        .collect();
+    assert_eq!(
+        scopes,
+        [(
+            "a".to_string(),
+            Some(("lists".to_string(), "L1".to_string()))
+        )]
+    );
+}
