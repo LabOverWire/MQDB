@@ -126,10 +126,7 @@ pub async fn configure_broker_auth(
     }
 
     if let Some(ref fed) = config.federated_jwt_config {
-        auth_config.federated_jwt_config = Some(FederatedJwtConfig {
-            issuers: Vec::new(),
-            clock_skew_secs: fed.clock_skew_secs,
-        });
+        auth_config.federated_jwt_config = Some(fed.clone());
         info!("federated JWT authentication configured");
     }
 
@@ -642,38 +639,6 @@ mod tests {
                 .authorize_publish("c2", Some("paysvc"), "$DB/sale/create")
                 .await
         );
-    }
-
-    #[tokio::test]
-    async fn federated_issuers_are_left_to_mqdb_and_not_handed_to_the_broker() {
-        use mqtt5::broker::config::{JwtAlgorithm, JwtIssuerConfig, JwtKeySource};
-        let config = AuthSetupConfig {
-            federated_jwt_config: Some(FederatedJwtConfig {
-                issuers: vec![JwtIssuerConfig::new(
-                    "idp",
-                    "https://idp.test",
-                    JwtKeySource::StaticFile {
-                        algorithm: JwtAlgorithm::HS256,
-                        path: PathBuf::from("hs256.key"),
-                    },
-                )],
-                clock_skew_secs: 30,
-            }),
-            allow_anonymous: false,
-            ..AuthSetupConfig::default()
-        };
-        let mut auth_config = AuthConfig::default();
-        let result = configure_broker_auth(&config, &mut auth_config)
-            .await
-            .expect("configure broker auth");
-
-        assert!(result.needs_composite);
-        assert_eq!(auth_config.auth_method, AuthMethod::JwtFederated);
-        let handed = auth_config
-            .federated_jwt_config
-            .expect("broker federated config");
-        assert!(handed.issuers.is_empty());
-        assert_eq!(handed.clock_skew_secs, 30);
     }
 
     #[tokio::test]

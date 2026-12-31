@@ -37,6 +37,7 @@ Each entry lists the date and the crate versions that were released.
 
 ### Breaking changes
 
+- `mqdb-agent` (#225): new `auth_config::assemble_auth_providers`, `AuthAssemblyConfig`, `AssembledAuth`, `AuthProviders` and `AclAccess`. The agent and cluster build their auth providers through `assemble_auth_providers`, which builds the federated JWT provider with the ACL the admin handlers edit.
 - `mqdb-core` (#462): new `types::claim_owner_on_create` and `types::CreateOwnerRefusal`.
 - `mqdb-core` (#455): new `AdminOperation::RecordDelete` and `ProtocolError::MissingRecordId` variants, `protocol::record_delete_id` and `events::is_publishable_topic`.
 - `mqdb-core` (#271): new `schema::Schema::from_field_map`; `schema::SchemaRegistry::new` is `#[must_use]`.
