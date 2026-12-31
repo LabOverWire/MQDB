@@ -1,22 +1,25 @@
 // Copyright 2025-2026 LabOverWire. All rights reserved.
 // SPDX-License-Identifier: Apache-2.0
 
-use mqtt5::broker::BrokerConfig;
 use mqtt5::broker::auth::{
     AuthProvider, AuthRateLimiter, AuthResult, AuthorizationMode, CompositeAuthProvider,
-    EnhancedAuthResult, RateLimitedAuthProvider,
+    ComprehensiveAuthProvider, EnhancedAuthResult, RateLimitedAuthProvider,
 };
+use mqtt5::broker::auth_mechanisms::FederatedJwtAuthProvider;
 use mqtt5::broker::config::{
     AuthConfig, AuthMethod, FederatedJwtConfig, JwtConfig, RateLimitConfig,
 };
+use mqtt5::broker::{AclManager, BrokerConfig, PasswordAuthProvider};
 use mqtt5::packet::connect::ConnectPacket;
 use std::collections::HashSet;
 use std::future::Future;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::ops::Deref;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::{RwLock, RwLockReadGuard};
 use tracing::{info, instrument};
 
 pub struct AuthSetupConfig {
@@ -123,7 +126,10 @@ pub async fn configure_broker_auth(
     }
 
     if let Some(ref fed) = config.federated_jwt_config {
-        auth_config.federated_jwt_config = Some(fed.clone());
+        auth_config.federated_jwt_config = Some(FederatedJwtConfig {
+            issuers: Vec::new(),
+            clock_skew_secs: fed.clock_skew_secs,
+        });
         info!("federated JWT authentication configured");
     }
 
@@ -283,6 +289,193 @@ impl AuthProvider for ServiceExemptRateLimit {
     ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
         self.inner.cleanup_session(user_id)
     }
+}
+
+pub struct AuthProviders {
+    comprehensive: Arc<ComprehensiveAuthProvider>,
+    federated_acl: Option<Arc<RwLock<AclManager>>>,
+}
+
+pub enum AclAccess<'a> {
+    Fallback(&'a AclManager),
+    Federated(RwLockReadGuard<'a, AclManager>),
+}
+
+impl Deref for AclAccess<'_> {
+    type Target = AclManager;
+
+    fn deref(&self) -> &AclManager {
+        match self {
+            Self::Fallback(acl) => acl,
+            Self::Federated(guard) => guard,
+        }
+    }
+}
+
+impl AuthProviders {
+    #[must_use]
+    pub fn new(
+        comprehensive: Arc<ComprehensiveAuthProvider>,
+        federated_acl: Option<Arc<RwLock<AclManager>>>,
+    ) -> Self {
+        Self {
+            comprehensive,
+            federated_acl,
+        }
+    }
+
+    #[must_use]
+    pub fn password_provider(&self) -> &PasswordAuthProvider {
+        self.comprehensive.password_provider()
+    }
+
+    pub async fn acl_manager(&self) -> AclAccess<'_> {
+        match &self.federated_acl {
+            Some(acl) => AclAccess::Federated(acl.read().await),
+            None => AclAccess::Fallback(self.comprehensive.acl_manager()),
+        }
+    }
+}
+
+pub struct AuthAssemblyConfig<'a> {
+    pub auth_method: AuthMethod,
+    pub needs_composite: bool,
+    pub password_file: Option<&'a Path>,
+    pub acl_file: Option<&'a Path>,
+    pub federated_jwt_config: Option<&'a FederatedJwtConfig>,
+    pub service_username: Option<&'a String>,
+    pub service_password: Option<&'a String>,
+}
+
+pub struct AssembledAuth {
+    pub provider: Option<Arc<dyn AuthProvider>>,
+    pub providers: Option<Arc<AuthProviders>>,
+}
+
+/// # Errors
+///
+/// Returns an error if the password or ACL file cannot be loaded, the service
+/// account cannot be created, or the federated JWT provider cannot be built.
+pub async fn assemble_auth_providers(
+    broker_provider: Arc<dyn AuthProvider>,
+    config: &AuthAssemblyConfig<'_>,
+) -> Result<AssembledAuth, Box<dyn std::error::Error + Send + Sync>> {
+    let comprehensive = load_comprehensive(config).await?;
+    let service_account = config.service_username.zip(config.service_password);
+    if let (Some(comprehensive), Some((svc_user, svc_pass))) = (&comprehensive, service_account)
+        && !comprehensive.password_provider().has_user(svc_user)
+    {
+        comprehensive
+            .password_provider()
+            .add_user(svc_user.clone(), svc_pass)
+            .map_err(|e| format!("failed to create service account: {e}"))?;
+    }
+
+    let federated = match (config.auth_method, config.federated_jwt_config) {
+        (AuthMethod::JwtFederated, Some(federated_config)) if config.needs_composite => {
+            Some(federated_jwt_auth(federated_config, config.acl_file).await?)
+        }
+        _ => None,
+    };
+
+    let provider: Option<Arc<dyn AuthProvider>> = match (config.needs_composite, service_account) {
+        (true, Some((svc_user, svc_pass))) => {
+            let fallback: Arc<dyn AuthProvider> = match &comprehensive {
+                Some(comprehensive) => comprehensive.clone(),
+                None => {
+                    let fallback = PasswordAuthProvider::new();
+                    fallback
+                        .add_user(svc_user.clone(), svc_pass)
+                        .map_err(|e| format!("failed to create service account: {e}"))?;
+                    Arc::new(fallback)
+                }
+            };
+            let primary = federated
+                .as_ref()
+                .map_or(broker_provider, |federated| Arc::clone(&federated.provider));
+            info!(auth_method = ?config.auth_method, "enhanced auth configured with password and acl fallback");
+            Some(Arc::new(enhanced_auth_with_fallback(
+                config.auth_method,
+                primary,
+                fallback,
+            )))
+        }
+        _ => comprehensive
+            .clone()
+            .map(|comprehensive| comprehensive as Arc<dyn AuthProvider>),
+    };
+
+    let providers = comprehensive.map(|comprehensive| {
+        Arc::new(AuthProviders::new(
+            comprehensive,
+            federated.and_then(|federated| federated.acl),
+        ))
+    });
+
+    Ok(AssembledAuth {
+        provider,
+        providers,
+    })
+}
+
+async fn load_comprehensive(
+    config: &AuthAssemblyConfig<'_>,
+) -> Result<Option<Arc<ComprehensiveAuthProvider>>, Box<dyn std::error::Error + Send + Sync>> {
+    if config.password_file.is_none() && config.acl_file.is_none() {
+        return Ok(None);
+    }
+    let passwords = match config.password_file {
+        Some(path) => PasswordAuthProvider::from_file(path)
+            .await
+            .map_err(|e| format!("failed to load password file: {e}"))?,
+        None => PasswordAuthProvider::new(),
+    };
+    let acl = match config.acl_file {
+        Some(path) => AclManager::from_file(path)
+            .await
+            .map_err(|e| format!("failed to load ACL file: {e}"))?,
+        None => AclManager::allow_all(),
+    };
+    Ok(Some(Arc::new(ComprehensiveAuthProvider::with_providers(
+        passwords, acl,
+    ))))
+}
+
+struct FederatedAuth {
+    provider: Arc<dyn AuthProvider>,
+    acl: Option<Arc<RwLock<AclManager>>>,
+}
+
+async fn federated_jwt_auth(
+    config: &FederatedJwtConfig,
+    acl_file: Option<&Path>,
+) -> Result<FederatedAuth, Box<dyn std::error::Error + Send + Sync>> {
+    let provider = FederatedJwtAuthProvider::new(config.issuers.clone())
+        .map_err(|e| format!("failed to create federated JWT provider: {e}"))?
+        .with_clock_skew(config.clock_skew_secs);
+    let acl = match acl_file {
+        Some(path) => Some(Arc::new(RwLock::new(
+            AclManager::from_file(path)
+                .await
+                .map_err(|e| format!("failed to load ACL file: {e}"))?,
+        ))),
+        None => None,
+    };
+    let provider = match &acl {
+        Some(acl) => provider.with_acl_manager(Arc::clone(acl)),
+        None => provider,
+    };
+    provider.initial_fetch().await?;
+    drop(provider.start_background_refresh());
+    info!(
+        issuers = config.issuers.len(),
+        acl = acl.is_some(),
+        "federated JWT authentication enabled"
+    );
+    Ok(FederatedAuth {
+        provider: Arc::new(provider),
+        acl,
+    })
 }
 
 #[must_use]
@@ -449,6 +642,38 @@ mod tests {
                 .authorize_publish("c2", Some("paysvc"), "$DB/sale/create")
                 .await
         );
+    }
+
+    #[tokio::test]
+    async fn federated_issuers_are_left_to_mqdb_and_not_handed_to_the_broker() {
+        use mqtt5::broker::config::{JwtAlgorithm, JwtIssuerConfig, JwtKeySource};
+        let config = AuthSetupConfig {
+            federated_jwt_config: Some(FederatedJwtConfig {
+                issuers: vec![JwtIssuerConfig::new(
+                    "idp",
+                    "https://idp.test",
+                    JwtKeySource::StaticFile {
+                        algorithm: JwtAlgorithm::HS256,
+                        path: PathBuf::from("hs256.key"),
+                    },
+                )],
+                clock_skew_secs: 30,
+            }),
+            allow_anonymous: false,
+            ..AuthSetupConfig::default()
+        };
+        let mut auth_config = AuthConfig::default();
+        let result = configure_broker_auth(&config, &mut auth_config)
+            .await
+            .expect("configure broker auth");
+
+        assert!(result.needs_composite);
+        assert_eq!(auth_config.auth_method, AuthMethod::JwtFederated);
+        let handed = auth_config
+            .federated_jwt_config
+            .expect("broker federated config");
+        assert!(handed.issuers.is_empty());
+        assert_eq!(handed.clock_skew_secs, 30);
     }
 
     #[tokio::test]

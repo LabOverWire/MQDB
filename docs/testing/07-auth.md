@@ -714,12 +714,28 @@ mosquitto_rr -h 127.0.0.1 -p 1883 -u admin -P admin123 \
 
 Access values: `read`, `write`, `readwrite`, `deny` (also accepts `subscribe`, `publish`, `rw`, `all`, `none`).
 
+### Federated JWT Clients
+
+With `--federated-jwt-config` and `--acl`, the runtime ACL operations edit the ACL that federated JWT clients are checked against, so a rule, role or assignment added for a federated user id (such as `idp:alice`) applies to that client's next publish or subscribe without a reconnect. The roles carried in each client's token apply alongside it.
+
+```bash
+mqdb agent start --db /tmp/rtacl-fed/db --bind 127.0.0.1:1883 \
+    --federated-jwt-config /tmp/rtacl-fed/jwt_providers.json --acl /tmp/rtacl-fed/acl.txt \
+    --admin-users idp:admin
+mqttv5 pub --non-interactive -H 127.0.0.1 -p 1883 --auth-method jwt --jwt-token "$ADMIN_TOKEN" \
+    -q 1 -t '$DB/_admin/acl/rules/add' --response-topic resp/test --wait-response --timeout 5s \
+    -m '{"user":"idp:alice","topic":"logs/#","access":"readwrite"}'
+```
+
+Expected: `{"status":"ok","data":{"message":"rule added"}}`, after which a client whose token has `sub` `alice` (user id `idp:alice` with `"issuer_prefix": "idp"`) may publish to `logs/x`.
+
 ### Verification Checklist
 
 - [ ] Add user at runtime and authenticate with new credentials
 - [ ] Delete user at runtime and verify connection rejected
 - [ ] List users returns all password-auth users
 - [ ] Add ACL rule at runtime and verify access granted
+- [ ] Add ACL rule at runtime for a federated JWT user and verify access granted without reconnecting
 - [ ] Remove ACL rule and verify access denied
 - [ ] List rules with optional user filter
 - [ ] Create role with inline rules
