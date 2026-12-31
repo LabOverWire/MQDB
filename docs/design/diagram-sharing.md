@@ -253,6 +253,12 @@ A cascading `unshare` removes grants across the same closure, and on any referen
 whose record no longer exists, so a stale grant is not inherited by a later record
 with that id.
 
+Because the closure follows the references stored on records the sender owns, only
+the owner and admins may change them: an `edit` grantee's update that would change
+one of the `self_reference_fields` gets 403 (`the reference field 'f' cannot be
+changed by a grantee`) and nothing is applied, while a value equal to the stored one
+is allowed. This keeps a cascade to the references the owner or an admin chose.
+
 ---
 
 ## Public / link sharing

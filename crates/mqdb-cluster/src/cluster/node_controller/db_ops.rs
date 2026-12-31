@@ -965,6 +965,15 @@ impl<T: ClusterTransport> NodeController<T> {
                     &request.payload,
                 )
             })
+            .or_else(|| {
+                self.refuse_grantee_reference_change(
+                    &request.entity,
+                    id,
+                    owner_field,
+                    uid,
+                    &request.payload,
+                )
+            })
     }
 
     fn owner_change_refused(

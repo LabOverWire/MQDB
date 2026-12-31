@@ -4,7 +4,7 @@
 use super::{ClusterTransport, NodeController};
 use crate::cluster::db::{DbDataStoreError, data_partition, generate_id_for_partition};
 use crate::cluster::db_handler::helpers::json_write_failure;
-use mqdb_core::types::{AccessLevel, SHARES_ENTITY};
+use mqdb_core::types::{AccessLevel, SHARES_ENTITY, grantee_reference_change_refusal};
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashSet, VecDeque};
 
@@ -273,6 +273,28 @@ impl<T: ClusterTransport> NodeController<T> {
             .filter(|c| c.is_foreign_key() && c.target_entity_str() == entity)
             .map(|c| c.field_str().to_string())
             .collect()
+    }
+
+    pub(crate) fn refuse_grantee_reference_change(
+        &self,
+        entity: &str,
+        id: &str,
+        owner_field: &str,
+        sender: &str,
+        payload: &[u8],
+    ) -> Option<Vec<u8>> {
+        let requested = serde_json::from_slice::<Value>(payload).ok()?;
+        let record = self.stores.db_get(entity, id)?;
+        let stored = serde_json::from_slice::<Value>(&record.data).unwrap_or(Value::Null);
+        let fields = self.self_ref_fields(entity);
+        grantee_reference_change_refusal(
+            &stored,
+            owner_field,
+            sender,
+            fields.iter().map(String::as_str),
+            &requested,
+        )
+        .map(|message| Self::json_error(403, &message))
     }
 
     fn may_share(&self, entity: &str, id: &str, sender: Option<&str>) -> bool {

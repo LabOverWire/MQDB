@@ -15,7 +15,8 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
 use mqdb_core::types::{
-    AccessLevel, OwnershipConfig, OwnershipDecision, SHARES_ENTITY, owner_change_refusal,
+    AccessLevel, OwnershipConfig, OwnershipDecision, SHARES_ENTITY,
+    grantee_reference_change_refusal, owner_change_refusal,
 };
 
 const MAX_WRITE_ATTEMPTS: u32 = 32;
@@ -100,10 +101,31 @@ pub struct CallerContext<'a> {
     pub scope_config: &'a ScopeConfig,
 }
 
+#[derive(Clone, Copy)]
+pub struct GranteeFrozenReferences<'a> {
+    pub owner_field: &'a str,
+    pub sender: &'a str,
+    pub reference_fields: &'a [String],
+}
+
+impl GranteeFrozenReferences<'_> {
+    fn refusal(self, stored: &Value, requested: &Value) -> Option<Error> {
+        grantee_reference_change_refusal(
+            stored,
+            self.owner_field,
+            self.sender,
+            self.reference_fields.iter().map(String::as_str),
+            requested,
+        )
+        .map(Error::ReferenceChangeRefused)
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 pub struct UpdatePrecondition<'a> {
     pub expected_version: Option<u64>,
     pub frozen_owner_field: Option<&'a str>,
+    pub grantee_frozen_references: Option<GranteeFrozenReferences<'a>>,
 }
 
 impl Database {
@@ -344,6 +366,7 @@ impl Database {
             UpdatePrecondition {
                 expected_version,
                 frozen_owner_field: None,
+                grantee_frozen_references: None,
             },
             caller,
         )
@@ -404,6 +427,12 @@ impl Database {
                 owner_change_refusal(&existing_entity.data, owner_field, requested)
         {
             return Err(Error::OwnerChangeRefused(message));
+        }
+        if let Some(refusal) = precondition
+            .grantee_frozen_references
+            .and_then(|frozen| frozen.refusal(&existing_entity.data, &fields))
+        {
+            return Err(refusal);
         }
         let mut updated_data = existing_entity.data.clone();
 

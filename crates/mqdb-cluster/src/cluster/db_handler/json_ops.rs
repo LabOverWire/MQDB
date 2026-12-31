@@ -211,13 +211,16 @@ impl DbRequestHandler {
                 if let Some(err) = Self::refuse_until_primary_role(controller, partition) {
                     return JsonOpResult::Response(err);
                 }
-                let owner_field = match self.ownership.evaluate(entity, sender) {
-                    OwnershipDecision::Check { owner_field, .. } => Some(owner_field),
+                let checked_owner = match self.ownership.evaluate(entity, sender) {
+                    OwnershipDecision::Check {
+                        owner_field,
+                        sender: uid,
+                    } => Some((owner_field, uid)),
                     _ => None,
                 };
                 if !controller.is_primary_for_partition(partition) {
-                    let moved_owner =
-                        owner_field.and_then(|field| Self::take_field_from_payload(payload, field));
+                    let moved_owner = checked_owner
+                        .and_then(|(field, _)| Self::take_field_from_payload(payload, field));
                     let (fields, requested_owner) = match moved_owner {
                         Some((fields, requested)) => (Some(fields), Some(requested)),
                         None => (None, None),
@@ -248,7 +251,7 @@ impl DbRequestHandler {
                         Err(refusal) => JsonOpResult::Response(refusal.reply()),
                     };
                 }
-                if let Some(owner_field) = owner_field {
+                if let Some((owner_field, uid)) = checked_owner {
                     if let Some(err) = controller.check_local_share_access(
                         entity,
                         id,
@@ -258,8 +261,17 @@ impl DbRequestHandler {
                     ) {
                         return JsonOpResult::Response(err);
                     }
-                    if let Some(err) =
-                        controller.refuse_owner_change_in_payload(entity, id, owner_field, payload)
+                    if let Some(err) = controller
+                        .refuse_owner_change_in_payload(entity, id, owner_field, payload)
+                        .or_else(|| {
+                            controller.refuse_grantee_reference_change(
+                                entity,
+                                id,
+                                owner_field,
+                                uid,
+                                payload,
+                            )
+                        })
                     {
                         return JsonOpResult::Response(err);
                     }

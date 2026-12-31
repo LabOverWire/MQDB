@@ -232,6 +232,27 @@ pub fn owner_change_refusal(
         .then(|| format!("the ownership field '{owner_field}' cannot be changed"))
 }
 
+#[must_use]
+pub fn grantee_reference_change_refusal<'f>(
+    stored: &Value,
+    owner_field: &str,
+    sender: &str,
+    reference_fields: impl IntoIterator<Item = &'f str>,
+    requested: &Value,
+) -> Option<String> {
+    if stored.get(owner_field).and_then(Value::as_str) == Some(sender) {
+        return None;
+    }
+    reference_fields
+        .into_iter()
+        .find(|field| {
+            requested
+                .get(*field)
+                .is_some_and(|value| stored.get(*field) != Some(value))
+        })
+        .map(|field| format!("the reference field '{field}' cannot be changed by a grantee"))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CreateOwnerRefusal {
     NotAnObject,
@@ -572,6 +593,39 @@ mod tests {
         assert_eq!(
             owner_change_refusal(&json!({"owner": "alice"}), "owner", &json!("bob")).as_deref(),
             Some("the ownership field 'owner' cannot be changed")
+        );
+    }
+
+    #[test]
+    fn grantee_reference_change_refusal_spares_the_owner_and_equal_values() {
+        let stored = json!({"owner": "alice", "parent_id": "a", "other_id": 7});
+        let refusal = |sender: &str, requested: Value| {
+            grantee_reference_change_refusal(
+                &stored,
+                "owner",
+                sender,
+                ["parent_id", "other_id"],
+                &requested,
+            )
+        };
+        assert_eq!(
+            refusal("carol", json!({"parent_id": "b"})).as_deref(),
+            Some("the reference field 'parent_id' cannot be changed by a grantee")
+        );
+        assert!(refusal("carol", json!({"other_id": "7"})).is_some());
+        assert!(refusal("carol", json!({"parent_id": null})).is_some());
+        assert!(refusal("carol", json!({"parent_id": "a", "other_id": 7})).is_none());
+        assert!(refusal("carol", json!({"title": "x"})).is_none());
+        assert!(refusal("alice", json!({"parent_id": "b"})).is_none());
+        assert!(
+            grantee_reference_change_refusal(
+                &json!({"owner": "alice"}),
+                "owner",
+                "carol",
+                ["parent_id"],
+                &json!({"parent_id": "b"}),
+            )
+            .is_some()
         );
     }
 

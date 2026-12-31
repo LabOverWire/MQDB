@@ -182,7 +182,7 @@ impl Database {
         Ok(())
     }
 
-    async fn self_reference_fields(&self, entity: &str) -> Vec<String> {
+    pub(crate) async fn self_reference_fields(&self, entity: &str) -> Vec<String> {
         let mut fields = BTreeSet::new();
         for rel in self.list_relationships(entity).await {
             if rel.target_entity == entity {

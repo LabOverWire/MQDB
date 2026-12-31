@@ -3273,6 +3273,7 @@ mod change_events;
 mod deferred_reply;
 mod forwarded_unique_quorum;
 mod forwarded_write;
+mod grantee_reference;
 mod location_claims;
 mod lost_snapshot_request;
 mod missing_record;

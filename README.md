@@ -437,6 +437,8 @@ A create from a non-admin sets the owner field to the sender when the payload le
 
 An update can't change a record's owner field unless it comes from an admin: an owner or `edit` grantee gets a 403 and nothing is applied, while a value equal to the stored one is allowed. In agent mode an admin with an unlocked vault gets the 403 too, and an `edit` grantee with an unlocked vault gets a 400 for any update.
 
+An `edit` grantee also can't change a field that a cascading `share` follows: a self-reference of the entity, which is a relationship registered with `Database::add_relationship` or a foreign key whose target is the same entity in agent mode, and such a foreign key in cluster mode. The update gets a 403 (`the reference field 'x' cannot be changed by a grantee`) and nothing is applied, even when it also changes other fields; `_version` stays and no change event is sent. Setting such a field on a record that has none counts as a change. A value equal to the stored one is allowed, compared as JSON. The owner and admins can still change these fields. The check runs on the record being updated, on the partition's primary in a cluster.
+
 An owner can share any ownership-enabled entity (the motivating case is diagrams) with a named user at `view` or `edit`. Grants are stored in a server-managed `_shares` entity that is **not** reachable via generic CRUD — mutate them only through these topics. Agent and cluster mode both support them (see the cluster notes below); the embedded WASM build rejects these operations. Design: [docs/design/diagram-sharing.md](docs/design/diagram-sharing.md); manual tests: [docs/testing/17-sharing.md](docs/testing/17-sharing.md).
 
 | Topic | Action |

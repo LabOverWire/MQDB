@@ -96,6 +96,9 @@ pub enum Error {
     #[error("{0}")]
     OwnerChangeRefused(String),
 
+    #[error("{0}")]
+    ReferenceChangeRefused(String),
+
     #[error("precondition failed: {0}")]
     PreconditionFailed(String),
 

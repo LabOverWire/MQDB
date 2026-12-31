@@ -90,6 +90,15 @@ mqdb read docs b1                          # carol: ok, alice's cascade does not
 mqdb share docs d4 dave                    # admin: resources_shared 2, resources_skipped 0
 mqdb read docs b1                          # dave: ok
 
+mqdb create docs -d '{"id":"priv","userId":"alice","title":"Private"}'       # alice
+mqdb create docs -d '{"id":"d5","userId":"alice","title":"D5"}'               # alice
+mqdb share docs d5 carol --permission edit --no-cascade                       # alice
+mqdb update docs d5 -d '{"ref":"priv"}'    # carol: 403, the reference field 'ref' cannot be changed by a grantee
+mqdb update docs d5 -d '{"title":"E"}'     # carol: ok
+mqdb share docs d5 carol                   # alice: resources_shared 1
+mqdb read docs priv                        # carol: 403
+mqdb update docs d5 -d '{"ref":"priv"}'    # alice: ok, the owner can change it
+
 mqdb unshare docs d1 bob                   # alice
 mqdb read docs d1                          # bob: 403
 mqdb share docs d1 bob                     # alice
@@ -187,6 +196,7 @@ mqdb read docs "$D2" --broker 127.0.0.1:1884          # dave: ok
 
 - [ ] View grant allows read, denies update; edit grant allows update; delete stays owner-only
 - [ ] Edit grantee's update that changes the owner field returns 403 and applies nothing; the same value as the stored owner is allowed (agent mode with the grantee's vault unlocked: 400 `forbidden` for any update)
+- [ ] Edit grantee's update that changes a self-reference field (`ref`) returns 403 and applies nothing; the owner and admins can change it
 - [ ] Only the owner or an admin can share or list `shares`; `shared` returns the granted records
 - [ ] Cascade grants the referenced record; `--no-cascade` grants only the named record
 - [ ] Cascade skips a referenced record the sharer does not own (`resources_skipped`), unless the sharer is an admin; a non-admin's cascading unshare leaves its grants alone

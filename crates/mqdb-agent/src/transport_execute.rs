@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::database::{
-    CallerContext, Database, DerivedAccess, ListQuery, ReadAccess, RowScope, UpdatePrecondition,
-    refuses_direct_access,
+    CallerContext, Database, DerivedAccess, GranteeFrozenReferences, ListQuery, ReadAccess,
+    RowScope, UpdatePrecondition, refuses_direct_access,
 };
 use mqdb_core::transport::{Request, Response, VaultConstraintData};
 use mqdb_core::types::{
@@ -143,7 +143,7 @@ impl Database {
                 mut fields,
                 expected_version,
             } => {
-                let frozen_owner_field = match ownership.evaluate(&entity, sender) {
+                let checked_owner = match ownership.evaluate(&entity, sender) {
                     OwnershipDecision::Check {
                         owner_field,
                         sender: uid,
@@ -154,7 +154,7 @@ impl Database {
                         {
                             return e.into();
                         }
-                        Some(owner_field)
+                        Some((owner_field, uid))
                     }
                     OwnershipDecision::Derive {
                         parent_entity,
@@ -184,6 +184,16 @@ impl Database {
                     }
                     OwnershipDecision::Allowed => None,
                 };
+                let reference_fields = match checked_owner {
+                    Some(_) => self.self_reference_fields(&entity).await,
+                    None => Vec::new(),
+                };
+                let grantee_frozen_references =
+                    checked_owner.map(|(owner_field, uid)| GranteeFrozenReferences {
+                        owner_field,
+                        sender: uid,
+                        reference_fields: &reference_fields,
+                    });
                 let update_constraint = match vault_constraint {
                     Some(VaultConstraintData::Update(new_data, old_data)) => {
                         Some((new_data, old_data))
@@ -203,7 +213,8 @@ impl Database {
                         update_constraint,
                         UpdatePrecondition {
                             expected_version,
-                            frozen_owner_field,
+                            frozen_owner_field: checked_owner.map(|(owner_field, _)| owner_field),
+                            grantee_frozen_references,
                         },
                         &caller,
                     )
