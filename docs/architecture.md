@@ -911,10 +911,10 @@ filters = [
 **Purpose:** Automatic cleanup of time-limited data (sessions, caches)
 
 **Mechanism:**
-1. Background task runs at configurable interval (default: disabled)
+1. Background task runs at a configurable interval (default: every 60 seconds)
 2. Scans all entities with `_expires_at` field
-3. Deletes expired entities (current time > expiration)
-4. Dispatches delete events for each expired entity
+3. Deletes each expired entity (expiration <= current time) through the delete path, as a delete with no sender: FK cascade and set-null run, a `restrict` reference keeps the entity until a later sweep, and the share grants of every removed entity are cleared
+4. Dispatches a delete event for each removed entity and an update event for each entity whose field was set to null
 
 **Usage:**
 ```rust

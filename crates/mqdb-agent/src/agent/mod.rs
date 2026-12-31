@@ -208,6 +208,8 @@ impl MqdbAgent {
     #[must_use]
     pub fn with_ownership_config(mut self, config: mqdb_core::types::OwnershipConfig) -> Self {
         self.ownership_config = Arc::new(config);
+        self.db
+            .set_expiry_ownership(Arc::clone(&self.ownership_config));
         self
     }
 

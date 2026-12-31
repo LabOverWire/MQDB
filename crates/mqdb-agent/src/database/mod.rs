@@ -8,6 +8,8 @@ mod query;
 mod schema_ops;
 mod sharing;
 mod subscriptions;
+#[cfg(test)]
+mod ttl_expiry_tests;
 
 pub(crate) use backup::BACKUPS_DIR;
 pub use backup::is_valid_backup_name;
@@ -26,6 +28,7 @@ use mqdb_core::outbox::Outbox;
 use mqdb_core::relationship::RelationshipRegistry;
 use mqdb_core::schema::SchemaRegistry;
 use mqdb_core::storage::Storage;
+use mqdb_core::types::OwnershipConfig;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tokio::sync::{Mutex, RwLock, watch};
@@ -54,6 +57,7 @@ pub struct Database {
     entity_names: Arc<RwLock<HashSet<String>>>,
     config: Arc<DatabaseConfig>,
     shutdown_tx: watch::Sender<bool>,
+    expiry_ownership: watch::Sender<Arc<OwnershipConfig>>,
     background_handles: Arc<std::sync::Mutex<Vec<JoinHandle<()>>>>,
 }
 
@@ -146,19 +150,7 @@ impl Database {
 
         registry.load().await?;
 
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
-        let handles = Self::spawn_background_tasks(&background::BackgroundDeps {
-            config: &config,
-            outbox: &outbox,
-            dispatcher: &dispatcher,
-            storage: &storage,
-            index_manager: &index_manager,
-            constraint_manager: &constraint_manager,
-            consumer_groups: &consumer_groups,
-            shutdown_rx: &shutdown_rx,
-        });
-
-        Ok(Self {
+        let db = Self {
             storage,
             registry,
             dispatcher,
@@ -171,9 +163,20 @@ impl Database {
             consumer_groups,
             entity_names,
             config: Arc::new(config),
-            shutdown_tx,
-            background_handles: Arc::new(std::sync::Mutex::new(handles)),
-        })
+            shutdown_tx: watch::Sender::new(false),
+            expiry_ownership: watch::Sender::new(Arc::new(OwnershipConfig::default())),
+            background_handles: Arc::new(std::sync::Mutex::new(Vec::new())),
+        };
+        let handles = db.spawn_background_tasks();
+        db.background_handles
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extend(handles);
+        Ok(db)
+    }
+
+    pub(crate) fn set_expiry_ownership(&self, ownership: Arc<OwnershipConfig>) {
+        self.expiry_ownership.send_replace(ownership);
     }
 
     pub fn shutdown(&self) {
@@ -257,10 +260,13 @@ impl Database {
 impl Drop for Database {
     fn drop(&mut self) {
         self.shutdown_tx.send_replace(true);
-        if let Ok(mut handles) = self.background_handles.lock() {
-            for handle in handles.drain(..) {
-                handle.abort();
-            }
+        let handles: Vec<_> = self
+            .background_handles
+            .lock()
+            .map(|mut guard| guard.drain(..).collect())
+            .unwrap_or_default();
+        for handle in handles {
+            handle.abort();
         }
     }
 }

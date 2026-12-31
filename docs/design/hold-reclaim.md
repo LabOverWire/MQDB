@@ -72,12 +72,13 @@ disconnect and every hard crash. Today it is broken in two (agent) / four (clust
   unblocks before the sweep. A short sweep interval covers the common case without this.
 
 Known limitations of the agent sweep (PR 1a), deliberate / pre-existing:
-- **No FK cascade.** The reap releases the *reaped row's* unique guards but does not run
-  FK cascade / set-null / restrict, so expiring a TTL'd row that is an FK *parent* orphans
-  its children and leaves the children's guards. This is pre-existing (the old sweep also
-  bare-removed) and does not affect holds (leaf entities); wiring the sweep through the
-  full `validate_delete` cascade path is a follow-up (and the cluster rewire in 1b needs it
-  too).
+- **FK actions and grants (since #253 and #501).** The reap now runs the delete path with
+  no sender and the scanned bytes as its precondition, so it applies FK cascade and
+  set-null, clears the share grants of the reaped row and of every row the cascade
+  removes, and leaves a row that a `restrict` reference still holds until the next sweep
+  after that reference is gone. Before, it did none of this, which orphaned the children
+  of an expired FK parent and let a row recreated under the same id inherit the old
+  grants.
 - **Per-row batches on purpose.** Each expired row is reaped in its own batch so a single
   concurrently-renewed row (failing `expect_value`) doesn't abort the rest — this trades one
   commit for N. A grouped-commit fast path for the no-contention case is a possible later
@@ -89,8 +90,8 @@ Known limitations of the agent sweep (PR 1a), deliberate / pre-existing:
 
 Cluster sweep (PR 1b) additional semantics:
 - **Generic reap, no FK cascade.** `reap_expired_ttl` reaps any entity carrying
-  `_expires_at`, not only leaf `holds`, and (like the agent) does not run FK
-  cascade/set-null/restrict. TTL on a non-leaf FK parent therefore breaks referential
+  `_expires_at`, not only leaf `holds`, and (unlike the agent since #501) does not run
+  FK cascade/set-null/restrict. TTL on a non-leaf FK parent therefore breaks referential
   integrity silently (pre-existing; the old raw-remove sweep also skipped cascade). Use
   TTL only on leaf entities until the cascade follow-up.
 - **Primary-gated + capped.** Only the data-partition primary reaps; the delete replicates
