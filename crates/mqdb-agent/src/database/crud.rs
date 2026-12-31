@@ -15,8 +15,8 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
 use mqdb_core::types::{
-    AccessLevel, OwnershipConfig, OwnershipDecision, SHARES_ENTITY, derived_parent_change_refusal,
-    owner_change_refusal,
+    AccessLevel, OwnershipConfig, OwnershipDecision, OwningAncestor, SHARES_ENTITY,
+    derived_parent_change_refusal, owner_change_refusal,
 };
 
 const MAX_WRITE_ATTEMPTS: u32 = 32;
@@ -58,11 +58,10 @@ pub(crate) struct ReadAccess<'a> {
 }
 
 pub(crate) struct VisibleChildren<'a> {
-    parent_entity: &'a str,
     fk_field: &'a str,
     sender: &'a str,
-    parent_owner_field: Option<&'a str>,
-    shared_parents: HashSet<String>,
+    ancestor: Option<OwningAncestor<'a>>,
+    shared_ancestors: HashSet<String>,
     decided: HashMap<String, bool>,
 }
 
@@ -71,15 +70,24 @@ impl VisibleChildren<'_> {
         let Some(parent_id) = row.get(self.fk_field).and_then(Value::as_str) else {
             return Ok(false);
         };
-        let Some(owner_field) = self.parent_owner_field else {
+        let Some(ancestor) = &self.ancestor else {
             return Ok(true);
         };
         if let Some(visible) = self.decided.get(parent_id) {
             return Ok(*visible);
         }
-        let visible = match db.is_owner(self.parent_entity, parent_id, owner_field, self.sender) {
-            Ok(owned) => owned || self.shared_parents.contains(parent_id),
-            Err(Error::NotFound { .. }) => false,
+        let decision = db.ancestor_id(ancestor, parent_id).and_then(|ancestor_id| {
+            db.is_owner(
+                ancestor.entity,
+                &ancestor_id,
+                ancestor.owner_field,
+                self.sender,
+            )
+            .map(|owned| owned || self.shared_ancestors.contains(&ancestor_id))
+        });
+        let visible = match decision {
+            Ok(visible) => visible,
+            Err(Error::NotFound { .. } | Error::Validation(_)) => false,
             Err(e) => return Err(e),
         };
         self.decided.insert(parent_id.to_string(), visible);
@@ -876,18 +884,16 @@ impl Database {
         sender: &'a str,
         ownership: &'a OwnershipConfig,
     ) -> Result<VisibleChildren<'a>> {
-        let parent_owner_field = ownership.owner_field(parent_entity);
-        let shared_parents = if parent_owner_field.is_some() {
-            self.shared_resources(parent_entity, sender)?
-        } else {
-            HashSet::new()
+        let ancestor = ownership.owning_ancestor(parent_entity);
+        let shared_ancestors = match &ancestor {
+            Some(ancestor) => self.shared_resources(ancestor.entity, sender)?,
+            None => HashSet::new(),
         };
         Ok(VisibleChildren {
-            parent_entity,
             fk_field,
             sender,
-            parent_owner_field,
-            shared_parents,
+            ancestor,
+            shared_ancestors,
             decided: HashMap::new(),
         })
     }
@@ -936,13 +942,33 @@ impl Database {
         required: AccessLevel,
         ownership: &OwnershipConfig,
     ) -> Result<()> {
-        match ownership.owner_field(parent_entity) {
-            Some(owner_field) => {
-                self.check_access(parent_entity, parent_id, owner_field, sender, required)
-                    .await
+        match ownership.owning_ancestor(parent_entity) {
+            Some(ancestor) => {
+                let ancestor_id = self.ancestor_id(&ancestor, parent_id)?;
+                self.check_access(
+                    ancestor.entity,
+                    &ancestor_id,
+                    ancestor.owner_field,
+                    sender,
+                    required,
+                )
+                .await
             }
             None => Ok(()),
         }
+    }
+
+    pub(crate) fn ancestor_id(
+        &self,
+        ancestor: &OwningAncestor<'_>,
+        parent_id: &str,
+    ) -> Result<String> {
+        ancestor
+            .via
+            .iter()
+            .try_fold(parent_id.to_string(), |id, (entity, fk_field)| {
+                self.parent_ref(entity, &id, fk_field)
+            })
     }
 
     pub async fn check_derived_access(

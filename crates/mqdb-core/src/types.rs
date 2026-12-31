@@ -120,7 +120,8 @@ impl OwnershipConfig {
     /// with a derivation inherits its access from the referenced parent record.
     ///
     /// # Errors
-    /// Returns an error if any pair is not in `child=field>parent` format.
+    /// Returns an error if any pair is not in `child=field>parent` format, or if the
+    /// derivations form a cycle.
     pub fn with_derivations(mut self, spec: &str) -> Result<Self, String> {
         for pair in spec.split(',') {
             let pair = pair.trim();
@@ -139,7 +140,41 @@ impl OwnershipConfig {
             self.derivations
                 .insert(child.to_string(), (field.to_string(), parent.to_string()));
         }
-        Ok(self)
+        match self.derivation_cycle() {
+            Some(entity) => Err(format!(
+                "invalid derivation spec: the derivation of '{entity}' leads back into a cycle"
+            )),
+            None => Ok(self),
+        }
+    }
+
+    fn derivation_cycle(&self) -> Option<&str> {
+        self.derivations.keys().map(String::as_str).find(|start| {
+            std::iter::successors(Some(*start), |entity| {
+                self.derivation(entity).map(|(_, parent)| parent)
+            })
+            .nth(self.derivations.len() + 1)
+            .is_some()
+        })
+    }
+
+    #[must_use]
+    pub fn owning_ancestor<'a>(&'a self, entity: &'a str) -> Option<OwningAncestor<'a>> {
+        let mut via = Vec::with_capacity(self.derivations.len());
+        let mut current = entity;
+        for _ in 0..=self.derivations.len() {
+            if let Some(owner_field) = self.owner_field(current) {
+                return Some(OwningAncestor {
+                    via,
+                    entity: current,
+                    owner_field,
+                });
+            }
+            let (fk_field, parent) = self.derivation(current)?;
+            via.push((current, fk_field));
+            current = parent;
+        }
+        None
     }
 
     /// The `(fk_field, parent_entity)` a child entity derives its access from.
@@ -207,6 +242,13 @@ impl OwnershipConfig {
             None => OwnershipDecision::Allowed,
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwningAncestor<'a> {
+    pub via: Vec<(&'a str, &'a str)>,
+    pub entity: &'a str,
+    pub owner_field: &'a str,
 }
 
 pub enum OwnershipDecision<'a, 'b> {
@@ -602,6 +644,52 @@ mod tests {
                 .as_deref(),
             Some("the derived parent field 'diagramId' cannot be changed")
         );
+    }
+
+    #[test]
+    fn derivation_cycles_are_refused() {
+        let derive = |spec: &str| OwnershipConfig::default().with_derivations(spec);
+        assert!(derive("a=x>b,b=y>a").is_err());
+        assert!(derive("a=x>a").is_err());
+        assert!(derive("a=x>b,b=y>c,c=z>b").is_err());
+        assert!(derive("ports=nodeId>nodes,nodes=diagramId>diagrams").is_ok());
+        assert!(derive("a=x>c,b=y>c").is_ok());
+        let chained = derive("a=x>b").and_then(|config| config.with_derivations("b=y>a"));
+        assert!(chained.is_err());
+        assert!(
+            derive("a=x>b,b=y>a")
+                .err()
+                .is_some_and(|e| e.contains("cycle"))
+        );
+    }
+
+    #[test]
+    fn owning_ancestor_follows_the_chain_to_the_first_owned_entity() {
+        let config = OwnershipConfig::parse("diagrams=userId,nodes=creator")
+            .and_then(|config| {
+                config.with_derivations(
+                    "ports=nodeId>nodes,nodes=diagramId>diagrams,pins=portId>ports,tags=itemId>plain",
+                )
+            })
+            .expect("valid config");
+        assert_eq!(
+            config.owning_ancestor("pins"),
+            Some(OwningAncestor {
+                via: vec![("pins", "portId"), ("ports", "nodeId")],
+                entity: "nodes",
+                owner_field: "creator",
+            })
+        );
+        assert_eq!(
+            config.owning_ancestor("diagrams"),
+            Some(OwningAncestor {
+                via: vec![],
+                entity: "diagrams",
+                owner_field: "userId",
+            })
+        );
+        assert_eq!(config.owning_ancestor("tags"), None);
+        assert_eq!(config.owning_ancestor("plain"), None);
     }
 
     #[test]
