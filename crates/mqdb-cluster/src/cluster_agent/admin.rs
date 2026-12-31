@@ -365,24 +365,44 @@ impl ClusteredAgent {
     }
 
     async fn handle_schema_set(&self, entity: &str, payload: &[u8]) -> Response {
-        let schema_data: serde_json::Value = match serde_json::from_slice(payload) {
-            Ok(v) => v,
-            Err(e) => return Response::error(ErrorCode::BadRequest, e.to_string()),
+        let fields = if payload.is_empty() {
+            Ok(Value::Null)
+        } else {
+            serde_json::from_slice(payload)
         };
-
-        let schema_bytes = serde_json::to_vec(&schema_data).unwrap_or_default();
+        let schema = match fields
+            .and_then(|fields| mqdb_core::schema::Schema::from_field_map(entity, fields))
+        {
+            Ok(schema) => schema,
+            Err(parse_error) => {
+                return Response::error(ErrorCode::BadRequest, parse_error.to_string());
+            }
+        };
+        let schema_bytes = match serde_json::to_vec(&schema) {
+            Ok(bytes) => bytes,
+            Err(encode_error) => {
+                return Response::error(ErrorCode::Internal, encode_error.to_string());
+            }
+        };
         let mut ctrl = self.controller.write().await;
 
-        if ctrl.schema_get(entity).is_some() {
-            match ctrl.schema_update(entity, &schema_bytes).await {
-                Ok(_) => Response::ok(json!({"message": "schema updated"})),
-                Err(e) => Response::error(ErrorCode::Internal, e.to_string()),
-            }
+        let (stored, message) = if ctrl.schema_get(entity).is_some() {
+            (
+                ctrl.schema_update(entity, &schema_bytes).await,
+                "schema updated",
+            )
         } else {
-            match ctrl.schema_register(entity, &schema_bytes).await {
-                Ok(_) => Response::ok(json!({"message": "schema set"})),
-                Err(e) => Response::error(ErrorCode::Internal, e.to_string()),
+            (
+                ctrl.schema_register(entity, &schema_bytes).await,
+                "schema set",
+            )
+        };
+        match stored {
+            Ok(_) => Response::ok(json!({"message": message})),
+            Err(too_large @ crate::cluster::db::SchemaStoreError::TooLarge) => {
+                Response::error(ErrorCode::PayloadTooLarge, too_large.to_string())
             }
+            Err(store_error) => Response::error(ErrorCode::Internal, store_error.to_string()),
         }
     }
 
@@ -405,9 +425,16 @@ impl ClusteredAgent {
         }
     }
 
-    async fn stored_schema(&self, entity: &str) -> Option<mqdb_core::schema::Schema> {
+    async fn stored_schema(
+        &self,
+        entity: &str,
+    ) -> Option<Result<mqdb_core::schema::Schema, Response>> {
         let cluster_schema = self.controller.read().await.schema_get(entity)?;
-        serde_json::from_slice(&cluster_schema.data).ok()
+        Some(
+            cluster_schema
+                .parsed()
+                .map_err(|unreadable| Response::error(ErrorCode::Internal, unreadable.to_string())),
+        )
     }
 
     async fn missing_schema_field(
@@ -415,19 +442,23 @@ impl ClusteredAgent {
         entity: &str,
         field: &str,
         context: &str,
-    ) -> Option<String> {
-        let schema = self.stored_schema(entity).await?;
+    ) -> Option<Response> {
+        let schema = match self.stored_schema(entity).await? {
+            Ok(schema) => schema,
+            Err(refusal) => return Some(refusal),
+        };
         if field == "id" || schema.fields.contains_key(field) {
             return None;
         }
-        Some(
+        Some(Response::error(
+            ErrorCode::BadRequest,
             mqdb_core::Error::SchemaViolation {
                 entity: entity.to_string(),
                 field: field.to_string(),
                 reason: format!("{context} field does not exist in schema"),
             }
             .to_string(),
-        )
+        ))
     }
 
     async fn foreign_key_schema_conflict(
@@ -437,18 +468,18 @@ impl ClusteredAgent {
         target_entity: &str,
         target_field: &str,
         on_delete: crate::cluster::db::OnDeleteAction,
-    ) -> Option<String> {
-        if let Some(msg) = self
+    ) -> Option<Response> {
+        if let Some(refusal) = self
             .missing_schema_field(entity, field, "foreign key")
             .await
         {
-            return Some(msg);
+            return Some(refusal);
         }
-        if let Some(msg) = self
+        if let Some(refusal) = self
             .missing_schema_field(target_entity, target_field, "foreign key")
             .await
         {
-            return Some(msg);
+            return Some(refusal);
         }
         if on_delete == crate::cluster::db::OnDeleteAction::SetNull {
             return self.set_null_schema_conflict(entity, field).await;
@@ -456,13 +487,17 @@ impl ClusteredAgent {
         None
     }
 
-    async fn set_null_schema_conflict(&self, entity: &str, field: &str) -> Option<String> {
-        let schema = self.stored_schema(entity).await?;
+    async fn set_null_schema_conflict(&self, entity: &str, field: &str) -> Option<Response> {
+        let schema = match self.stored_schema(entity).await? {
+            Ok(schema) => schema,
+            Err(refusal) => return Some(refusal),
+        };
         let field_def = schema.fields.get(field)?;
         if field_def.field_type == mqdb_core::schema::FieldType::Null {
             return None;
         }
-        Some(
+        Some(Response::error(
+            ErrorCode::BadRequest,
             mqdb_core::Error::SchemaViolation {
                 entity: entity.to_string(),
                 field: field.to_string(),
@@ -472,7 +507,7 @@ impl ClusteredAgent {
                 ),
             }
             .to_string(),
-        )
+        ))
     }
 
     async fn constraint_exists(&self, entity: &str, name: &str) -> bool {
@@ -574,8 +609,8 @@ impl ClusteredAgent {
                 "constraint already exists",
             ));
         }
-        if let Some(msg) = self.missing_schema_field(entity, field, "index").await {
-            return AdminReply::Ready(Response::error(ErrorCode::BadRequest, msg));
+        if let Some(refusal) = self.missing_schema_field(entity, field, "index").await {
+            return AdminReply::Ready(refusal);
         }
         let scan = self
             .controller
@@ -624,11 +659,11 @@ impl ClusteredAgent {
             );
         };
 
-        if let Some(msg) = self
+        if let Some(refusal) = self
             .foreign_key_schema_conflict(entity, field, target_entity, target_field, on_delete)
             .await
         {
-            return Response::error(ErrorCode::BadRequest, msg);
+            return refusal;
         }
 
         let Some(constraint) = crate::cluster::db::ClusterConstraint::foreign_key(
@@ -1613,10 +1648,9 @@ mod tests {
         }
 
         async fn set_schema(&self, entity: &str, fields: &Value) {
-            let schema = json!({"entity": entity, "fields": fields});
             let reply = self
                 .agent
-                .handle_schema_set(entity, &serde_json::to_vec(&schema).unwrap())
+                .handle_schema_set(entity, &serde_json::to_vec(fields).unwrap())
                 .await;
             assert!(
                 matches!(reply, mqdb_core::transport::Response::Ok { .. }),
@@ -1680,6 +1714,149 @@ mod tests {
             "target_entity": target,
             "target_field": target_field,
         })
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_cli_format_schema_is_stored_in_the_struct_form_the_checks_read() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let harness = ConstraintHarness::start(data_dir.path());
+        harness
+            .set_schema(
+                "docs",
+                &json!({"title": {"type": "string", "required": true}, "status": {"type": "string", "default": "draft"}}),
+            )
+            .await;
+        harness
+            .set_schema("docs", &json!({"title": {"type": "number"}}))
+            .await;
+
+        let stored = harness.agent.controller.read().await.schema_get("docs");
+        let schema: mqdb_core::schema::Schema = serde_json::from_slice(
+            &stored
+                .map(|cluster_schema| cluster_schema.data)
+                .unwrap_or_default(),
+        )
+        .unwrap();
+        let expected = mqdb_core::schema::Schema::new("docs").add_field(
+            mqdb_core::schema::FieldDefinition::new("title", mqdb_core::schema::FieldType::Number),
+        );
+        assert_eq!(
+            (schema.entity, schema.fields),
+            (expected.entity, expected.fields)
+        );
+        harness.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_schema_payload_agent_mode_refuses_is_refused_and_not_stored() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let harness = ConstraintHarness::start(data_dir.path());
+        let cases = [
+            (
+                json!({"title": "string"}),
+                "invalid type: string \"string\", expected struct FieldDefinition",
+            ),
+            (
+                json!({"entity": "docs", "fields": {"title": {"field_type": "String"}}}),
+                "invalid type: string \"docs\", expected struct FieldDefinition",
+            ),
+            (
+                json!({"title": {"type": "text"}}),
+                "unknown variant `text`, expected one of `String`, `string`, `Number`, `number`, `Boolean`, `boolean`, `Array`, `array`, `Object`, `object`, `Null`, `null`",
+            ),
+            (json!([1]), "invalid type: sequence, expected a map"),
+        ];
+        for (payload, message) in cases {
+            let reply = harness
+                .agent
+                .handle_schema_set("docs", &serde_json::to_vec(&payload).unwrap())
+                .await;
+            assert_refused(&reply, message);
+        }
+        let empty = harness.agent.handle_schema_set("docs", b"").await;
+        assert_refused(&empty, "invalid type: null, expected a map");
+        assert!(
+            harness
+                .agent
+                .controller
+                .read()
+                .await
+                .schema_get("docs")
+                .is_none()
+        );
+        harness.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_schema_whose_entity_name_cannot_be_stored_is_refused_with_413() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let harness = ConstraintHarness::start(data_dir.path());
+        let entity = "e".repeat(usize::from(u16::MAX) + 1);
+        let reply = harness
+            .agent
+            .handle_schema_set(&entity, br#"{"title":{"type":"string"}}"#)
+            .await;
+        match reply {
+            mqdb_core::transport::Response::Error { code, message } => assert_eq!(
+                (code, message.as_str()),
+                (413, "the schema or its entity name is too large to store")
+            ),
+            mqdb_core::transport::Response::Ok { data } => {
+                panic!("expected a 413 refusal, got ok: {data}")
+            }
+        }
+        assert!(
+            harness
+                .agent
+                .controller
+                .read()
+                .await
+                .schema_get(&entity)
+                .is_none()
+        );
+        harness.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn constraint_adds_over_an_unreadable_stored_schema_answer_500() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let harness = ConstraintHarness::start(data_dir.path());
+        harness
+            .agent
+            .controller
+            .write()
+            .await
+            .schema_register("docs", br#"{"title":"string"}"#)
+            .await
+            .unwrap();
+        let unique = harness
+            .add(
+                "docs",
+                &json!({"type": "unique", "name": "uniq_title", "fields": ["title"]}),
+            )
+            .await;
+        let fk_source = harness
+            .add("docs", &foreign_key("docs_fk", "title", "users", "id"))
+            .await;
+        let fk_target = harness
+            .add("posts", &foreign_key("posts_fk", "doc_id", "docs", "id"))
+            .await;
+        let unreadable = "stored schema for 'docs' cannot be read (invalid type: string \"string\", expected struct FieldDefinition); set the schema again";
+        let refusal = |reply: mqdb_core::transport::Response| match reply {
+            mqdb_core::transport::Response::Error { code, message } => (code, message),
+            mqdb_core::transport::Response::Ok { data } => (200, data.to_string()),
+        };
+        assert_eq!(
+            [refusal(unique), refusal(fk_source), refusal(fk_target)],
+            [
+                (500, unreadable.to_string()),
+                (500, unreadable.to_string()),
+                (500, unreadable.to_string()),
+            ]
+        );
+        assert!(harness.names("docs").await.is_empty());
+        assert!(harness.names("posts").await.is_empty());
+        harness.stop().await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

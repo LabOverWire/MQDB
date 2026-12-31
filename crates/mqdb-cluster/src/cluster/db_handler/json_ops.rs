@@ -2,11 +2,13 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 use super::super::PartitionId;
-use super::super::db::{self, data_partition};
+use super::super::db::{self, UnreadableSchema, data_partition};
 use super::super::db_topic::DbTopicOperation;
 #[cfg(feature = "http-api")]
 use super::super::node_controller::ShareResolveContinuation;
-use super::super::node_controller::db_ops::{EventOrigin, FkDeletePlan, ForwardedJsonRequest};
+use super::super::node_controller::db_ops::{
+    DeleteRequester, EventOrigin, FkDeletePlan, ForwardedJsonRequest,
+};
 use super::super::node_controller::{
     FkCheckContinuation, FkDeleteContinuation, NodeController, PendingFkDeleteWork, PendingFkWork,
     PendingUniqueWork, PendingUpdate, RemoteReserveResult, UniqueCheckContinuation,
@@ -66,10 +68,14 @@ impl DbRequestHandler {
         entity: &str,
         data: &Value,
     ) -> Option<Vec<u8>> {
-        let cluster_schema = controller.stores().schema_get(entity)?;
-        let schema: mqdb_core::schema::Schema = match serde_json::from_slice(&cluster_schema.data) {
-            Ok(s) => s,
-            Err(_) => return None,
+        let schema = match controller.stores().schema_get(entity)?.parsed() {
+            Ok(schema) => schema,
+            Err(unreadable) => {
+                return Some(Self::json_error(
+                    UnreadableSchema::CODE,
+                    &unreadable.to_string(),
+                ));
+            }
         };
         if let Err(e) = schema.validate(data) {
             return Some(Self::json_error(400, &e.to_string()));
@@ -82,10 +88,14 @@ impl DbRequestHandler {
         entity: &str,
         filters: &[mqdb_core::Filter],
     ) -> Option<Vec<u8>> {
-        let cluster_schema = controller.stores().schema_get(entity)?;
-        let schema: mqdb_core::schema::Schema = match serde_json::from_slice(&cluster_schema.data) {
-            Ok(s) => s,
-            Err(_) => return None,
+        let schema = match controller.stores().schema_get(entity)?.parsed() {
+            Ok(schema) => schema,
+            Err(unreadable) => {
+                return Some(Self::json_error(
+                    UnreadableSchema::CODE,
+                    &unreadable.to_string(),
+                ));
+            }
         };
         for filter in filters {
             if filter.field != "id" && !schema.fields.contains_key(&filter.field) {
@@ -107,9 +117,8 @@ impl DbRequestHandler {
         fields: &[String],
     ) -> Option<Vec<u8>> {
         let cluster_schema = controller.stores().schema_get(entity)?;
-        let msg =
-            helpers::validate_projection_against_schema(&cluster_schema.data, entity, fields)?;
-        Some(Self::json_error(400, &msg))
+        helpers::validate_projection_against_schema(&cluster_schema, fields)
+            .map(|(code, message)| Self::json_error(code, &message))
     }
 
     pub(super) async fn handle_json_operation<T: ClusterTransport>(
@@ -1262,6 +1271,7 @@ impl DbRequestHandler {
             id,
             &all_results,
             EventOrigin::new(sender, client_id),
+            DeleteRequester::Client,
         ) {
             Ok(plan) => plan,
             Err(payload) => return JsonOpResult::Response(payload),
@@ -1727,6 +1737,7 @@ impl DbRequestHandler {
                     &id,
                     &side_effects,
                     EventOrigin::new(sender.as_deref(), client_id.as_deref()),
+                    DeleteRequester::Client,
                 ) {
                     Ok(plan) => plan,
                     Err(payload) => {
