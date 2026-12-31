@@ -15,7 +15,8 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
 use mqdb_core::types::{
-    AccessLevel, OwnershipConfig, OwnershipDecision, SHARES_ENTITY, owner_change_refusal,
+    AccessLevel, OwnershipConfig, OwnershipDecision, SHARES_ENTITY, derived_parent_change_refusal,
+    owner_change_refusal,
 };
 
 const MAX_WRITE_ATTEMPTS: u32 = 32;
@@ -106,10 +107,31 @@ pub struct CallerContext<'a> {
     pub scope_config: &'a ScopeConfig,
 }
 
+#[derive(Clone, Copy)]
+pub enum FrozenField<'a> {
+    Owner(&'a str),
+    DerivedParent(&'a str),
+}
+
+impl FrozenField<'_> {
+    fn refusal(self, stored: &Value, fields: &Value) -> Option<Error> {
+        match self {
+            FrozenField::Owner(field) => fields
+                .get(field)
+                .and_then(|requested| owner_change_refusal(stored, field, requested))
+                .map(Error::OwnerChangeRefused),
+            FrozenField::DerivedParent(field) => fields
+                .get(field)
+                .and_then(|requested| derived_parent_change_refusal(stored, field, requested))
+                .map(Error::DerivedParentChangeRefused),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 pub struct UpdatePrecondition<'a> {
     pub expected_version: Option<u64>,
-    pub frozen_owner_field: Option<&'a str>,
+    pub frozen_field: Option<FrozenField<'a>>,
 }
 
 impl Database {
@@ -349,7 +371,7 @@ impl Database {
             update_constraint_data,
             UpdatePrecondition {
                 expected_version,
-                frozen_owner_field: None,
+                frozen_field: None,
             },
             caller,
         )
@@ -404,12 +426,11 @@ impl Database {
 
         let existing_entity =
             Entity::deserialize(entity_name.to_string(), id.to_string(), &existing_data)?;
-        if let Some(owner_field) = precondition.frozen_owner_field
-            && let Some(requested) = fields.get(owner_field)
-            && let Some(message) =
-                owner_change_refusal(&existing_entity.data, owner_field, requested)
+        if let Some(refusal) = precondition
+            .frozen_field
+            .and_then(|frozen| frozen.refusal(&existing_entity.data, &fields))
         {
-            return Err(Error::OwnerChangeRefused(message));
+            return Err(refusal);
         }
         let mut updated_data = existing_entity.data.clone();
 

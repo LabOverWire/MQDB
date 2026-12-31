@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::database::{
-    CallerContext, Database, DerivedAccess, ListQuery, ReadAccess, RowScope, UpdatePrecondition,
-    refuses_direct_access,
+    CallerContext, Database, DerivedAccess, FrozenField, ListQuery, ReadAccess, RowScope,
+    UpdatePrecondition, refuses_direct_access,
 };
 use mqdb_core::transport::{Request, Response, VaultConstraintData};
 use mqdb_core::types::{
@@ -140,10 +140,10 @@ impl Database {
             Request::Update {
                 entity,
                 id,
-                mut fields,
+                fields,
                 expected_version,
             } => {
-                let frozen_owner_field = match ownership.evaluate(&entity, sender) {
+                let frozen_field = match ownership.evaluate(&entity, sender) {
                     OwnershipDecision::Check {
                         owner_field,
                         sender: uid,
@@ -154,7 +154,7 @@ impl Database {
                         {
                             return e.into();
                         }
-                        Some(owner_field)
+                        Some(FrozenField::Owner(owner_field))
                     }
                     OwnershipDecision::Derive {
                         parent_entity,
@@ -177,10 +177,7 @@ impl Database {
                         {
                             return e.into();
                         }
-                        if let Value::Object(ref mut map) = fields {
-                            map.remove(fk_field);
-                        }
-                        None
+                        Some(FrozenField::DerivedParent(fk_field))
                     }
                     OwnershipDecision::Allowed => None,
                 };
@@ -203,7 +200,7 @@ impl Database {
                         update_constraint,
                         UpdatePrecondition {
                             expected_version,
-                            frozen_owner_field,
+                            frozen_field,
                         },
                         &caller,
                     )

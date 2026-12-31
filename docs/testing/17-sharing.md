@@ -141,7 +141,7 @@ Restart the agent with a child mapping, on a new database:
 ```bash
 mqdb agent start --db /tmp/mqdb-sharing-child --bind 127.0.0.1:1883 \
     --passwd passwd --admin-users admin --ownership docs=userId \
-    --ownership-derive notes=docId>docs
+    --ownership-derive 'notes=docId>docs'
 ```
 
 ```bash
@@ -158,6 +158,9 @@ mqdb share docs d1 carol                                       # alice
 mqdb list notes                                                # carol: n1
 mqdb unshare docs d1 carol                                     # alice
 mqdb list notes                                                # carol: []
+mqdb update notes n1 -d '{"docId":"d2"}'                       # alice: 403, the derived parent field 'docId' cannot be changed
+mqdb update notes n1 -d '{"docId":"d1","text":"c"}'            # alice: ok
+mqdb update notes n1 -d '{"docId":"d2"}'                       # admin: ok, moves n1 to d2
 ```
 
 ## 52. Cluster
@@ -210,4 +213,5 @@ mqdb read docs "$D2" --broker 127.0.0.1:1884          # dave: ok
 - [ ] A direct delete clears the record's grants, and so does an FK cascade delete for each record it removes
 - [ ] Agent: a TTL expiry clears the expired record's grants and runs its FK actions, and the cascade clears the grants of each record it removes
 - [ ] Agent: a list of a derived child returns only the children the sender can read, with or without a projection
+- [ ] Agent: a non-admin's update that changes a derived child's parent reference returns 403 and applies nothing; the same value is allowed and an admin can move the child
 - [ ] Cluster: the same results across nodes, with the differences shown in section 52 (the full list of cluster gaps is in the [repository README](../../README.md#sharing-operations))

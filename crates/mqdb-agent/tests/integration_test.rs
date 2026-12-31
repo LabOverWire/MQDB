@@ -2990,10 +2990,16 @@ async fn test_child_reparent_blocked() {
             None,
         )
         .await;
-    assert!(
-        matches!(updated, Response::Ok { .. }),
-        "edit on the current parent permits the update"
-    );
+    match updated {
+        Response::Error { code, message } => {
+            assert_eq!(code, 403);
+            assert_eq!(
+                message,
+                "the derived parent field 'diagramId' cannot be changed"
+            );
+        }
+        Response::Ok { data } => panic!("reparent answered ok: {data}"),
+    }
 
     match db
         .execute_with_sender(
@@ -3016,7 +3022,8 @@ async fn test_child_reparent_blocked() {
                 data["diagramId"], d1,
                 "parent reference must stay d1 (reparent blocked)"
             );
-            assert_eq!(data["label"], "moved", "non-parent fields still update");
+            assert_eq!(data["label"], "n", "a refused reparent applies nothing");
+            assert_eq!(data["_version"], 1);
         }
         Response::Error { code, message } => panic!("read failed {code}: {message}"),
     }

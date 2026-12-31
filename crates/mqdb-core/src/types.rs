@@ -232,6 +232,16 @@ pub fn owner_change_refusal(
         .then(|| format!("the ownership field '{owner_field}' cannot be changed"))
 }
 
+#[must_use]
+pub fn derived_parent_change_refusal(
+    stored: &Value,
+    fk_field: &str,
+    requested: &Value,
+) -> Option<String> {
+    (stored.get(fk_field) != Some(requested))
+        .then(|| format!("the derived parent field '{fk_field}' cannot be changed"))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CreateOwnerRefusal {
     NotAnObject,
@@ -572,6 +582,25 @@ mod tests {
         assert_eq!(
             owner_change_refusal(&json!({"owner": "alice"}), "owner", &json!("bob")).as_deref(),
             Some("the ownership field 'owner' cannot be changed")
+        );
+    }
+
+    #[test]
+    fn derived_parent_change_refusal_compares_the_stored_field_as_json() {
+        let refused = |stored: Value, requested: Value| {
+            derived_parent_change_refusal(&stored, "diagramId", &requested).is_some()
+        };
+        assert!(!refused(json!({"diagramId": "d1"}), json!("d1")));
+        assert!(refused(json!({"diagramId": "d1"}), json!("d2")));
+        assert!(refused(json!({"diagramId": "d1"}), Value::Null));
+        assert!(refused(json!({"diagramId": "7"}), json!(7)));
+        assert!(!refused(json!({"diagramId": 7}), json!(7)));
+        assert!(refused(json!({"title": "x"}), json!("d1")));
+        assert!(!refused(json!({"diagramId": null}), Value::Null));
+        assert_eq!(
+            derived_parent_change_refusal(&json!({"diagramId": "d1"}), "diagramId", &json!("d2"))
+                .as_deref(),
+            Some("the derived parent field 'diagramId' cannot be changed")
         );
     }
 

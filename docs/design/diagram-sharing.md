@@ -363,7 +363,9 @@ both auth and recipient computation.
 - Child **read** → `can_see(sender, parent)`.
 - Child **list** → the children a read would answer for the sender, applied before limit, offset and projection. Unlike a list of a parent, it includes children of a parent shared with the sender.
 - Child **update / create** → `can_edit(sender, parent)`. (Create also validates
-  the FK as today.)
+  the FK as today.) A non-admin's update that would change the parent reference
+  gets 403 (`the derived parent field '{fk}' cannot be changed`) and applies
+  nothing; a value equal to the stored one is allowed. Only an admin moves a child.
 - Child **delete** → `can_edit(sender, parent)` (an editor may delete nodes).
 - Child **events** → delivered to `recipients(parent)`.
 
