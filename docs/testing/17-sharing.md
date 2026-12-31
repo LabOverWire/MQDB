@@ -142,6 +142,9 @@ mqdb share docs d1 carol                                       # alice
 mqdb list notes                                                # carol: n1
 mqdb unshare docs d1 carol                                     # alice
 mqdb list notes                                                # carol: []
+mqdb update notes n1 -d '{"docId":"d2"}'                       # alice: 403, the derived parent field 'docId' cannot be changed
+mqdb update notes n1 -d '{"docId":"d1","text":"c"}'            # alice: ok
+mqdb update notes n1 -d '{"docId":"d2"}'                       # admin: ok, moves n1 to d2
 ```
 
 ## 52. Cluster
@@ -193,4 +196,5 @@ mqdb read docs "$D2" --broker 127.0.0.1:1884          # dave: ok
 - [ ] Unshare revokes access (agent: across the cascade too)
 - [ ] A direct delete clears the record's grants, and so does an FK cascade delete for each record it removes
 - [ ] Agent: a list of a derived child returns only the children the sender can read, with or without a projection
+- [ ] Agent: a non-admin's update that changes a derived child's parent reference returns 403 and applies nothing; the same value is allowed and an admin can move the child
 - [ ] Cluster: the same results across nodes, with the differences shown in section 52 (the full list of cluster gaps is in the [repository README](../../README.md#sharing-operations))
