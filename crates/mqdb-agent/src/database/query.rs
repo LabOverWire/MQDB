@@ -44,13 +44,21 @@ impl PartialEq for RankedRow<'_> {
 
 impl Eq for RankedRow<'_> {}
 
+#[derive(Clone, Copy)]
+struct Page {
+    offset: usize,
+    limit: usize,
+}
+
 enum RowSink<'a> {
     First {
-        limit: usize,
+        page: Page,
+        skipped: usize,
         rows: Vec<Value>,
     },
     Best {
         sort: &'a [SortOrder],
+        page: Page,
         capacity: usize,
         scanned: usize,
         kept: BinaryHeap<RankedRow<'a>>,
@@ -58,9 +66,18 @@ enum RowSink<'a> {
 }
 
 impl<'a> RowSink<'a> {
-    fn best(sort: &'a [SortOrder], capacity: usize) -> Self {
+    fn first(page: Page) -> Self {
+        Self::First {
+            page,
+            skipped: 0,
+            rows: Vec::new(),
+        }
+    }
+
+    fn best(sort: &'a [SortOrder], page: Page, capacity: usize) -> Self {
         Self::Best {
             sort,
+            page,
             capacity,
             scanned: 0,
             kept: BinaryHeap::new(),
@@ -69,19 +86,30 @@ impl<'a> RowSink<'a> {
 
     fn is_full(&self) -> bool {
         match self {
-            Self::First { limit, rows } => rows.len() >= *limit,
+            Self::First { page, rows, .. } => rows.len() >= page.limit,
             Self::Best { capacity, .. } => *capacity == 0,
         }
     }
 
     fn offer(&mut self, row: Value) {
         match self {
-            Self::First { rows, .. } => rows.push(row),
+            Self::First {
+                page,
+                skipped,
+                rows,
+            } => {
+                if *skipped < page.offset {
+                    *skipped += 1;
+                } else {
+                    rows.push(row);
+                }
+            }
             Self::Best {
                 sort,
                 capacity,
                 scanned,
                 kept,
+                ..
             } => {
                 let candidate = RankedRow {
                     sort,
@@ -103,9 +131,11 @@ impl<'a> RowSink<'a> {
     fn into_rows(self) -> Vec<Value> {
         match self {
             Self::First { rows, .. } => rows,
-            Self::Best { kept, .. } => kept
+            Self::Best { kept, page, .. } => kept
                 .into_sorted_vec()
                 .into_iter()
+                .skip(page.offset)
+                .take(page.limit)
                 .map(|ranked| ranked.row)
                 .collect(),
         }
@@ -242,14 +272,13 @@ impl Database {
         let mut paginated = if filters.is_empty() && sort.is_empty() {
             self.list_with_early_pagination(&entity_name, pagination.as_ref(), &mut scope)?
         } else {
-            let sink = self.list_sink(&sort, pagination.as_ref(), filters.is_empty());
-            let results = if filters.is_empty() {
+            let sink = self.list_sink(&sort, pagination.as_ref());
+            if filters.is_empty() {
                 self.collect_rows(&entity_name, &[], sink, &mut scope)?
             } else {
                 self.list_with_filters(&entity_name, &filters, sink, &mut scope)
                     .await?
-            };
-            self.apply_pagination(&results, pagination.as_ref())
+            }
         };
 
         if !includes.is_empty() {
@@ -275,12 +304,7 @@ impl Database {
         pagination: Option<&Pagination>,
         scope: &mut RowScope<'_>,
     ) -> Result<Vec<Value>> {
-        let requested_limit = pagination.map_or(usize::MAX, |p| p.limit);
-        let limit = self
-            .config
-            .max_list_results
-            .map_or(requested_limit, |max| requested_limit.min(max));
-        let offset = pagination.map_or(0, |p| p.offset);
+        let Page { offset, limit } = self.page(pagination);
         let prefix = format!("data/{entity_name}/");
         let batch_size = if scope.is_all() {
             offset.saturating_add(limit).min(1000)
@@ -324,26 +348,27 @@ impl Database {
         Ok(results)
     }
 
-    fn list_sink<'s>(
-        &self,
-        sort: &'s [SortOrder],
-        pagination: Option<&Pagination>,
-        unfiltered: bool,
-    ) -> RowSink<'s> {
-        let list_cap = self.config.max_list_results.unwrap_or(usize::MAX);
-        if sort.is_empty() {
-            return RowSink::First {
-                limit: list_cap,
-                rows: Vec::new(),
-            };
+    fn page(&self, pagination: Option<&Pagination>) -> Page {
+        let requested_limit = pagination.map_or(usize::MAX, |p| p.limit);
+        Page {
+            offset: pagination.map_or(0, |p| p.offset),
+            limit: self
+                .config
+                .max_list_results
+                .map_or(requested_limit, |max| requested_limit.min(max)),
         }
-        let scan_cap = if unfiltered {
-            list_cap.min(self.config.max_sort_buffer)
-        } else {
-            list_cap
-        };
-        let requested_end = pagination.map_or(usize::MAX, |p| p.offset.saturating_add(p.limit));
-        RowSink::best(sort, requested_end.min(scan_cap))
+    }
+
+    fn list_sink<'s>(&self, sort: &'s [SortOrder], pagination: Option<&Pagination>) -> RowSink<'s> {
+        let page = self.page(pagination);
+        if sort.is_empty() {
+            return RowSink::first(page);
+        }
+        let capacity = page
+            .offset
+            .saturating_add(page.limit)
+            .min(self.config.max_sort_buffer);
+        RowSink::best(sort, page, capacity)
     }
 
     fn row_json(entity_name: &str, key: &[u8], value: &[u8]) -> Result<Value> {
@@ -597,10 +622,10 @@ impl Database {
         max_results: usize,
         scope: &mut RowScope<'_>,
     ) -> Result<Vec<Value>> {
-        let sink = RowSink::First {
+        let sink = RowSink::first(Page {
+            offset: 0,
             limit: max_results,
-            rows: Vec::new(),
-        };
+        });
         self.collect_rows(entity_name, filters, sink, scope)
     }
 
@@ -625,30 +650,6 @@ impl Database {
             }
         }
         Ok(sink.into_rows())
-    }
-
-    fn apply_pagination(&self, results: &[Value], pagination: Option<&Pagination>) -> Vec<Value> {
-        let offset = pagination.map_or(0, |p| p.offset);
-        let limit = pagination.map_or(usize::MAX, |p| p.limit);
-        let requested_end = offset.saturating_add(limit).min(results.len());
-
-        let final_end = if let Some(max) = self.config.max_list_results {
-            if requested_end > max {
-                tracing::warn!(
-                    "list operation would exceed max_list_results limit of {}, truncating",
-                    max
-                );
-                max.min(results.len())
-            } else {
-                requested_end
-            }
-        } else {
-            requested_end
-        };
-
-        results
-            .get(offset..final_end)
-            .map_or_else(Vec::new, <[Value]>::to_vec)
     }
 
     pub(super) fn matches_filters(entity: &Value, filters: &[Filter]) -> bool {

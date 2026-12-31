@@ -1181,28 +1181,21 @@ fn expected_page(
     } else {
         (0..PAGINATION_ROWS).collect()
     };
-    if !shape.sorted && !shape.filtered {
-        return ordered
-            .into_iter()
-            .skip(pagination.offset)
-            .take(pagination.limit.min(max_list_results))
-            .collect();
-    }
-    let window = if shape.sorted && !shape.filtered {
-        max_list_results.min(max_sort_buffer)
+    let window = if shape.sorted {
+        max_sort_buffer
     } else {
-        max_list_results
+        usize::MAX
     };
     ordered
         .into_iter()
         .take(window)
         .skip(pagination.offset)
-        .take(pagination.limit)
+        .take(pagination.limit.min(max_list_results))
         .collect()
 }
 
 #[tokio::test]
-async fn test_list_pagination_past_max_list_results_returns_empty_page() {
+async fn test_list_cap_is_a_page_size_on_every_list_shape() {
     let shapes = [
         ListShape {
             sorted: true,
@@ -1376,14 +1369,13 @@ async fn test_sorted_list_keeps_scan_order_for_equal_keys() {
                 SortDirection::Asc => reference.sort_by_key(|idx| idx % 4),
                 SortDirection::Desc => reference.sort_by_key(|idx| std::cmp::Reverse(idx % 4)),
             }
-            let window = max_list_results.unwrap_or(usize::MAX).min(max_sort_buffer);
             for (offset, limit) in [(0, 5), (0, 12), (3, 9), (8, 100)] {
                 let expected: Vec<usize> = reference
                     .iter()
                     .copied()
-                    .take(window)
+                    .take(max_sort_buffer)
                     .skip(offset)
-                    .take(limit)
+                    .take(limit.min(max_list_results.unwrap_or(usize::MAX)))
                     .collect();
                 let page = db
                     .list(
