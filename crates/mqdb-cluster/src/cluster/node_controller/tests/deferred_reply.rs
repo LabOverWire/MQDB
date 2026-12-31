@@ -578,6 +578,7 @@ async fn forward_create(
                 },
             )
             .await
+            .is_ok()
     );
     assert_eq!(forwarder.pending_vault_decrypts.len(), 1);
     let request = forwarder
@@ -696,6 +697,7 @@ async fn back_to_back_vault_forwards_each_keep_their_decrypt_entry() {
                     },
                 )
                 .await
+                .is_ok()
         );
     }
     let ids: std::collections::HashSet<u64> = forwarder
@@ -748,7 +750,7 @@ async fn an_early_refusal_without_a_response_topic_sends_no_reply() {
 }
 
 #[tokio::test]
-async fn a_forwarded_update_deferred_by_a_unique_check_too_large_to_echo_is_acknowledged() {
+async fn a_forwarded_update_deferred_by_a_unique_check_too_large_to_replicate_gets_413() {
     let mut ctrl = primary().await;
     let big =
         serde_json::to_vec(&json!({"id": "u1", "email": "old", "a": "x".repeat(8 * 1024 * 1024)}))
@@ -768,8 +770,11 @@ async fn a_forwarded_update_deferred_by_a_unique_check_too_large_to_echo_is_ackn
     finish_unique(&mut ctrl, work).await;
 
     let stored: Value = serde_json::from_slice(&ctrl.db_get("users", "u1").unwrap().data).unwrap();
-    assert_eq!(stored["email"], NEW_EMAIL);
-    assert_reply(&reply_to_forwarder(&ctrl), 52, "ok");
+    assert_eq!(stored["email"], "old");
+    assert!(stored.get("d").is_none());
+    let reply = reply_to_forwarder(&ctrl);
+    let body: Value = serde_json::from_slice(&reply.payload).unwrap();
+    assert_eq!(body["code"], 413, "{}", body["message"]);
 }
 
 #[tokio::test]
@@ -927,6 +932,7 @@ async fn a_forwarded_client_update_drops_the_fk_expected_field() {
                 },
             )
             .await
+            .is_ok()
     );
 
     let sent: Vec<Value> = forwarder

@@ -51,6 +51,19 @@ fn read_u32_text(reader: &mut WireReader<'_>) -> Option<String> {
 
 impl ChangeEventRecord {
     #[must_use]
+    pub fn without_record_data(self) -> Self {
+        let Ok(mut event) = serde_json::from_slice::<mqdb_core::events::ChangeEvent>(&self.payload)
+        else {
+            return self;
+        };
+        event.data = None;
+        match serde_json::to_vec(&event) {
+            Ok(payload) => Self { payload, ..self },
+            Err(_) => self,
+        }
+    }
+
+    #[must_use]
     pub fn to_bytes(&self) -> Option<Vec<u8>> {
         let mut buf =
             Vec::with_capacity(14 + self.topic.len() + self.payload.len() + self.order_key.len());

@@ -194,13 +194,9 @@ impl DbRequestHandler {
                                 },
                             )
                             .await;
-                        return if forwarded {
-                            JsonOpResult::NoResponse
-                        } else {
-                            JsonOpResult::Response(Self::json_error(
-                                503,
-                                "partition not local and forwarding failed",
-                            ))
+                        return match forwarded {
+                            Ok(()) => JsonOpResult::NoResponse,
+                            Err(refusal) => JsonOpResult::Response(refusal.reply()),
                         };
                     }
                 }
@@ -247,13 +243,9 @@ impl DbRequestHandler {
                             },
                         )
                         .await;
-                    return if forwarded {
-                        JsonOpResult::NoResponse
-                    } else {
-                        JsonOpResult::Response(Self::json_error(
-                            503,
-                            "partition not local and forwarding failed",
-                        ))
+                    return match forwarded {
+                        Ok(()) => JsonOpResult::NoResponse,
+                        Err(refusal) => JsonOpResult::Response(refusal.reply()),
                     };
                 }
                 if let Some(owner_field) = owner_field {
@@ -316,13 +308,9 @@ impl DbRequestHandler {
                             },
                         )
                         .await;
-                    return if forwarded {
-                        JsonOpResult::NoResponse
-                    } else {
-                        JsonOpResult::Response(Self::json_error(
-                            503,
-                            "partition not local and forwarding failed",
-                        ))
+                    return match forwarded {
+                        Ok(()) => JsonOpResult::NoResponse,
+                        Err(refusal) => JsonOpResult::Response(refusal.reply()),
                     };
                 }
                 self.handle_json_delete(controller, entity, id, expected_version, mqtt_ctx)
@@ -460,13 +448,9 @@ impl DbRequestHandler {
                 },
             )
             .await;
-        if forwarded {
-            JsonOpResult::NoResponse
-        } else {
-            JsonOpResult::Response(Self::json_error(
-                503,
-                "partition not local and forwarding failed",
-            ))
+        match forwarded {
+            Ok(()) => JsonOpResult::NoResponse,
+            Err(refusal) => JsonOpResult::Response(refusal.reply()),
         }
     }
 
@@ -711,14 +695,12 @@ impl DbRequestHandler {
                 },
             )
             .await;
-        if forwarded {
-            tracing::debug!(partition = partition.get(), "json_create_forwarded");
-            None
-        } else {
-            Some(Self::json_error(
-                503,
-                "partition not local and forwarding failed",
-            ))
+        match forwarded {
+            Ok(()) => {
+                tracing::debug!(partition = partition.get(), "json_create_forwarded");
+                None
+            }
+            Err(refusal) => Some(refusal.reply()),
         }
     }
 
@@ -924,26 +906,27 @@ impl DbRequestHandler {
                     },
                 )
                 .await;
-            if forwarded {
-                tracing::info!(
-                    node = node_id,
-                    partition = partition.get(),
-                    elapsed_us = crate::cluster::node_controller::elapsed_micros(start),
-                    forwarded = true,
-                    "json_read_forwarded"
-                );
-                return JsonOpResult::NoResponse;
-            }
-            tracing::warn!(
-                node = node_id,
-                partition = partition.get(),
-                elapsed_us = crate::cluster::node_controller::elapsed_micros(start),
-                "json_read_forward_failed"
-            );
-            return JsonOpResult::Response(Self::json_error(
-                503,
-                "partition not local and forwarding failed",
-            ));
+            return match forwarded {
+                Ok(()) => {
+                    tracing::info!(
+                        node = node_id,
+                        partition = partition.get(),
+                        elapsed_us = crate::cluster::node_controller::elapsed_micros(start),
+                        forwarded = true,
+                        "json_read_forwarded"
+                    );
+                    JsonOpResult::NoResponse
+                }
+                Err(refusal) => {
+                    tracing::warn!(
+                        node = node_id,
+                        partition = partition.get(),
+                        elapsed_us = crate::cluster::node_controller::elapsed_micros(start),
+                        "json_read_forward_failed"
+                    );
+                    JsonOpResult::Response(refusal.reply())
+                }
+            };
         }
 
         let projection = parse_projection(payload);

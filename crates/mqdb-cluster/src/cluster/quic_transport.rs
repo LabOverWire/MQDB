@@ -56,6 +56,7 @@ fn queue_frame<T>(lane: &flume::Sender<T>, item: T) -> Result<(), QueueRefused> 
 }
 
 pub(crate) const MAX_MESSAGE_SIZE: usize = 10 * 1024 * 1024;
+pub(crate) const MESSAGE_HEADER_SIZE: usize = 3;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LocalPublishKind {
@@ -503,7 +504,7 @@ impl QuicDirectTransport {
     }
 
     fn serialize_message(&self, message: &ClusterMessage) -> Vec<u8> {
-        let mut buf = Vec::new();
+        let mut buf = Vec::with_capacity(MESSAGE_HEADER_SIZE);
         buf.extend_from_slice(&self.node_id.get().to_be_bytes());
         buf.push(message.message_type());
         message.encode_payload(&mut buf);

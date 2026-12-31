@@ -23,6 +23,7 @@ impl ReplicationWrite {
     pub const VERSION: u8 = 1;
     pub const WIDE_VERSION: u8 = 2;
     const EVENT_TRAILER: u8 = 1;
+    pub const EVENT_TRAILER_HEADER_SIZE: usize = 5;
 
     #[must_use]
     pub fn new(
@@ -298,6 +299,8 @@ pub struct CatchupResponse {
 
 impl CatchupResponse {
     pub const VERSION: u8 = 1;
+    pub const HEADER_SIZE: usize = 9;
+    pub const WRITE_LENGTH_SIZE: usize = 4;
 
     #[must_use]
     pub fn create(
@@ -348,9 +351,12 @@ impl CatchupResponse {
             .iter()
             .map(ReplicationWrite::to_bytes)
             .collect::<Option<Vec<_>>>()?;
-        let total_write_len: usize = write_bytes.iter().map(|wb| 4 + wb.len()).sum();
+        let total_write_len: usize = write_bytes
+            .iter()
+            .map(|wb| Self::WRITE_LENGTH_SIZE + wb.len())
+            .sum();
 
-        let mut buf = Vec::with_capacity(9 + total_write_len);
+        let mut buf = Vec::with_capacity(Self::HEADER_SIZE + total_write_len);
         buf.push(Self::VERSION);
         buf.extend_from_slice(&self.partition.get().to_be_bytes());
         buf.extend_from_slice(&self.responder_id.get().to_be_bytes());

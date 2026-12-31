@@ -823,6 +823,30 @@ mqdb read items <id> --broker 127.0.0.1:1885 --user admin --pass admin
 
 **Expected:** `{"a": 1, "b": 20, "c": 3}` - only `b` changed.
 
+### Test 6: Records Too Large to Replicate
+
+A write is replicated in one cluster frame of at most 10 MiB. A create or update through `$DB/` carries its change event, which holds the record again; when both do not fit, the event is sent with `"data": null`. Run against every node, with a watcher on `$DB/blobs/events/#`:
+
+```bash
+python3 -c 'import json
+for name, size in (("p6", 6 * 1024 * 1024), ("p10", 10 * 1024 * 1024 - 100)):
+    open(f"/tmp/{name}.json", "w").write(json.dumps({"id": name, "pad": "x" * size}))
+open("/tmp/u10.json", "w").write(json.dumps({"pad": "y" * (10 * 1024 * 1024 - 100)}))'
+
+for port in 1883 1884 1885; do
+    mosquitto_rr -h 127.0.0.1 -p $port -u admin -P admin -t '$DB/blobs/create' -e r -f /tmp/p6.json -W 15 | cut -c1-60
+    mosquitto_rr -h 127.0.0.1 -p $port -u admin -P admin -t '$DB/blobs/create' -e r -f /tmp/p10.json -W 15
+    mosquitto_rr -h 127.0.0.1 -p $port -u admin -P admin -t '$DB/blobs/p10' -e r -m '{}' -W 10
+    mosquitto_rr -h 127.0.0.1 -p $port -u admin -P admin -t '$DB/blobs/p6/delete' -e r -m '{}' -W 10 > /dev/null
+done
+
+mosquitto_rr -h 127.0.0.1 -p 1884 -u admin -P admin -t '$DB/blobs/create' -e r -m '{"id":"s1","pad":"z"}' -W 10
+mosquitto_rr -h 127.0.0.1 -p 1885 -u admin -P admin -t '$DB/blobs/s1/update' -e r -f /tmp/u10.json -W 15
+mosquitto_rr -h 127.0.0.1 -p 1883 -u admin -P admin -t '$DB/blobs/s1' -e r -m '{}' -W 10
+```
+
+**Expected:** the 6 MiB create answers `ok` on every node, and the watcher receives its create event with `"data":null`. The create of the record just under 10 MiB answers `{"code":413,"message":"record too large to replicate: the write needs N bytes, over the 10485760 byte cluster frame limit",...}` (N a little over the limit) on the record's primary. On the other nodes it answers either that or `{"code":413,"message":"request too large to forward: ..."}`, depending on whether the forwarded request, which also carries the sender and client id, still fits a frame. The read that follows answers 404 on every node. The update of `s1` to just under 10 MiB gets the same kind of 413, and `s1` still reads `{"_version":1,"id":"s1","pad":"z"}`.
+
 ---
 
 ## 37. Cluster Scatter-Gather Query Behavior
