@@ -949,7 +949,7 @@ Use `--no-persist-stores` for testing or ephemeral deployments where data doesn'
 | CRUD operations | Full | create, read, update, delete, list |
 | Cross-node pub/sub | Full | Automatic routing with topic index broadcast |
 | TTL expiration | Full | 60-second cleanup interval |
-| Schema validation | Full | Registration and enforcement across nodes |
+| Schema validation | Partial | Set with the same field map as agent mode and broadcast to every node; enforced on create and on updates the primary receives directly. Forwarded updates are not checked (#293) and defaults are not applied (#270) |
 | Authentication | Full | Password, SCRAM, JWT, federated JWT, rate limiting |
 | Backups | Partial | Per-node only (no cluster-wide snapshot); `mqdb restore` supports agent databases only |
 | Unique constraints | Full | Distributed reserve-commit-release protocol across nodes |
@@ -1166,7 +1166,7 @@ mqdb consumer-group list
 mqdb consumer-group show workers
 
 # Schema management
-mqdb schema set users schema.json
+mqdb schema set users --file schema.json
 mqdb schema get users
 
 # Constraints

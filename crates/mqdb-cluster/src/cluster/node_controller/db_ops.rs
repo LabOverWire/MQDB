@@ -108,6 +108,47 @@ pub(crate) struct ForwardedJsonRequest<'a> {
     pub(crate) requested_owner: Option<Value>,
 }
 
+#[derive(Debug)]
+pub(crate) enum FkPlanRefusal {
+    TypedSetNull(String),
+    Unreadable(super::db::UnreadableSchema),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DeleteRequester {
+    Client,
+    Cascade,
+}
+
+impl DeleteRequester {
+    pub(crate) fn of_response_topic(response_topic: &str) -> Self {
+        if response_topic.starts_with("_mqdb/cascade_ack/") {
+            Self::Cascade
+        } else {
+            Self::Client
+        }
+    }
+}
+
+impl FkPlanRefusal {
+    fn code(&self, requester: DeleteRequester) -> u16 {
+        match (self, requester) {
+            (Self::TypedSetNull(_), _) => 409,
+            (Self::Unreadable(_), DeleteRequester::Cascade) => 503,
+            (Self::Unreadable(_), DeleteRequester::Client) => super::db::UnreadableSchema::CODE,
+        }
+    }
+}
+
+impl std::fmt::Display for FkPlanRefusal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TypedSetNull(message) => f.write_str(message),
+            Self::Unreadable(e) => e.fmt(f),
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct FkDeletePlan {
     effects: Vec<CascadeSideEffect>,
@@ -956,10 +997,10 @@ impl<T: ClusterTransport> NodeController<T> {
             Some(db_entity) => {
                 if let Some(ref fields) = projection
                     && let Some(cluster_schema) = self.stores.schema_get(entity)
-                    && let Some(msg) =
-                        validate_projection_against_schema(&cluster_schema.data, entity, fields)
+                    && let Some((code, message)) =
+                        validate_projection_against_schema(&cluster_schema, fields)
                 {
-                    return Self::json_error(400, &msg);
+                    return Self::json_error(code, &message);
                 }
                 let data_json: serde_json::Value =
                     serde_json::from_slice(&db_entity.data).unwrap_or(serde_json::Value::Null);
@@ -1223,7 +1264,8 @@ impl<T: ClusterTransport> NodeController<T> {
             Err(msg) => return (Self::json_error(409, &msg), None),
         };
         let origin = EventOrigin::of(request);
-        let plan = match self.plan_fk_delete(entity, id, &all_results, origin) {
+        let requester = DeleteRequester::of_response_topic(&request.response_topic);
+        let plan = match self.plan_fk_delete(entity, id, &all_results, origin, requester) {
             Ok(plan) => plan,
             Err(payload) => return (payload, None),
         };
@@ -1320,12 +1362,13 @@ impl<T: ClusterTransport> NodeController<T> {
         id: &str,
         results: &[super::fk::FkReverseLookupResult],
         origin: EventOrigin<'_>,
+        requester: DeleteRequester,
     ) -> Result<FkDeletePlan, Vec<u8>> {
         self.require_primary_role(entity, id)
             .map_err(json_write_failure)?;
         let effects = self
             .prepare_fk_side_effects(results)
-            .map_err(|msg| Self::json_error(409, &msg))?;
+            .map_err(|refusal| Self::json_error(refusal.code(requester), &refusal.to_string()))?;
         let remote_ops: Vec<CascadeRemoteOp> = effects
             .iter()
             .filter_map(|effect| match effect {
@@ -1362,7 +1405,7 @@ impl<T: ClusterTransport> NodeController<T> {
     pub(crate) fn prepare_fk_side_effects(
         &self,
         results: &[super::fk::FkReverseLookupResult],
-    ) -> Result<Vec<CascadeSideEffect>, String> {
+    ) -> Result<Vec<CascadeSideEffect>, FkPlanRefusal> {
         use crate::cluster::db::{OnDeleteAction, data_partition};
         let mut effects = Vec::new();
         for r in results {
@@ -1402,20 +1445,17 @@ impl<T: ClusterTransport> NodeController<T> {
         Ok(effects)
     }
 
-    fn reject_typed_set_null(&self, entity: &str, field: &str) -> Result<(), String> {
+    fn reject_typed_set_null(&self, entity: &str, field: &str) -> Result<(), FkPlanRefusal> {
         let Some(cluster_schema) = self.schema_get(entity) else {
             return Ok(());
         };
-        let Ok(schema) = serde_json::from_slice::<mqdb_core::schema::Schema>(&cluster_schema.data)
-        else {
-            return Ok(());
-        };
+        let schema = cluster_schema.parsed().map_err(FkPlanRefusal::Unreadable)?;
         if let Some(field_def) = schema.fields.get(field)
             && field_def.field_type != mqdb_core::schema::FieldType::Null
         {
-            return Err(format!(
+            return Err(FkPlanRefusal::TypedSetNull(format!(
                 "on_delete=set_null would write null into typed field '{field}' of '{entity}'; delete blocked"
-            ));
+            )));
         }
         Ok(())
     }
@@ -2450,7 +2490,8 @@ impl<T: ClusterTransport> NodeController<T> {
         };
         let origin = EventOrigin::new(sender.as_deref(), client_id.as_deref());
 
-        let plan = match self.plan_fk_delete(&entity, &id, &side_effects, origin) {
+        let requester = DeleteRequester::of_response_topic(&response_topic);
+        let plan = match self.plan_fk_delete(&entity, &id, &side_effects, origin, requester) {
             Ok(plan) => plan,
             Err(payload) => {
                 self.send_json_db_reply(
