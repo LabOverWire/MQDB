@@ -75,7 +75,7 @@ Known limitations of the agent sweep (PR 1a), deliberate / pre-existing:
 - **FK actions and grants (since #253 and #501).** The reap now runs the delete path with
   no sender and the scanned bytes as its precondition, so it applies FK cascade and
   set-null, clears the share grants of the reaped row and of every row the cascade
-  removes, and leaves a row that a `restrict` reference still holds until the next sweep
+  removes, and leaves a row that a `restrict` reference, or a `set_null` reference on a schema-typed field, still holds until the next sweep
   after that reference is gone. Before, it did none of this, which orphaned the children
   of an expired FK parent and let a row recreated under the same id inherit the old
   grants.
