@@ -1438,6 +1438,7 @@ pub struct DatabaseConfig {
     pub outbox: OutboxConfig,                   // Outbox settings (see below)
     pub shared_subscription: SharedSubscriptionConfig, // Shared subscription settings
     pub spawn_background_tasks: bool,           // Enable background tasks (default: true)
+    pub passphrase: Option<String>,             // Encryption at rest passphrase (default: None)
 }
 
 pub struct OutboxConfig {
