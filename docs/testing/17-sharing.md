@@ -125,7 +125,7 @@ Restart the agent with a child mapping, on a new database:
 ```bash
 mqdb agent start --db /tmp/mqdb-sharing-child --bind 127.0.0.1:1883 \
     --passwd passwd --admin-users admin --ownership docs=userId \
-    --ownership-derive notes=docId>docs
+    --ownership-derive 'notes=docId>docs'
 ```
 
 ```bash

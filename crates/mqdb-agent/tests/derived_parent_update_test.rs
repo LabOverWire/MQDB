@@ -217,7 +217,7 @@ async fn an_admin_keeps_moving_a_child() {
 }
 
 #[tokio::test]
-async fn a_stored_non_string_parent_compares_as_json() {
+async fn a_requested_parent_value_compares_as_json() {
     let (_tmp, db) = open().await;
     seed(&db, "diagrams", json!({"id": "7", "userId": "alice"})).await;
     seed(&db, "nodes", json!({"id": "n1", "diagramId": "7"})).await;
