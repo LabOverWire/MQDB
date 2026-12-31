@@ -2,8 +2,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::database::{
-    CallerContext, Database, DerivedAccess, GranteeFrozenReferences, ListQuery, ReadAccess,
-    RowScope, UpdatePrecondition, refuses_direct_access,
+    CallerContext, Database, DerivedAccess, FrozenField, GranteeFrozenReferences, ListQuery,
+    ReadAccess, RowScope, UpdatePrecondition, refuses_direct_access,
 };
 use mqdb_core::transport::{Request, Response, VaultConstraintData};
 use mqdb_core::types::{
@@ -140,10 +140,10 @@ impl Database {
             Request::Update {
                 entity,
                 id,
-                mut fields,
+                fields,
                 expected_version,
             } => {
-                let checked_owner = match ownership.evaluate(&entity, sender) {
+                let (frozen_field, checked_owner) = match ownership.evaluate(&entity, sender) {
                     OwnershipDecision::Check {
                         owner_field,
                         sender: uid,
@@ -154,7 +154,10 @@ impl Database {
                         {
                             return e.into();
                         }
-                        Some((owner_field, uid))
+                        (
+                            Some(FrozenField::Owner(owner_field)),
+                            Some((owner_field, uid)),
+                        )
                     }
                     OwnershipDecision::Derive {
                         parent_entity,
@@ -177,12 +180,9 @@ impl Database {
                         {
                             return e.into();
                         }
-                        if let Value::Object(ref mut map) = fields {
-                            map.remove(fk_field);
-                        }
-                        None
+                        (Some(FrozenField::DerivedParent(fk_field)), None)
                     }
-                    OwnershipDecision::Allowed => None,
+                    OwnershipDecision::Allowed => (None, None),
                 };
                 let reference_fields = match checked_owner {
                     Some(_) => self.self_reference_fields(&entity).await,
@@ -213,7 +213,7 @@ impl Database {
                         update_constraint,
                         UpdatePrecondition {
                             expected_version,
-                            frozen_owner_field: checked_owner.map(|(owner_field, _)| owner_field),
+                            frozen_field,
                             grantee_frozen_references,
                         },
                         &caller,

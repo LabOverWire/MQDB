@@ -99,6 +99,9 @@ pub enum Error {
     #[error("{0}")]
     ReferenceChangeRefused(String),
 
+    #[error("{0}")]
+    DerivedParentChangeRefused(String),
+
     #[error("precondition failed: {0}")]
     PreconditionFailed(String),
 

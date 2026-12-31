@@ -15,7 +15,7 @@ use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
 use mqdb_core::types::{
-    AccessLevel, OwnershipConfig, OwnershipDecision, SHARES_ENTITY,
+    AccessLevel, OwnershipConfig, OwnershipDecision, SHARES_ENTITY, derived_parent_change_refusal,
     grantee_reference_change_refusal, owner_change_refusal,
 };
 
@@ -102,6 +102,27 @@ pub struct CallerContext<'a> {
 }
 
 #[derive(Clone, Copy)]
+pub enum FrozenField<'a> {
+    Owner(&'a str),
+    DerivedParent(&'a str),
+}
+
+impl FrozenField<'_> {
+    fn refusal(self, stored: &Value, fields: &Value) -> Option<Error> {
+        match self {
+            FrozenField::Owner(field) => fields
+                .get(field)
+                .and_then(|requested| owner_change_refusal(stored, field, requested))
+                .map(Error::OwnerChangeRefused),
+            FrozenField::DerivedParent(field) => fields
+                .get(field)
+                .and_then(|requested| derived_parent_change_refusal(stored, field, requested))
+                .map(Error::DerivedParentChangeRefused),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
 pub struct GranteeFrozenReferences<'a> {
     pub owner_field: &'a str,
     pub sender: &'a str,
@@ -124,7 +145,7 @@ impl GranteeFrozenReferences<'_> {
 #[derive(Clone, Copy, Default)]
 pub struct UpdatePrecondition<'a> {
     pub expected_version: Option<u64>,
-    pub frozen_owner_field: Option<&'a str>,
+    pub frozen_field: Option<FrozenField<'a>>,
     pub grantee_frozen_references: Option<GranteeFrozenReferences<'a>>,
 }
 
@@ -365,7 +386,7 @@ impl Database {
             update_constraint_data,
             UpdatePrecondition {
                 expected_version,
-                frozen_owner_field: None,
+                frozen_field: None,
                 grantee_frozen_references: None,
             },
             caller,
@@ -421,12 +442,11 @@ impl Database {
 
         let existing_entity =
             Entity::deserialize(entity_name.to_string(), id.to_string(), &existing_data)?;
-        if let Some(owner_field) = precondition.frozen_owner_field
-            && let Some(requested) = fields.get(owner_field)
-            && let Some(message) =
-                owner_change_refusal(&existing_entity.data, owner_field, requested)
+        if let Some(refusal) = precondition
+            .frozen_field
+            .and_then(|frozen| frozen.refusal(&existing_entity.data, &fields))
         {
-            return Err(Error::OwnerChangeRefused(message));
+            return Err(refusal);
         }
         if let Some(refusal) = precondition
             .grantee_frozen_references
