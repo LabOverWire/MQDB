@@ -65,10 +65,12 @@ impl StoreManager {
     pub fn export_partition(&self, partition: PartitionId) -> Result<Vec<u8>, StoreApplyError> {
         let mut buf = Vec::new();
 
-        let store_data = SNAPSHOT_SECTIONS
-            .map(|entity_name| (entity_name, self.export_section(entity_name, partition)));
-
         let too_large = |_| StoreApplyError::SnapshotTooLarge;
+        let mut store_data = Vec::with_capacity(SNAPSHOT_SECTIONS.len());
+        for entity_name in SNAPSHOT_SECTIONS {
+            store_data.push((entity_name, self.export_section(entity_name, partition)?));
+        }
+
         buf.push(u8::try_from(store_data.len()).map_err(too_large)?);
 
         for (entity_name, data) in store_data {
@@ -178,7 +180,7 @@ impl StoreManager {
     ) -> Result<HashSet<(String, String)>, StoreApplyError> {
         let mut held = HashSet::new();
         for entity_name in TRACKED_SECTIONS {
-            let exported = self.export_section(entity_name, partition);
+            let exported = self.export_section(entity_name, partition)?;
             held.extend(
                 snapshot_writes(entity_name, &exported)?
                     .into_iter()
@@ -194,14 +196,18 @@ impl StoreManager {
     ) -> Result<Vec<ReplicationWrite>, StoreApplyError> {
         let mut writes = Vec::new();
         for entity_name in REPLACED_SECTIONS {
-            let exported = self.export_section(entity_name, partition);
+            let exported = self.export_section(entity_name, partition)?;
             writes.extend(snapshot_writes(entity_name, &exported)?);
         }
         Ok(writes)
     }
 
-    fn export_section(&self, entity_name: &str, partition: PartitionId) -> Vec<u8> {
-        match entity_name {
+    fn export_section(
+        &self,
+        entity_name: &str,
+        partition: PartitionId,
+    ) -> Result<Vec<u8>, StoreApplyError> {
+        let exported = match entity_name {
             entity::SESSIONS => self.sessions.export_for_partition(partition),
             entity::QOS2 => self.qos2.export_for_partition(partition),
             entity::SUBSCRIPTIONS => self.subscriptions.export_for_partition(partition),
@@ -215,11 +221,15 @@ impl StoreManager {
             entity::DB_FK => self.db_fk.export_for_partition(partition),
             entity::TOPIC_INDEX => self.topics.export_for_partition(partition),
             entity::WILDCARDS => self.wildcards.export_for_partition(partition),
-            entity::DB_SCHEMA => self.db_schema.export_all(),
+            entity::DB_SCHEMA => self
+                .db_schema
+                .export_all()
+                .map_err(|_| StoreApplyError::SnapshotTooLarge)?,
             entity::DB_CONSTRAINT => self.db_constraints.export_all(),
             entity::CHANGE_EVENTS => self.export_change_events(partition),
             _ => Vec::new(),
-        }
+        };
+        Ok(exported)
     }
 
     fn import_merged_section(
