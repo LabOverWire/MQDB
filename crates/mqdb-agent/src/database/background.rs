@@ -66,7 +66,8 @@ impl Database {
     }
 
     async fn ttl_cleanup_task(&self, interval_secs: u64, mut shutdown_rx: watch::Receiver<bool>) {
-        let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(interval_secs));
+        let period = tokio::time::Duration::from_secs(interval_secs);
+        let mut interval = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
 
         loop {
             tokio::select! {

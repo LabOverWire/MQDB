@@ -227,3 +227,27 @@ async fn the_expiry_event_uses_the_configured_event_scope() {
         )]
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn records_expired_before_open_wait_for_the_first_interval() {
+    let tmp = TempDir::new().unwrap();
+    {
+        let db = Database::open_without_background_tasks(tmp.path())
+            .await
+            .unwrap();
+        create(&db, json!({"id": "p", "ttl_secs": 1})).await;
+        db.close().await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(2100)).await;
+    let config = mqdb_core::config::DatabaseConfig::new(tmp.path().to_path_buf())
+        .with_ttl_cleanup_interval(Some(3600));
+    let db = Database::open_with_config(config).await.unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let mut rx = db.event_receiver();
+    assert_eq!(db.ttl_cleanup_pass(after_expiry()).await, 1);
+    let deleted: Vec<String> = docs_events(&mut rx)
+        .into_iter()
+        .map(|event| event.id)
+        .collect();
+    assert_eq!(deleted, ["p".to_string()]);
+}

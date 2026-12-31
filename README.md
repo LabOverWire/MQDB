@@ -389,7 +389,7 @@ let session = json!({
 db.create("sessions".into(), session).await?;
 ```
 
-In agent mode the sweep removes an expired record as a delete with no sender does. Its FK `on_delete` actions run: `cascade` removes the records that reference it, `set_null` clears their field, and a record still referenced through a `restrict` foreign key stays until that reference is gone, retried on each sweep. Its share grants, and those of every record the cascade removes, are cleared. The sweep publishes a delete event for each removed record and an update event for each record whose field it cleared.
+In agent mode the sweep removes an expired record as a delete with no sender does. Its FK `on_delete` actions run: `cascade` removes the records that reference it, `set_null` clears their field, and a record still referenced through a `restrict` foreign key, or through a `set_null` foreign key whose field a schema types, stays until that reference is gone, retried on each sweep, as a delete would be refused. The first sweep runs one interval after the database opens. Its share grants, and those of every record the cascade removes, are cleared. The sweep publishes a delete event for each removed record and an update event for each record whose field it cleared.
 
 ## MQTT Agent
 
