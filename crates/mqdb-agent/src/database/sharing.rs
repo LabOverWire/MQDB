@@ -567,8 +567,16 @@ impl Database {
             let Some(parent_id) = data.and_then(|d| d.get(fk_field)).and_then(Value::as_str) else {
                 return Ok(Some(vec![]));
             };
-            let owner = self.record_owner(parent_entity, parent_id, ownership)?;
-            (parent_entity.to_string(), parent_id.to_string(), owner)
+            let (res_entity, res_id) = match ownership.owning_ancestor(parent_entity) {
+                Some(ancestor) => match self.ancestor_id(&ancestor, parent_id) {
+                    Ok(ancestor_id) => (ancestor.entity, ancestor_id),
+                    Err(Error::NotFound { .. } | Error::Validation(_)) => return Ok(Some(vec![])),
+                    Err(e) => return Err(e),
+                },
+                None => (parent_entity, parent_id.to_string()),
+            };
+            let owner = self.record_owner(res_entity, &res_id, ownership)?;
+            (res_entity.to_string(), res_id, owner)
         } else {
             return Ok(None);
         };

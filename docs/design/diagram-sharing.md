@@ -369,6 +369,13 @@ both auth and recipient computation.
 - Child **delete** → `can_edit(sender, parent)` (an editor may delete nodes).
 - Child **events** → delivered to `recipients(parent)`.
 
+A parent entity may itself be derived (`ports=nodeId>nodes,nodes=diagramId>diagrams`).
+`parent` above is then the first record up the chain whose entity has an owner field,
+reached by following each parent reference; a missing record, or a missing or non-string
+reference on a record above the requested child, answers as a missing parent (404), and a chain that reaches an entity with neither
+an owner field nor a derivation leaves a child that carries its parent reference Global. A derivation map with a cycle is
+refused at startup.
+
 This also closes the pre-existing hole where any authenticated user could edit any
 node by id. Configuration: a derivation map, e.g.
 `--ownership-derive "nodes=diagramId>diagrams,edges=diagramId>diagrams"`; absent a
