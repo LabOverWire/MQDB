@@ -163,6 +163,33 @@ mqdb update notes n1 -d '{"docId":"d1","text":"c"}'            # alice: ok
 mqdb update notes n1 -d '{"docId":"d2"}'                       # admin: ok, moves n1 to d2
 ```
 
+A child of a child follows the chain to the first record up the chain whose entity has an `--ownership` field. Restart the agent on a new database:
+```bash
+mqdb agent start --db /tmp/mqdb-sharing-chain --bind 127.0.0.1:1883 \
+    --passwd passwd --admin-users admin --ownership docs=userId \
+    --ownership-derive 'notes=docId>docs,marks=noteId>notes'
+```
+
+```bash
+mqdb create docs -d '{"id":"d1"}'                              # alice
+mqdb create notes -d '{"id":"n1","docId":"d1"}'                # alice
+mqdb create marks -d '{"id":"m1","noteId":"n1"}'               # alice
+mqdb read marks m1                                             # carol: 403
+mqdb update marks m1 -d '{"text":"x"}'                         # carol: 403
+mqdb list marks                                                # carol: []
+mqdb share docs d1 carol                                       # alice (view)
+mqdb read marks m1                                             # carol: ok
+mqdb update marks m1 -d '{"text":"x"}'                         # carol: 403
+mqdb read marks m1                                             # alice: ok
+```
+
+A map with a cycle is refused at startup:
+```bash
+mqdb agent start --db /tmp/mqdb-sharing-cycle --bind 127.0.0.1:1883 \
+    --passwd passwd --ownership docs=userId --ownership-derive 'a=x>b,b=y>a'
+```
+**Expected:** the agent exits with `invalid --ownership-derive: invalid derivation spec: the derivation of '...' leads back into a cycle`.
+
 ## 52. Cluster
 
 Stop the agent from the setup first (Ctrl-C in its terminal), because node 1 of the cluster binds 127.0.0.1:1883. Start a 3-node cluster with the same password file, which must contain `admin` (`dev start-cluster` adds `--admin-users admin`). Then add the FK constraints:
@@ -214,4 +241,5 @@ mqdb read docs "$D2" --broker 127.0.0.1:1884          # dave: ok
 - [ ] Agent: a TTL expiry clears the expired record's grants and runs its FK actions, and the cascade clears the grants of each record it removes
 - [ ] Agent: a list of a derived child returns only the children the sender can read, with or without a projection
 - [ ] Agent: a non-admin's update that changes a derived child's parent reference returns 403 and applies nothing; the same value is allowed and an admin can move the child
+- [ ] Agent: a child of a derived child is decided by the first record up the chain whose entity has an `--ownership` field, and a derivation cycle is refused at startup
 - [ ] Cluster: the same results across nodes, with the differences shown in section 52 (the full list of cluster gaps is in the [repository README](../../README.md#sharing-operations))
