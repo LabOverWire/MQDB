@@ -6,17 +6,17 @@ use crate::cluster::{
     BrokerView, ClusterEventHandler, DedicatedExecutor, NodeId, QuicDirectTransport,
 };
 use mqdb_agent::auth_config::{
-    AuthSetupResult, enhanced_auth_with_fallback, rate_limited, take_auth_rate_limit,
+    AuthAssemblyConfig, AuthProviders, AuthSetupResult, assemble_auth_providers, rate_limited,
+    take_auth_rate_limit,
 };
 use mqdb_agent::topic_protection::TopicProtectionAuthProvider;
 use mqtt5::QoS;
-use mqtt5::broker::auth::ComprehensiveAuthProvider;
 use mqtt5::broker::bridge::{BridgeConfig, BridgeDirection, BridgeManager, BridgeProtocol};
 use mqtt5::broker::config::{
     ChangeOnlyDeliveryConfig, ClusterListenerConfig, QuicConfig as BrokerQuicConfig,
     StorageBackend, StorageConfig, WebSocketConfig,
 };
-use mqtt5::broker::{AclManager, BrokerConfig, MqttBroker, PasswordAuthProvider};
+use mqtt5::broker::{BrokerConfig, MqttBroker};
 use mqtt5::time::Duration;
 use mqtt5::transport::StreamStrategy;
 use mqtt5::types::Message;
@@ -213,10 +213,8 @@ impl ClusteredAgent {
         service_username: Option<&String>,
         service_password: Option<&String>,
         admin_users: &std::collections::HashSet<String>,
-    ) -> Result<
-        (MqttBroker, Option<Arc<ComprehensiveAuthProvider>>),
-        Box<dyn std::error::Error + Send + Sync>,
-    > {
+    ) -> Result<(MqttBroker, Option<Arc<AuthProviders>>), Box<dyn std::error::Error + Send + Sync>>
+    {
         let auth_method = broker_config.auth_config.auth_method;
         let broker_config = self.apply_quic_config(broker_config);
         let broker_config = self.apply_ws_config(broker_config);
@@ -232,59 +230,21 @@ impl ClusteredAgent {
             warn!("broker view already set, keeping the first broker's router");
         }
 
-        let auth_providers = if self.password_file.is_some() || self.acl_file.is_some() {
-            let pwd = if let Some(path) = &self.password_file {
-                PasswordAuthProvider::from_file(path)
-                    .await
-                    .map_err(|e| format!("failed to load password file: {e}"))?
-            } else {
-                PasswordAuthProvider::new()
-            };
-            let acl = if let Some(path) = &self.acl_file {
-                AclManager::from_file(path)
-                    .await
-                    .map_err(|e| format!("failed to load ACL file: {e}"))?
-            } else {
-                AclManager::allow_all()
-            };
-            Some(Arc::new(ComprehensiveAuthProvider::with_providers(
-                pwd, acl,
-            )))
-        } else {
-            None
-        };
-
-        if let (Some(comprehensive), Some(svc_user), Some(svc_pass)) =
-            (&auth_providers, service_username, service_password)
-        {
-            comprehensive
-                .password_provider()
-                .add_user(svc_user.clone(), svc_pass)
-                .map_err(|e| format!("failed to create service account: {e}"))?;
-        }
-
-        if needs_composite
-            && let (Some(svc_user), Some(svc_pass)) = (service_username, service_password)
-        {
-            let primary = broker.auth_provider();
-            let fallback: Arc<dyn mqtt5::broker::auth::AuthProvider> =
-                if let Some(ref comprehensive) = auth_providers {
-                    comprehensive.clone()
-                } else {
-                    let fallback = PasswordAuthProvider::new();
-                    fallback
-                        .add_user(svc_user.clone(), svc_pass)
-                        .map_err(|e| format!("failed to create service account: {e}"))?;
-                    Arc::new(fallback)
-                };
-            let composite = enhanced_auth_with_fallback(auth_method, primary, fallback);
-            broker = broker.with_auth_provider(Arc::new(composite));
-            info!(
-                ?auth_method,
-                "enhanced auth configured with password and acl fallback"
-            );
-        } else if let Some(ref comprehensive) = auth_providers {
-            broker = broker.with_auth_provider(comprehensive.clone());
+        let assembled = assemble_auth_providers(
+            broker.auth_provider(),
+            &AuthAssemblyConfig {
+                auth_method,
+                needs_composite,
+                password_file: self.password_file.as_deref(),
+                acl_file: self.acl_file.as_deref(),
+                federated_jwt_config: self.auth_setup.federated_jwt_config.as_ref(),
+                service_username,
+                service_password,
+            },
+        )
+        .await?;
+        if let Some(provider) = assembled.provider {
+            broker = broker.with_auth_provider(provider);
         }
 
         let current_provider = rate_limited(broker.auth_provider(), rate_limit, service_username);
@@ -308,7 +268,7 @@ impl ClusteredAgent {
             warn!("publish authorizer already set, keeping the first broker's provider");
         }
 
-        Ok((broker, auth_providers))
+        Ok((broker, assembled.providers))
     }
 
     fn apply_quic_config(&self, broker_config: BrokerConfig) -> BrokerConfig {

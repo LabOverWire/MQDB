@@ -16,9 +16,9 @@ use crate::cluster::{
     BrokerView, DedicatedExecutor, InboundMessage, NodeController, NodeId, PartitionMap,
     ProcessingBatch, RaftAdminCommand, RaftEvent, RaftStatus, RetainedEchoes,
 };
+use mqdb_agent::auth_config::AuthProviders;
 use mqdb_core::config::DurabilityMode;
 use mqdb_vault::VaultKeyStore;
-use mqtt5::broker::auth::ComprehensiveAuthProvider;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -186,7 +186,7 @@ pub struct ClusteredAgent {
     broker_view: Arc<std::sync::OnceLock<BrokerView>>,
     publish_authorizer: crate::cluster::PublishAuthorizer,
     max_retained_message_size: usize,
-    auth_providers: Option<Arc<ComprehensiveAuthProvider>>,
+    auth_providers: Option<Arc<AuthProviders>>,
     vault_key_store: Arc<VaultKeyStore>,
     license_expires_at: Option<u64>,
 }

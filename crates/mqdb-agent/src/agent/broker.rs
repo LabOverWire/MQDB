@@ -3,7 +3,9 @@
 
 use super::MqdbAgent;
 use super::websocket::WebSocketListener;
-use crate::auth_config::{AuthRateLimit, enhanced_auth_with_fallback, rate_limited};
+use crate::auth_config::{
+    AuthAssemblyConfig, AuthProviders, AuthRateLimit, assemble_auth_providers, rate_limited,
+};
 use crate::broker_defaults::{
     BROKER_MAX_CLIENTS, BROKER_MAX_PACKET_SIZE, BROKER_SYS_RETAINED_TOPICS, SESSION_EXPIRY_SECS,
 };
@@ -12,15 +14,15 @@ use crate::presence::{
 };
 use crate::sparkplug::{CERTIFICATES_PREFIX, CertificateStore};
 use crate::topic_protection::{ScopeAccess, TopicProtectionAuthProvider};
-use mqtt5::broker::auth::ComprehensiveAuthProvider;
 use mqtt5::broker::config::{
-    AuthMethod, ChangeOnlyDeliveryConfig, QuicConfig, StorageBackend, StorageConfig,
+    AuthMethod, ChangeOnlyDeliveryConfig, FederatedJwtConfig, QuicConfig, StorageBackend,
+    StorageConfig,
 };
 use mqtt5::broker::events::{
     BrokerEventHandler, ClientConnectEvent, ClientDisconnectEvent, ClientPublishEvent,
     PublishAction,
 };
-use mqtt5::broker::{AclManager, BrokerConfig, MqttBroker, PasswordAuthProvider};
+use mqtt5::broker::{BrokerConfig, MqttBroker};
 use mqtt5::time::Duration;
 use std::collections::HashSet;
 use std::future::Future;
@@ -35,6 +37,7 @@ pub(super) struct AuthProviderConfig<'a> {
     pub service_password: Option<&'a String>,
     pub password_file: Option<&'a std::path::Path>,
     pub acl_file: Option<&'a std::path::Path>,
+    pub federated_jwt_config: Option<&'a FederatedJwtConfig>,
     pub admin_users: &'a HashSet<String>,
     pub allow_anonymous: bool,
     pub scoped_events: bool,
@@ -251,57 +254,23 @@ impl MqdbAgent {
     pub(super) async fn apply_auth_providers(
         mut broker: MqttBroker,
         config: AuthProviderConfig<'_>,
-    ) -> Result<
-        (MqttBroker, Option<Arc<ComprehensiveAuthProvider>>),
-        Box<dyn std::error::Error + Send + Sync>,
-    > {
-        let auth_providers = if config.password_file.is_some() || config.acl_file.is_some() {
-            let pwd = if let Some(path) = config.password_file {
-                PasswordAuthProvider::from_file(path).await?
-            } else {
-                PasswordAuthProvider::new()
-            };
-            let acl = if let Some(path) = config.acl_file {
-                AclManager::from_file(path).await?
-            } else {
-                AclManager::allow_all()
-            };
-            Some(Arc::new(ComprehensiveAuthProvider::with_providers(
-                pwd, acl,
-            )))
-        } else {
-            None
-        };
-
-        if let (Some(comprehensive), Some(svc_user), Some(svc_pass)) = (
-            &auth_providers,
-            config.service_username,
-            config.service_password,
-        ) && !comprehensive.password_provider().has_user(svc_user)
-        {
-            comprehensive
-                .password_provider()
-                .add_user(svc_user.clone(), svc_pass)?;
-        }
-
-        if config.needs_composite
-            && let (Some(svc_user), Some(svc_pass)) =
-                (config.service_username, config.service_password)
-        {
-            let primary = broker.auth_provider();
-            let fallback: Arc<dyn mqtt5::broker::auth::AuthProvider> =
-                if let Some(ref comprehensive) = auth_providers {
-                    comprehensive.clone()
-                } else {
-                    let fallback = PasswordAuthProvider::new();
-                    fallback.add_user(svc_user.clone(), svc_pass)?;
-                    Arc::new(fallback)
-                };
-            let composite = enhanced_auth_with_fallback(config.auth_method, primary, fallback);
-            broker = broker.with_auth_provider(Arc::new(composite));
-            info!(auth_method = ?config.auth_method, "enhanced auth configured with password and acl fallback");
-        } else if let Some(ref comprehensive) = auth_providers {
-            broker = broker.with_auth_provider(comprehensive.clone());
+    ) -> Result<(MqttBroker, Option<Arc<AuthProviders>>), Box<dyn std::error::Error + Send + Sync>>
+    {
+        let assembled = assemble_auth_providers(
+            broker.auth_provider(),
+            &AuthAssemblyConfig {
+                auth_method: config.auth_method,
+                needs_composite: config.needs_composite,
+                password_file: config.password_file,
+                acl_file: config.acl_file,
+                federated_jwt_config: config.federated_jwt_config,
+                service_username: config.service_username,
+                service_password: config.service_password,
+            },
+        )
+        .await?;
+        if let Some(provider) = assembled.provider {
+            broker = broker.with_auth_provider(provider);
         }
 
         let current_provider = rate_limited(
@@ -329,6 +298,6 @@ impl MqdbAgent {
             );
         }
 
-        Ok((broker, auth_providers))
+        Ok((broker, assembled.providers))
     }
 }
