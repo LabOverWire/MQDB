@@ -9,7 +9,7 @@
 > - share, unshare and shares, plus the view/edit checks on read and update, are resolved on the resource primary (README.md describes the 503 and stale-grant window while a partition changes primary)
 > - `shared` is a `_shares` list scattered to every node and hydrated
 > - email grantees are resolved to canonical ids across partitions
-> - grants are cleared on a direct delete, an FK cascade delete and TTL expiry. Agent mode clears them on a direct or cascade delete and leaves them on TTL expiry
+> - grants are cleared on a direct delete, an FK cascade delete and TTL expiry, in both modes
 > - generic CRUD on `_shares` is refused
 >
 > The cluster gaps (pending-grant sweep, cross-partition cascade, cascading unshare, the `cascade` default, and phases 2-3 not being ported) are listed once, with their issues, in README.md under "Sharing Operations".
@@ -373,7 +373,7 @@ A parent entity may itself be derived (`ports=nodeId>nodes,nodes=diagramId>diagr
 `parent` above is then the first record up the chain whose entity has an owner field,
 reached by following each parent reference; a missing record, or a missing or non-string
 reference on a record above the requested child, answers as a missing parent (404), and a chain that reaches an entity with neither
-an owner field nor a derivation leaves the child Global. A derivation map with a cycle is
+an owner field nor a derivation leaves a child that carries its parent reference Global. A derivation map with a cycle is
 refused at startup.
 
 This also closes the pre-existing hole where any authenticated user could edit any
@@ -397,9 +397,8 @@ per deployment.
   which is stable, so **grants persist across transfer**; the new owner may revoke.
 - **Orphan cleanup:** deleting a diagram removes its `_shares` rows (FK `on_delete:
   Cascade` keyed by `(resource_entity, resource_id)`, or an explicit sweep in the
-  delete path). As built, a direct delete and an FK cascade delete run the
-  sweep in both modes (#253), and so does a cluster TTL expiry. Agent TTL expiry
-  leaves the rows (see the status block).
+  delete path). As built, a direct delete, an FK cascade delete and a TTL
+  expiry run the sweep in both modes (#253).
 
 ---
 

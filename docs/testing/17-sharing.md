@@ -108,6 +108,22 @@ mqdb shares docs c1                        # alice: [] (the cascade delete clear
 mqdb read docs c1                          # bob: 403
 ```
 
+TTL expiry (agent mode; the sweep runs every 60 seconds):
+```bash
+mqdb create docs -d '{"id":"t1","userId":"alice","title":"T1","ttl_secs":5}'  # alice
+mqdb create docs -d '{"id":"t2","userId":"alice","title":"T2","parent":"t1"}' # alice
+mqdb share docs t1 bob --no-cascade        # alice
+mqdb share docs t2 bob --no-cascade        # alice
+sleep 70                                   # t1 expires and a sweep removes it, and its FK cascade removes t2
+mqdb read docs t2                          # alice: 404
+mqdb create docs -d '{"id":"t1","userId":"alice","title":"T1 again"}'         # alice
+mqdb create docs -d '{"id":"t2","userId":"alice","title":"T2 again"}'         # alice
+mqdb shares docs t1                        # alice: [] (the expiry cleared the grants)
+mqdb shares docs t2                        # alice: [] (the cascade cleared the grants)
+mqdb read docs t1                          # bob: 403
+mqdb read docs t2                          # bob: 403
+```
+
 `unshare` prints:
 ```json
 {
@@ -222,6 +238,7 @@ mqdb read docs "$D2" --broker 127.0.0.1:1884          # dave: ok
 - [ ] Cascade skips a referenced record the sharer does not own (`resources_skipped`), unless the sharer is an admin; a non-admin's cascading unshare leaves its grants alone
 - [ ] Unshare revokes access (agent: across the cascade too)
 - [ ] A direct delete clears the record's grants, and so does an FK cascade delete for each record it removes
+- [ ] Agent: a TTL expiry clears the expired record's grants and runs its FK actions, and the cascade clears the grants of each record it removes
 - [ ] Agent: a list of a derived child returns only the children the sender can read, with or without a projection
 - [ ] Agent: a non-admin's update that changes a derived child's parent reference returns 403 and applies nothing; the same value is allowed and an admin can move the child
 - [ ] Agent: a child of a derived child is decided by the record at the top of the chain, and a derivation cycle is refused at startup

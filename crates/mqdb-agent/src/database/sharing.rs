@@ -136,9 +136,19 @@ impl Database {
         actor: Option<&str>,
         ownership: &OwnershipConfig,
     ) {
-        if ownership.owner_field(entity).is_none() {
-            return;
+        if ownership.owner_field(entity).is_some() {
+            self.clear_resource_grants(entity, id, actor, ownership)
+                .await;
         }
+    }
+
+    pub(crate) async fn clear_resource_grants(
+        &self,
+        entity: &str,
+        id: &str,
+        actor: Option<&str>,
+        ownership: &OwnershipConfig,
+    ) {
         if let Err(e) = self
             .delete_grants(Self::resource_filters(entity, id), actor, ownership)
             .await
