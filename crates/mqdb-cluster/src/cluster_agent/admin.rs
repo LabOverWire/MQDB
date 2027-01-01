@@ -4,11 +4,11 @@
 use super::unique_constraint_add::{AdminReply, PendingUniqueAdd, publish_admin_reply};
 use super::{AdminRequest, ClusteredAgent};
 use crate::cluster::{NUM_PARTITIONS, NodeId, PartitionId};
+use mqdb_agent::auth_config::AuthProviders;
 use mqdb_agent::database::is_valid_backup_name;
 use mqdb_agent::response_limit::ReplyKind;
 use mqdb_core::protocol::{AdminOperation, parse_admin_topic};
 use mqdb_core::transport::{ErrorCode, Response};
-use mqtt5::broker::auth::ComprehensiveAuthProvider;
 use mqtt5::broker::{AclRule, Permission};
 use serde_json::{Value, json};
 use tokio::sync::oneshot;
@@ -887,7 +887,7 @@ fn permission_str(p: Permission) -> &'static str {
     }
 }
 
-fn handle_user_add(auth: Option<&ComprehensiveAuthProvider>, payload: &Value) -> Response {
+fn handle_user_add(auth: Option<&AuthProviders>, payload: &Value) -> Response {
     let Some(auth) = auth else {
         return no_auth_response();
     };
@@ -909,7 +909,7 @@ fn handle_user_add(auth: Option<&ComprehensiveAuthProvider>, payload: &Value) ->
     }
 }
 
-fn handle_user_delete(auth: Option<&ComprehensiveAuthProvider>, payload: &Value) -> Response {
+fn handle_user_delete(auth: Option<&AuthProviders>, payload: &Value) -> Response {
     let Some(auth) = auth else {
         return no_auth_response();
     };
@@ -922,7 +922,7 @@ fn handle_user_delete(auth: Option<&ComprehensiveAuthProvider>, payload: &Value)
     Response::ok(json!({"message": "user deleted"}))
 }
 
-fn handle_user_list(auth: Option<&ComprehensiveAuthProvider>) -> Response {
+fn handle_user_list(auth: Option<&AuthProviders>) -> Response {
     let Some(auth) = auth else {
         return no_auth_response();
     };
@@ -930,10 +930,7 @@ fn handle_user_list(auth: Option<&ComprehensiveAuthProvider>) -> Response {
     Response::ok(json!(users))
 }
 
-async fn handle_acl_rule_add(
-    auth: Option<&ComprehensiveAuthProvider>,
-    payload: &Value,
-) -> Response {
+async fn handle_acl_rule_add(auth: Option<&AuthProviders>, payload: &Value) -> Response {
     let Some(auth) = auth else {
         return no_auth_response();
     };
@@ -953,14 +950,11 @@ async fn handle_acl_rule_add(
         );
     };
     let rule = AclRule::new(user.to_string(), topic.to_string(), permission);
-    auth.acl_manager().add_rule(rule).await;
+    auth.acl_manager().await.add_rule(rule).await;
     Response::ok(json!({"message": "rule added"}))
 }
 
-async fn handle_acl_rule_remove(
-    auth: Option<&ComprehensiveAuthProvider>,
-    payload: &Value,
-) -> Response {
+async fn handle_acl_rule_remove(auth: Option<&AuthProviders>, payload: &Value) -> Response {
     let Some(auth) = auth else {
         return no_auth_response();
     };
@@ -970,22 +964,20 @@ async fn handle_acl_rule_remove(
     let Some(topic) = payload.get("topic").and_then(|v| v.as_str()) else {
         return Response::error(ErrorCode::BadRequest, "missing field: topic");
     };
-    auth.acl_manager().remove_rule(user, topic).await;
+    auth.acl_manager().await.remove_rule(user, topic).await;
     Response::ok(json!({"message": "rule removed"}))
 }
 
-async fn handle_acl_rule_list(
-    auth: Option<&ComprehensiveAuthProvider>,
-    payload: &Value,
-) -> Response {
+async fn handle_acl_rule_list(auth: Option<&AuthProviders>, payload: &Value) -> Response {
     let Some(auth) = auth else {
         return no_auth_response();
     };
     let user_filter = payload.get("user").and_then(|v| v.as_str());
+    let acl = auth.acl_manager().await;
     let rules = if let Some(user) = user_filter {
-        auth.acl_manager().list_user_rules(user).await
+        acl.list_user_rules(user).await
     } else {
-        auth.acl_manager().list_rules().await
+        acl.list_rules().await
     };
     let data: Vec<Value> = rules
         .iter()
@@ -1000,10 +992,7 @@ async fn handle_acl_rule_list(
     Response::ok(json!(data))
 }
 
-async fn handle_acl_role_add(
-    auth: Option<&ComprehensiveAuthProvider>,
-    payload: &Value,
-) -> Response {
+async fn handle_acl_role_add(auth: Option<&AuthProviders>, payload: &Value) -> Response {
     let Some(auth) = auth else {
         return no_auth_response();
     };
@@ -1034,10 +1023,10 @@ async fn handle_acl_role_add(
         };
         rules.push((topic, permission));
     }
-    auth.acl_manager().add_role(role_name.to_string()).await;
+    let acl = auth.acl_manager().await;
+    acl.add_role(role_name.to_string()).await;
     for (topic, permission) in rules {
-        if let Err(e) = auth
-            .acl_manager()
+        if let Err(e) = acl
             .add_role_rule(role_name, topic.to_string(), permission)
             .await
         {
@@ -1047,30 +1036,28 @@ async fn handle_acl_role_add(
     Response::ok(json!({"message": "role added"}))
 }
 
-async fn handle_acl_role_delete(
-    auth: Option<&ComprehensiveAuthProvider>,
-    payload: &Value,
-) -> Response {
+async fn handle_acl_role_delete(auth: Option<&AuthProviders>, payload: &Value) -> Response {
     let Some(auth) = auth else {
         return no_auth_response();
     };
     let Some(role_name) = payload.get("role").and_then(|v| v.as_str()) else {
         return Response::error(ErrorCode::BadRequest, "missing field: role");
     };
-    if !auth.acl_manager().remove_role(role_name).await {
+    if !auth.acl_manager().await.remove_role(role_name).await {
         return Response::error(ErrorCode::NotFound, "role not found");
     }
     Response::ok(json!({"message": "role deleted"}))
 }
 
-async fn handle_acl_role_list(auth: Option<&ComprehensiveAuthProvider>) -> Response {
+async fn handle_acl_role_list(auth: Option<&AuthProviders>) -> Response {
     let Some(auth) = auth else {
         return no_auth_response();
     };
-    let role_names = auth.acl_manager().list_roles().await;
+    let acl = auth.acl_manager().await;
+    let role_names = acl.list_roles().await;
     let mut roles = serde_json::Map::new();
     for name in &role_names {
-        if let Some(role) = auth.acl_manager().get_role(name).await {
+        if let Some(role) = acl.get_role(name).await {
             let role_entries: Vec<Value> = role
                 .rules
                 .iter()
@@ -1087,10 +1074,7 @@ async fn handle_acl_role_list(auth: Option<&ComprehensiveAuthProvider>) -> Respo
     Response::ok(json!(roles))
 }
 
-async fn handle_acl_assignment_assign(
-    auth: Option<&ComprehensiveAuthProvider>,
-    payload: &Value,
-) -> Response {
+async fn handle_acl_assignment_assign(auth: Option<&AuthProviders>, payload: &Value) -> Response {
     let Some(auth) = auth else {
         return no_auth_response();
     };
@@ -1100,16 +1084,13 @@ async fn handle_acl_assignment_assign(
     let Some(role) = payload.get("role").and_then(|v| v.as_str()) else {
         return Response::error(ErrorCode::BadRequest, "missing field: role");
     };
-    match auth.acl_manager().assign_role(user, role).await {
+    match auth.acl_manager().await.assign_role(user, role).await {
         Ok(()) => Response::ok(json!({"message": "role assigned"})),
         Err(e) => Response::error(ErrorCode::BadRequest, e.to_string()),
     }
 }
 
-async fn handle_acl_assignment_unassign(
-    auth: Option<&ComprehensiveAuthProvider>,
-    payload: &Value,
-) -> Response {
+async fn handle_acl_assignment_unassign(auth: Option<&AuthProviders>, payload: &Value) -> Response {
     let Some(auth) = auth else {
         return no_auth_response();
     };
@@ -1119,23 +1100,20 @@ async fn handle_acl_assignment_unassign(
     let Some(role) = payload.get("role").and_then(|v| v.as_str()) else {
         return Response::error(ErrorCode::BadRequest, "missing field: role");
     };
-    if !auth.acl_manager().unassign_role(user, role).await {
+    if !auth.acl_manager().await.unassign_role(user, role).await {
         return Response::error(ErrorCode::NotFound, "assignment not found");
     }
     Response::ok(json!({"message": "role unassigned"}))
 }
 
-async fn handle_acl_assignment_list(
-    auth: Option<&ComprehensiveAuthProvider>,
-    payload: &Value,
-) -> Response {
+async fn handle_acl_assignment_list(auth: Option<&AuthProviders>, payload: &Value) -> Response {
     let Some(auth) = auth else {
         return no_auth_response();
     };
     let Some(user) = payload.get("user").and_then(|v| v.as_str()) else {
         return Response::error(ErrorCode::BadRequest, "missing field: user");
     };
-    let roles = auth.acl_manager().get_user_roles(user).await;
+    let roles = auth.acl_manager().await.get_user_roles(user).await;
     Response::ok(json!(roles))
 }
 
@@ -1144,7 +1122,9 @@ mod tests {
     use super::super::broker::subscribe_admin_topics;
     use super::super::unique_constraint_add::AdminReply;
     use super::super::{AdminRequest, ClusterConfig, ClusteredAgent};
+    use super::AuthProviders;
     use serde_json::{Value, json};
+    use std::sync::Arc;
     use std::time::Duration;
 
     async fn start_broker() -> String {
@@ -1543,7 +1523,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_role_with_a_malformed_rule_is_refused_and_not_created() {
-        let auth = mqtt5::broker::auth::ComprehensiveAuthProvider::new();
+        let auth = AuthProviders::new(
+            Arc::new(mqtt5::broker::auth::ComprehensiveAuthProvider::new()),
+            None,
+        );
         let response = super::handle_acl_role_add(
             Some(&auth),
             &json!({"role": "editors", "rules": [{"topic": "a/#", "access": "sometimes"}]}),
@@ -1560,12 +1543,92 @@ mod tests {
             not_an_array,
             mqdb_core::transport::Response::Error { code: 400, .. }
         ));
-        assert!(auth.acl_manager().get_role("editors").await.is_none());
+        assert!(auth.acl_manager().await.get_role("editors").await.is_none());
+    }
+
+    #[tokio::test]
+    async fn runtime_acl_rules_apply_to_federated_jwt_clients() {
+        use mqdb_agent::auth_config::{AuthAssemblyConfig, assemble_auth_providers};
+        use mqtt5::broker::auth::AllowAllAuthProvider;
+        use mqtt5::broker::config::{
+            AuthMethod, FederatedJwtConfig, JwtAlgorithm, JwtIssuerConfig, JwtKeySource,
+        };
+
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let acl_path = dir.path().join("acl");
+        std::fs::write(
+            &acl_path,
+            "user idp:bob topic sensors/# permission readwrite\n",
+        )
+        .expect("write acl file");
+        let key_path = dir.path().join("hs256.key");
+        std::fs::write(&key_path, "federated-test-secret").expect("write key file");
+        let federated = FederatedJwtConfig {
+            issuers: vec![
+                JwtIssuerConfig::new(
+                    "idp",
+                    "https://idp.test",
+                    JwtKeySource::StaticFile {
+                        algorithm: JwtAlgorithm::HS256,
+                        path: key_path,
+                    },
+                )
+                .with_issuer_prefix("idp"),
+            ],
+            clock_skew_secs: 60,
+        };
+        let service_username = "mqdb-internal-test".to_string();
+        let service_password = "service-password".to_string();
+        let assembled = assemble_auth_providers(
+            Arc::new(AllowAllAuthProvider),
+            &AuthAssemblyConfig {
+                auth_method: AuthMethod::JwtFederated,
+                needs_composite: true,
+                password_file: None,
+                acl_file: Some(&acl_path),
+                federated_jwt_config: Some(&federated),
+                service_username: Some(&service_username),
+                service_password: Some(&service_password),
+            },
+        )
+        .await
+        .expect("assemble auth providers");
+        let provider = assembled.provider.expect("composite provider");
+        let providers = assembled.providers.expect("admin auth providers");
+
+        assert!(
+            !provider
+                .authorize_publish("c1", Some("idp:bob"), "logs/x")
+                .await
+        );
+        let response = super::handle_acl_rule_add(
+            Some(&providers),
+            &json!({"user": "idp:bob", "topic": "logs/#", "access": "readwrite"}),
+        )
+        .await;
+        assert!(
+            matches!(response, mqdb_core::transport::Response::Ok { .. }),
+            "{response:?}"
+        );
+        assert!(
+            provider
+                .authorize_publish("c1", Some("idp:bob"), "logs/x")
+                .await,
+            "a rule added at runtime must apply to federated clients"
+        );
+        assert!(
+            provider
+                .authorize_publish("c1", Some("idp:bob"), "sensors/t1")
+                .await
+        );
     }
 
     #[test]
     fn deleting_an_unknown_user_answers_404() {
-        let auth = mqtt5::broker::auth::ComprehensiveAuthProvider::new();
+        let auth = AuthProviders::new(
+            Arc::new(mqtt5::broker::auth::ComprehensiveAuthProvider::new()),
+            None,
+        );
         let response = super::handle_user_delete(Some(&auth), &json!({"username": "ghost"}));
         assert!(matches!(
             response,

@@ -3,8 +3,9 @@
 
 use super::handlers::handle_message;
 use super::{MqdbAgent, connect_mqtt_client, resolve_connect_address};
+use crate::auth_config::AuthProviders;
 use mqtt5::QoS;
-use mqtt5::broker::auth::{AuthProvider, ComprehensiveAuthProvider};
+use mqtt5::broker::auth::AuthProvider;
 use mqtt5::broker::router::MessageRouter;
 use mqtt5::client::MqttClient;
 use mqtt5::packet::publish::PublishPacket;
@@ -16,7 +17,7 @@ use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tracing::{debug, error, info, warn};
 
 pub(super) struct HandlerAuth {
-    pub providers: Option<Arc<ComprehensiveAuthProvider>>,
+    pub providers: Option<Arc<AuthProviders>>,
     pub authorizer: Arc<dyn AuthProvider>,
 }
 
