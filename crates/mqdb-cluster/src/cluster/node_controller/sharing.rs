@@ -200,12 +200,47 @@ impl<T: ClusterTransport> NodeController<T> {
         id: &str,
         grantee_key: &str,
     ) -> Result<(), DbDataStoreError> {
+        self.clear_grants_matching(entity, id, "grantee_key", grantee_key)
+            .await
+    }
+
+    async fn clear_password_mode_grantee(
+        &mut self,
+        entity: &str,
+        id: &str,
+        grantee: Option<&str>,
+    ) -> Result<(), DbDataStoreError> {
+        match grantee.filter(|named| !named.is_empty()) {
+            Some(named) if self.grantees_are_user_ids() => {
+                self.clear_grants_matching(entity, id, "grantee", named)
+                    .await
+            }
+            _ => Ok(()),
+        }
+    }
+
+    #[cfg(feature = "http-api")]
+    fn grantees_are_user_ids(&self) -> bool {
+        self.identity_crypto().is_none()
+    }
+
+    #[cfg(not(feature = "http-api"))]
+    fn grantees_are_user_ids(&self) -> bool {
+        true
+    }
+
+    async fn clear_grants_matching(
+        &mut self,
+        entity: &str,
+        id: &str,
+        field: &str,
+        expected: &str,
+    ) -> Result<(), DbDataStoreError> {
         let victims: Vec<String> = self
             .shares_for_resource(entity, id)
             .into_iter()
             .filter_map(|(sid, value)| {
-                (value.get("grantee_key").and_then(Value::as_str) == Some(grantee_key))
-                    .then_some(sid)
+                (value.get(field).and_then(Value::as_str) == Some(expected)).then_some(sid)
             })
             .collect();
         self.delete_grants(&victims).await
@@ -416,6 +451,12 @@ impl<T: ClusterTransport> NodeController<T> {
             level,
             granted_by: &granted_by,
         };
+        if let Err(e) = self
+            .clear_password_mode_grantee(entity, id, grant.grantee)
+            .await
+        {
+            return json_write_failure(e);
+        }
         if let Err(e) = self.write_grant(entity, id, grant).await {
             return json_write_failure(e);
         }
@@ -486,6 +527,12 @@ impl<T: ClusterTransport> NodeController<T> {
             .and_then(Value::as_str)
             .map(str::to_string);
         if let Err(e) = self.clear_grant(entity, id, &primary_key).await {
+            return json_write_failure(e);
+        }
+        if let Err(e) = self
+            .clear_password_mode_grantee(entity, id, Some(&primary_key))
+            .await
+        {
             return json_write_failure(e);
         }
         if let Some(resolved) = resolved_key
