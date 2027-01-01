@@ -163,7 +163,7 @@ mqdb update notes n1 -d '{"docId":"d1","text":"c"}'            # alice: ok
 mqdb update notes n1 -d '{"docId":"d2"}'                       # admin: ok, moves n1 to d2
 ```
 
-A child of a child follows the chain to the record at the top. Restart the agent on a new database:
+A child of a child follows the chain to the first record up the chain whose entity has an `--ownership` field. Restart the agent on a new database:
 ```bash
 mqdb agent start --db /tmp/mqdb-sharing-chain --bind 127.0.0.1:1883 \
     --passwd passwd --admin-users admin --ownership docs=userId \
@@ -241,5 +241,5 @@ mqdb read docs "$D2" --broker 127.0.0.1:1884          # dave: ok
 - [ ] Agent: a TTL expiry clears the expired record's grants and runs its FK actions, and the cascade clears the grants of each record it removes
 - [ ] Agent: a list of a derived child returns only the children the sender can read, with or without a projection
 - [ ] Agent: a non-admin's update that changes a derived child's parent reference returns 403 and applies nothing; the same value is allowed and an admin can move the child
-- [ ] Agent: a child of a derived child is decided by the record at the top of the chain, and a derivation cycle is refused at startup
+- [ ] Agent: a child of a derived child is decided by the first record up the chain whose entity has an `--ownership` field, and a derivation cycle is refused at startup
 - [ ] Cluster: the same results across nodes, with the differences shown in section 52 (the full list of cluster gaps is in the [repository README](../../README.md#sharing-operations))
