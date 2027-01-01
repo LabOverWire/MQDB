@@ -95,6 +95,12 @@ fn slash_entity_name_refusal(entity_name: &str) -> Option<Error> {
     })
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum DeleteExpectation<'a> {
+    Version(u64),
+    Stored(&'a [u8]),
+}
+
 pub struct CallerContext<'a> {
     pub sender: Option<&'a str>,
     pub client_id: Option<&'a str>,
@@ -577,10 +583,28 @@ impl Database {
         ownership: &OwnershipConfig,
         expected_version: Option<u64>,
     ) -> Result<Vec<(String, String)>> {
+        self.delete_expecting(
+            &entity_name,
+            &id,
+            caller,
+            ownership,
+            expected_version.map(DeleteExpectation::Version),
+        )
+        .await
+    }
+
+    pub(super) async fn delete_expecting(
+        &self,
+        entity_name: &str,
+        id: &str,
+        caller: &CallerContext<'_>,
+        ownership: &OwnershipConfig,
+        expected: Option<DeleteExpectation<'_>>,
+    ) -> Result<Vec<(String, String)>> {
         let mut attempt = 1;
         loop {
             let result = self
-                .try_delete_once(&entity_name, &id, caller, ownership, expected_version)
+                .try_delete_once(entity_name, id, caller, ownership, expected)
                 .await;
             match result {
                 Err(Error::Conflict(_)) if attempt < MAX_WRITE_ATTEMPTS => {
@@ -597,7 +621,7 @@ impl Database {
         id: &str,
         caller: &CallerContext<'_>,
         ownership: &OwnershipConfig,
-        expected_version: Option<u64>,
+        expected: Option<DeleteExpectation<'_>>,
     ) -> Result<Vec<(String, String)>> {
         use mqdb_core::constraint::{DeleteOperation, OwnershipContext};
 
@@ -614,17 +638,25 @@ impl Database {
         let existing_entity =
             Entity::deserialize(entity_name.to_string(), id.to_string(), &existing_data)?;
 
-        if let Some(expected) = expected_version {
-            let existing_version = existing_entity
-                .data
-                .get("_version")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            if existing_version != expected {
+        match expected {
+            Some(DeleteExpectation::Version(expected)) => {
+                let existing_version = existing_entity
+                    .data
+                    .get("_version")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                if existing_version != expected {
+                    return Err(Error::PreconditionFailed(format!(
+                        "{entity_name}/{id}: expected _version {expected}, found {existing_version}"
+                    )));
+                }
+            }
+            Some(DeleteExpectation::Stored(stored)) if stored != existing_data.as_slice() => {
                 return Err(Error::PreconditionFailed(format!(
-                    "{entity_name}/{id}: expected _version {expected}, found {existing_version}"
+                    "{entity_name}/{id}: changed since it was read"
                 )));
             }
+            Some(DeleteExpectation::Stored(_)) | None => {}
         }
 
         let ownership_ctx = sender
@@ -1386,7 +1418,7 @@ mod concurrency_tests {
             .unwrap()
             .as_secs()
             + 100;
-        assert_eq!(db.ttl_cleanup_pass_for_test(now).await, 1);
+        assert_eq!(db.ttl_cleanup_pass(now).await, 1);
 
         db.create(
             "hold".to_string(),
@@ -1426,7 +1458,7 @@ mod concurrency_tests {
             Err(mqdb_core::error::Error::AlreadyExists { .. })
         ));
 
-        assert_eq!(db.ttl_cleanup_pass_for_test(after_expiry).await, 1);
+        assert_eq!(db.ttl_cleanup_pass(after_expiry).await, 1);
         create(record)
             .await
             .expect("the id is free once the sweep removed the record");
@@ -1445,7 +1477,7 @@ mod concurrency_tests {
             .as_secs()
             + 100;
 
-        assert_eq!(db.ttl_cleanup_pass_for_test(after_expiry).await, 1);
+        assert_eq!(db.ttl_cleanup_pass(after_expiry).await, 1);
         assert!(
             db.storage
                 .get(&keys::encode_data_key("hold", "a/b"))
@@ -1477,7 +1509,7 @@ mod concurrency_tests {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_secs();
-        assert_eq!(db.ttl_cleanup_pass_for_test(now + 1).await, 0);
+        assert_eq!(db.ttl_cleanup_pass(now + 1).await, 0);
         drop(tmp_dir);
     }
 
@@ -1500,7 +1532,14 @@ mod concurrency_tests {
         .await
         .unwrap();
 
-        let (key, stale_value, stale_entity) = db.raw_row_for_test("hold", "a").unwrap();
+        let stale_value = db
+            .storage
+            .get(&keys::encode_data_key("hold", "a"))
+            .unwrap()
+            .unwrap();
+        let stale_entity =
+            mqdb_core::entity::Entity::deserialize("hold".into(), "a".into(), &stale_value)
+                .unwrap();
 
         let caller = CallerContext {
             sender: None,
@@ -1518,8 +1557,7 @@ mod concurrency_tests {
         .unwrap();
 
         assert!(
-            !db.reap_one_for_test(&key, &stale_value, &stale_entity)
-                .await,
+            !db.reap_expired(&stale_value, &stale_entity).await,
             "a row renewed after the scan must not be reaped"
         );
 

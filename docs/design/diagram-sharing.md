@@ -9,7 +9,7 @@
 > - share, unshare and shares, plus the view/edit checks on read and update, are resolved on the resource primary (README.md describes the 503 and stale-grant window while a partition changes primary)
 > - `shared` is a `_shares` list scattered to every node and hydrated
 > - email grantees are resolved to canonical ids across partitions
-> - grants are cleared on a direct delete, an FK cascade delete and TTL expiry. Agent mode clears them on a direct or cascade delete and leaves them on TTL expiry
+> - grants are cleared on a direct delete, an FK cascade delete and TTL expiry, in both modes
 > - generic CRUD on `_shares` is refused
 >
 > The cluster gaps (pending-grant sweep, cross-partition cascade, cascading unshare, the `cascade` default, and phases 2-3 not being ported) are listed once, with their issues, in README.md under "Sharing Operations".
@@ -396,9 +396,8 @@ per deployment.
   which is stable, so **grants persist across transfer**; the new owner may revoke.
 - **Orphan cleanup:** deleting a diagram removes its `_shares` rows (FK `on_delete:
   Cascade` keyed by `(resource_entity, resource_id)`, or an explicit sweep in the
-  delete path). As built, a direct delete and an FK cascade delete run the
-  sweep in both modes (#253), and so does a cluster TTL expiry. Agent TTL expiry
-  leaves the rows (see the status block).
+  delete path). As built, a direct delete, an FK cascade delete and a TTL
+  expiry run the sweep in both modes (#253).
 
 ---
 

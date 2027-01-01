@@ -1107,7 +1107,7 @@ mod tests {
 
         let racing = Arc::clone(&db);
         let (added, reaped) = add_unique_code_while_a_write_commits(&db, &pause, async move {
-            racing.ttl_cleanup_pass_for_test(after_expiry).await
+            racing.ttl_cleanup_pass(after_expiry).await
         })
         .await;
         assert_eq!(reaped, 1);
@@ -1141,7 +1141,7 @@ mod tests {
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         let reaper = {
             let db = Arc::clone(&db);
-            tokio::spawn(async move { db.ttl_cleanup_pass_for_test(after_expiry).await })
+            tokio::spawn(async move { db.ttl_cleanup_pass(after_expiry).await })
         };
         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
         drop(held);
