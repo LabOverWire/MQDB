@@ -169,7 +169,7 @@ async fn cascade_share(db: &Database, id: &str, grantee: &str, permission: &str,
 }
 
 #[tokio::test]
-async fn an_owners_cascade_share_takes_over_a_legacy_grant_another_sharer_gave() {
+async fn an_owners_cascade_share_survives_the_other_sharers_unshare_at_its_own_level() {
     let (_tmp, db) = fresh().await;
     seed(&db, json!({"id": "bob-d", "userId": "bob"})).await;
     seed(
@@ -197,13 +197,13 @@ async fn an_owners_cascade_share_takes_over_a_legacy_grant_another_sharer_gave()
     )
     .await;
     assert!(
-        matches!(update, Response::Ok { .. }),
-        "the taken-over grant lost its edit level: {update:?}"
+        matches!(update, Response::Error { .. }),
+        "bob shared view, yet carol kept the legacy edit: {update:?}"
     );
 }
 
 #[tokio::test]
-async fn cascade_unshare_revokes_the_sharers_own_record_reached_past_another_owners_record() {
+async fn cascade_unshare_leaves_the_sharers_own_record_past_another_owners_record_alone() {
     let (_tmp, db) = fresh().await;
     seed(&db, json!({"id": "alice-d2", "userId": "alice"})).await;
     seed(
@@ -222,7 +222,42 @@ async fn cascade_unshare_revokes_the_sharers_own_record_reached_past_another_own
 
     cascade_unshare(&db, "alice-d", "carol", "alice").await;
 
-    assert!(!reads(&db, "alice-d2", "carol").await);
+    assert!(!reads(&db, "alice-d", "carol").await);
+    assert!(reads(&db, "alice-d2", "carol").await);
+}
+
+#[tokio::test]
+async fn another_owner_cannot_point_the_sharers_unshare_at_an_unrelated_record() {
+    let (_tmp, db) = fresh().await;
+    seed(&db, json!({"id": "alice-secret", "userId": "alice"})).await;
+    seed(&db, json!({"id": "bob-d", "userId": "bob"})).await;
+    seed(
+        &db,
+        json!({"id": "alice-root", "userId": "alice", "parent_id": "bob-d"}),
+    )
+    .await;
+    let direct = req(
+        &db,
+        "$DB/diagrams/alice-secret/share",
+        json!({"grantee": "carol", "permission": "view", "cascade": false}),
+        "alice",
+    )
+    .await;
+    assert!(matches!(direct, Response::Ok { .. }), "{direct:?}");
+    cascade_share(&db, "alice-root", "carol", "view", "alice").await;
+    let repoint = req(
+        &db,
+        "$DB/diagrams/bob-d/update",
+        json!({"parent_id": "alice-secret"}),
+        "bob",
+    )
+    .await;
+    assert!(matches!(repoint, Response::Ok { .. }), "{repoint:?}");
+
+    cascade_unshare(&db, "alice-root", "carol", "alice").await;
+
+    assert!(!reads(&db, "alice-root", "carol").await);
+    assert!(reads(&db, "alice-secret", "carol").await);
 }
 
 #[tokio::test]
