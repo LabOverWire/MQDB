@@ -3291,6 +3291,7 @@ mod reply_correlation;
 mod retained_query;
 mod retained_query_load;
 mod retained_query_sweep;
+mod scope_read_check;
 mod share_grantee_match;
 mod snapshot;
 mod snapshot_replace;

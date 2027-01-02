@@ -18,9 +18,35 @@ use std::pin::Pin;
 use std::sync::Arc;
 use tracing::debug;
 
+pub trait ScopeReader: Send + Sync {
+    fn may_read<'a>(
+        &'a self,
+        entity: &'a str,
+        id: &'a str,
+        user: &'a str,
+        ownership: &'a OwnershipConfig,
+    ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>>;
+}
+
+impl ScopeReader for Database {
+    fn may_read<'a>(
+        &'a self,
+        entity: &'a str,
+        id: &'a str,
+        user: &'a str,
+        ownership: &'a OwnershipConfig,
+    ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
+        Box::pin(async move {
+            self.check_read_access(entity, id, Some(user), ownership)
+                .await
+                .is_ok()
+        })
+    }
+}
+
 #[derive(Clone)]
 pub struct ScopeAccess {
-    pub db: Arc<Database>,
+    pub reader: Arc<dyn ScopeReader>,
     pub ownership: Arc<OwnershipConfig>,
 }
 
@@ -294,16 +320,17 @@ impl TopicProtectionAuthProvider {
         }
         match (scoped_filter(filter, scope_entity), user_id) {
             (ScopedFilter::Elsewhere, _) => true,
-            (ScopedFilter::OneScope(level), Some(user)) => access
-                .db
-                .check_read_access(
-                    scope_entity,
-                    &scope_value_from_level(level),
-                    Some(user),
-                    &access.ownership,
-                )
-                .await
-                .is_ok(),
+            (ScopedFilter::OneScope(level), Some(user)) => {
+                access
+                    .reader
+                    .may_read(
+                        scope_entity,
+                        &scope_value_from_level(level),
+                        user,
+                        &access.ownership,
+                    )
+                    .await
+            }
             _ => false,
         }
     }
@@ -1407,7 +1434,7 @@ mod tests {
         .with_event_scope_entity(Some("lists".to_string()))
         .with_ownership(Arc::new(ownership.clone()))
         .with_scope_access(ScopeAccess {
-            db: Arc::new(db.clone()),
+            reader: Arc::new(db.clone()),
             ownership: Arc::new(ownership),
         });
         (tmp, provider, db)
@@ -1618,7 +1645,7 @@ mod tests {
             .await
             .unwrap();
         let provider = create_event_scope_provider().with_scope_access(ScopeAccess {
-            db: Arc::new(db),
+            reader: Arc::new(db),
             ownership: Arc::new(OwnershipConfig::parse("items=ownerId").unwrap()),
         });
         for filter in ["$DB/lists/L1/#", "$DB/lists/+/#", "$DB/lists/#"] {
