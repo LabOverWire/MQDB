@@ -1,6 +1,7 @@
 // Copyright 2025-2026 LabOverWire. All rights reserved.
 // SPDX-License-Identifier: AGPL-3.0-only
 
+use super::scope_access::ClusterScopeReader;
 use super::{AdminRequest, ClusterTransportKind, ClusteredAgent, RunningBroker};
 use crate::cluster::{
     BrokerView, ClusterEventHandler, DedicatedExecutor, NodeId, QuicDirectTransport,
@@ -9,7 +10,7 @@ use mqdb_agent::auth_config::{
     AuthAssemblyConfig, AuthProviders, AuthSetupResult, assemble_auth_providers, rate_limited,
     take_auth_rate_limit,
 };
-use mqdb_agent::topic_protection::TopicProtectionAuthProvider;
+use mqdb_agent::topic_protection::{ScopeAccess, TopicProtectionAuthProvider};
 use mqtt5::QoS;
 use mqtt5::broker::bridge::{BridgeConfig, BridgeDirection, BridgeManager, BridgeProtocol};
 use mqtt5::broker::config::{
@@ -253,6 +254,10 @@ impl ClusteredAgent {
                 .with_internal_service_username(service_username.cloned())
                 .with_event_scope_entity(Some(self.scope_config.scope_entity().to_string()))
                 .with_ownership(Arc::clone(&self.ownership))
+                .with_scope_access(ScopeAccess {
+                    reader: Arc::new(ClusterScopeReader::new(Arc::clone(&self.controller))),
+                    ownership: Arc::clone(&self.ownership),
+                })
                 .with_acl_configured(self.acl_file.is_some());
         broker = broker.with_auth_provider(Arc::new(protected_provider));
         if admin_users.is_empty() {

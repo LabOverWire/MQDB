@@ -11,6 +11,7 @@ pub(crate) mod pending_update;
 mod query;
 mod replication_ops;
 mod retained;
+pub(crate) mod scope_check;
 mod session_ops;
 mod sharing;
 mod snapshot;

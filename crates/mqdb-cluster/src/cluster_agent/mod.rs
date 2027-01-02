@@ -6,6 +6,7 @@ mod broker;
 mod config;
 mod event_loop;
 mod init;
+pub(crate) mod scope_access;
 mod transport;
 mod unique_constraint_add;
 
