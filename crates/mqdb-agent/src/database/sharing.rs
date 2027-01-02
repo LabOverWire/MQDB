@@ -43,8 +43,15 @@ pub struct ShareActor<'a> {
 struct ShareableClosure {
     members: Vec<String>,
     missing: Vec<String>,
+    foreign: Vec<String>,
     skipped: usize,
     truncated: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClosureReach {
+    ShareableOnly,
+    ThroughForeign,
 }
 
 enum MemberAccess {
@@ -129,6 +136,21 @@ impl Database {
         self.delete_grants(filters, actor, ownership).await
     }
 
+    async fn clear_grant_given_by(
+        &self,
+        entity: &str,
+        id: &str,
+        grantee_key: &str,
+        granted_by: &str,
+        ownership: &OwnershipConfig,
+    ) -> Result<()> {
+        let mut filters = Self::resource_filters(entity, id);
+        filters.push(eq_filter("grantee_key", grantee_key));
+        filters.push(eq_filter("granted_by", granted_by));
+        let actor = (!granted_by.is_empty()).then_some(granted_by);
+        self.delete_grants(filters, actor, ownership).await
+    }
+
     pub(crate) async fn clear_grants_of_removed(
         &self,
         entity: &str,
@@ -171,6 +193,35 @@ impl Database {
             self.clear_grant(entity, id, stored_key, actor, ownership)
                 .await?;
         }
+        self.insert_grant(entity, id, grantee, level, granted_by)
+            .await
+    }
+
+    async fn write_own_grant(
+        &self,
+        entity: &str,
+        id: &str,
+        grantee: GranteeIdentity<'_>,
+        level: AccessLevel,
+        granted_by: &str,
+        ownership: &OwnershipConfig,
+    ) -> Result<()> {
+        for stored_key in grantee.stored_keys() {
+            self.clear_grant_given_by(entity, id, stored_key, granted_by, ownership)
+                .await?;
+        }
+        self.insert_grant(entity, id, grantee, level, granted_by)
+            .await
+    }
+
+    async fn insert_grant(
+        &self,
+        entity: &str,
+        id: &str,
+        grantee: GranteeIdentity<'_>,
+        level: AccessLevel,
+        granted_by: &str,
+    ) -> Result<()> {
         let record = json!({
             "resource_entity": entity,
             "resource_id": id,
@@ -239,6 +290,7 @@ impl Database {
         entity: &str,
         root_id: &str,
         actor: ShareActor<'_>,
+        reach: ClosureReach,
     ) -> Result<ShareableClosure> {
         let mut closure = ShareableClosure::default();
         let Some(owner_field) = actor.ownership.owner_field(entity) else {
@@ -274,7 +326,13 @@ impl Database {
                         closure.missing.push(ref_id.to_string());
                         closure.skipped += 1;
                     }
-                    MemberAccess::Foreign => closure.skipped += 1,
+                    MemberAccess::Foreign => {
+                        closure.skipped += 1;
+                        if reach == ClosureReach::ThroughForeign {
+                            closure.foreign.push(ref_id.to_string());
+                            queue.push_back(ref_id.to_string());
+                        }
+                    }
                 }
             }
         }
@@ -308,24 +366,26 @@ impl Database {
         self.write_grant(entity, id, grantee, level, granted_by, ownership)
             .await?;
         let closure = if cascade {
-            self.shareable_closure(entity, id, actor).await?
+            self.shareable_closure(entity, id, actor, ClosureReach::ShareableOnly)
+                .await?
         } else {
             ShareableClosure::default()
         };
         for ref_id in &closure.members {
             let under_key = self
-                .existing_grant_level(entity, ref_id, grantee.key)
+                .grant_level_given_by(entity, ref_id, grantee.key, granted_by)
                 .await?;
-            if under_key.is_none_or(|current| current < level) {
-                let under_resolved = match grantee
-                    .resolved
-                    .filter(|resolved| *resolved != grantee.key)
+            let mut kept = level;
+            for stored_key in grantee.stored_keys() {
+                if let Some(own) = self
+                    .grant_level_given_by(entity, ref_id, stored_key, granted_by)
+                    .await?
                 {
-                    Some(resolved) => self.existing_grant_level(entity, ref_id, resolved).await?,
-                    None => None,
-                };
-                let kept = under_resolved.map_or(level, |current| current.max(level));
-                self.write_grant(entity, ref_id, grantee, kept, granted_by, ownership)
+                    kept = kept.max(own);
+                }
+            }
+            if under_key.is_none_or(|current| current < kept) {
+                self.write_own_grant(entity, ref_id, grantee, kept, granted_by, ownership)
                     .await?;
             }
         }
@@ -354,25 +414,54 @@ impl Database {
                 .await?;
         }
         if cascade {
-            let closure = self.shareable_closure(entity, id, actor).await?;
+            let closure = self
+                .shareable_closure(entity, id, actor, ClosureReach::ShareableOnly)
+                .await?;
             for revoked_id in closure.members.iter().chain(&closure.missing) {
                 for revoke_key in grantee.stored_keys() {
                     self.clear_grant(entity, revoked_id, revoke_key, sender, ownership)
                         .await?;
                 }
             }
+            self.revoke_own_grants_on_foreign(entity, id, grantee, actor)
+                .await?;
         }
         Ok(json!({ "status": "unshared", "grantee": grantee.key }))
     }
 
-    async fn existing_grant_level(
+    async fn revoke_own_grants_on_foreign(
+        &self,
+        entity: &str,
+        id: &str,
+        grantee: GranteeIdentity<'_>,
+        actor: ShareActor<'_>,
+    ) -> Result<()> {
+        let ShareActor { sender, ownership } = actor;
+        let Some(sharer) = sender else {
+            return Ok(());
+        };
+        let closure = self
+            .shareable_closure(entity, id, actor, ClosureReach::ThroughForeign)
+            .await?;
+        for reached_id in closure.foreign.iter().chain(&closure.missing) {
+            for revoke_key in grantee.stored_keys() {
+                self.clear_grant_given_by(entity, reached_id, revoke_key, sharer, ownership)
+                    .await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn grant_level_given_by(
         &self,
         entity: &str,
         id: &str,
         grantee_key: &str,
+        granted_by: &str,
     ) -> Result<Option<AccessLevel>> {
         let mut filters = Self::resource_filters(entity, id);
         filters.push(eq_filter("grantee_key", grantee_key));
+        filters.push(eq_filter("granted_by", granted_by));
         let records = self
             .list_core(
                 SHARES_ENTITY.to_string(),
@@ -470,9 +559,11 @@ impl Database {
                 None,
             )
             .await?;
+        let mut seen = HashSet::new();
         let mut resources = Vec::new();
         for grant in &grants {
             if let Some(rid) = grant.get("resource_id").and_then(Value::as_str)
+                && seen.insert(rid)
                 && let Ok(record) = self
                     .read(entity.to_string(), rid.to_string(), vec![], None)
                     .await

@@ -251,7 +251,14 @@ reference. `MAX_CASCADE_DIAGRAMS` bounds work and a dropped reference is reporte
 as `cascade_truncated`; `visited` is the cycle guard.
 A cascading `unshare` removes grants across the same closure, and on any reference
 whose record no longer exists, so a stale grant is not inherited by a later record
-with that id.
+with that id. After that closure it walks again, with its own `MAX_CASCADE_DIAGRAMS`
+bound, through the referenced records the sender may not share, and on those removes
+only the grants whose `granted_by` is the sender, so a sharer can clear grants an
+older cascade wrote on another user's diagram (#306) while the grants that user or
+anyone else gave stay. Diagrams the sender owns that this second walk reaches are
+left alone, since their owner did not pick the path to them. In agent mode a cascade
+share reads and writes only the sender's own grants on each member, so grants from
+different sharers sit side by side and each sharer's unshare removes only their own.
 
 ---
 
