@@ -832,6 +832,18 @@ impl<T: ClusterTransport> NodeController<T> {
             return;
         }
 
+        if let Some(request_id_str) = response
+            .response_topic
+            .strip_prefix(&super::scope_check::scope_check_prefix(self.node_id.get()))
+            && let Ok(request_id) = request_id_str.parse::<u64>()
+        {
+            self.pending_constraints.resolve_scope_check(
+                request_id,
+                super::scope_check::reply_allows_read(&response.payload),
+            );
+            return;
+        }
+
         if let Some(request_id_str) = response.response_topic.strip_prefix(&cascade_prefix)
             && let Ok(request_id) = request_id_str.parse::<u64>()
         {

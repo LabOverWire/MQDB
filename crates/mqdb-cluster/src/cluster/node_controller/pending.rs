@@ -16,6 +16,7 @@ pub struct PendingConstraintState {
     fk_checks: Mutex<HashMap<u64, oneshot::Sender<bool>>>,
     fk_lookups: Mutex<HashMap<u64, oneshot::Sender<FkReverseLookupReply>>>,
     cascade_acks: Mutex<HashMap<u64, oneshot::Sender<bool>>>,
+    scope_checks: Mutex<HashMap<u64, oneshot::Sender<bool>>>,
     next_unique_id: AtomicU64,
     next_fk_id: AtomicU64,
     next_request_id: AtomicU64,
@@ -28,6 +29,7 @@ impl PendingConstraintState {
             fk_checks: Mutex::new(HashMap::new()),
             fk_lookups: Mutex::new(HashMap::new()),
             cascade_acks: Mutex::new(HashMap::new()),
+            scope_checks: Mutex::new(HashMap::new()),
             next_unique_id: AtomicU64::new(1),
             next_fk_id: AtomicU64::new(1),
             next_request_id: AtomicU64::new(1),
@@ -94,6 +96,16 @@ impl PendingConstraintState {
         }
     }
 
+    pub fn insert_scope_check(&self, id: u64, tx: oneshot::Sender<bool>) {
+        self.scope_checks.lock().unwrap().insert(id, tx);
+    }
+
+    pub fn resolve_scope_check(&self, request_id: u64, allowed: bool) {
+        if let Some(tx) = self.scope_checks.lock().unwrap().remove(&request_id) {
+            let _ = tx.send(allowed);
+        }
+    }
+
     pub fn sweep_closed(&self) {
         self.unique_requests
             .lock()
@@ -108,6 +120,10 @@ impl PendingConstraintState {
             .unwrap()
             .retain(|_, tx| !tx.is_closed());
         self.cascade_acks
+            .lock()
+            .unwrap()
+            .retain(|_, tx| !tx.is_closed());
+        self.scope_checks
             .lock()
             .unwrap()
             .retain(|_, tx| !tx.is_closed());

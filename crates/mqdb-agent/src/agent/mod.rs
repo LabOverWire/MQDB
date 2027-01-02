@@ -319,7 +319,7 @@ impl MqdbAgent {
                 scoped_events: self.scoped_events,
                 event_scope_entity: self.scope_config.scope_entity(),
                 scope_access: crate::topic_protection::ScopeAccess {
-                    db: self.db.clone(),
+                    reader: self.db.clone(),
                     ownership: Arc::clone(&self.ownership_config),
                 },
                 sparkplug_aware: self.sparkplug_aware,
@@ -451,7 +451,7 @@ impl MqdbAgent {
                 scoped_events: self.scoped_events,
                 event_scope_entity: self.scope_config.scope_entity(),
                 scope_access: crate::topic_protection::ScopeAccess {
-                    db: self.db.clone(),
+                    reader: self.db.clone(),
                     ownership: Arc::clone(&self.ownership_config),
                 },
                 sparkplug_aware: self.sparkplug_aware,

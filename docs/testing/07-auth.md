@@ -844,7 +844,7 @@ The 4th connection attempt (even with correct credentials) is rejected.
 
 ---
 
-## 31. Scoped Event Access (`--event-scope`, agent mode)
+## 31. Scoped Event Access (`--event-scope`, agent and cluster)
 
 Start the agent with `--passwd`, `--admin-users root`, `--ownership collars=ownerId`, `--ownership-derive 'fixes=collarId>collars'` and `--event-scope collars=collarId`. Users: `alice` owns `c2` and `a/b`, `vera` has a view share on `c2`, `ed` has an edit share on `c2`, `mallory` owns `a`.
 
@@ -865,6 +865,7 @@ mosquitto_pub -V mqttv5 -u mallory -P "$PW" -q 1 -t '$DB/collars/a/b/fixes/event
 - [ ] Events for scope value `a/b` arrive on `$DB/collars/a%2Fb/...`, and the owner of `a` does not receive them on `$DB/collars/a/#`
 - [ ] A forged publish is refused for any scope depth, for non-admins and for admins
 - [ ] After `unshare`, a live subscription keeps receiving (known limit), a new subscribe is refused, and a resumed persistent session receives nothing
+- [ ] On a 3- and a 5-node cluster started with `--ownership collars=ownerId --event-scope collars=collarId` (no `--ownership-derive`, which clusters lack), `mallory` is refused `$DB/collars/c2/#`, `$DB/collars/c2/events/#` and receives no `c2` event on `$DB/#` on every node, while `alice` and a view grantee receive `c2`'s events on every node
 
 ---
 
