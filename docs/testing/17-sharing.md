@@ -235,7 +235,7 @@ mqdb read docs "$D2" --broker 127.0.0.1:1884          # dave: ok
 - [ ] Edit grantee's update that changes the owner field returns 403 and applies nothing; the same value as the stored owner is allowed (agent mode with the grantee's vault unlocked: 400 `forbidden` for any update)
 - [ ] Only the owner or an admin can share or list `shares`; `shared` returns the granted records
 - [ ] Cascade grants the referenced record; `--no-cascade` grants only the named record
-- [ ] Cascade skips a referenced record the sharer does not own (`resources_skipped`), unless the sharer is an admin; a non-admin's cascading unshare leaves its grants alone
+- [ ] Cascade skips a referenced record the sharer does not own (`resources_skipped`), unless the sharer is an admin; a non-admin's cascading unshare removes only the grants that sharer gave on it
 - [ ] Unshare revokes access (agent: across the cascade too)
 - [ ] A direct delete clears the record's grants, and so does an FK cascade delete for each record it removes
 - [ ] Agent: a TTL expiry clears the expired record's grants and runs its FK actions, and the cascade clears the grants of each record it removes

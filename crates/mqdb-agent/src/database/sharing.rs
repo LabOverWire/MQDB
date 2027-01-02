@@ -43,8 +43,15 @@ pub struct ShareActor<'a> {
 struct ShareableClosure {
     members: Vec<String>,
     missing: Vec<String>,
+    foreign: Vec<String>,
     skipped: usize,
     truncated: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ClosureReach {
+    ShareableOnly,
+    ThroughForeign,
 }
 
 enum MemberAccess {
@@ -127,6 +134,21 @@ impl Database {
         let mut filters = Self::resource_filters(entity, id);
         filters.push(eq_filter("grantee_key", grantee_key));
         self.delete_grants(filters, actor, ownership).await
+    }
+
+    async fn clear_grant_given_by(
+        &self,
+        entity: &str,
+        id: &str,
+        grantee_key: &str,
+        granted_by: &str,
+        ownership: &OwnershipConfig,
+    ) -> Result<()> {
+        let mut filters = Self::resource_filters(entity, id);
+        filters.push(eq_filter("grantee_key", grantee_key));
+        filters.push(eq_filter("granted_by", granted_by));
+        self.delete_grants(filters, Some(granted_by), ownership)
+            .await
     }
 
     pub(crate) async fn clear_grants_of_removed(
@@ -239,6 +261,7 @@ impl Database {
         entity: &str,
         root_id: &str,
         actor: ShareActor<'_>,
+        reach: ClosureReach,
     ) -> Result<ShareableClosure> {
         let mut closure = ShareableClosure::default();
         let Some(owner_field) = actor.ownership.owner_field(entity) else {
@@ -274,7 +297,13 @@ impl Database {
                         closure.missing.push(ref_id.to_string());
                         closure.skipped += 1;
                     }
-                    MemberAccess::Foreign => closure.skipped += 1,
+                    MemberAccess::Foreign => {
+                        closure.skipped += 1;
+                        if reach == ClosureReach::ThroughForeign {
+                            closure.foreign.push(ref_id.to_string());
+                            queue.push_back(ref_id.to_string());
+                        }
+                    }
                 }
             }
         }
@@ -308,7 +337,8 @@ impl Database {
         self.write_grant(entity, id, grantee, level, granted_by, ownership)
             .await?;
         let closure = if cascade {
-            self.shareable_closure(entity, id, actor).await?
+            self.shareable_closure(entity, id, actor, ClosureReach::ShareableOnly)
+                .await?
         } else {
             ShareableClosure::default()
         };
@@ -354,11 +384,23 @@ impl Database {
                 .await?;
         }
         if cascade {
-            let closure = self.shareable_closure(entity, id, actor).await?;
+            let closure = self
+                .shareable_closure(entity, id, actor, ClosureReach::ThroughForeign)
+                .await?;
             for revoked_id in closure.members.iter().chain(&closure.missing) {
                 for revoke_key in grantee.stored_keys() {
                     self.clear_grant(entity, revoked_id, revoke_key, sender, ownership)
                         .await?;
+                }
+            }
+            if let Some(sharer) = sender {
+                for foreign_id in &closure.foreign {
+                    for revoke_key in grantee.stored_keys() {
+                        self.clear_grant_given_by(
+                            entity, foreign_id, revoke_key, sharer, ownership,
+                        )
+                        .await?;
+                    }
                 }
             }
         }

@@ -1,0 +1,155 @@
+// Copyright 2025-2026 LabOverWire. All rights reserved.
+// SPDX-License-Identifier: Apache-2.0
+
+use mqdb_agent::Database;
+use mqdb_core::protocol::{build_request, parse_db_topic};
+use mqdb_core::types::{OwnershipConfig, ScopeConfig};
+use mqdb_core::{Request, Response};
+use serde_json::{Value, json};
+use std::collections::HashSet;
+use tempfile::TempDir;
+
+fn ownership() -> OwnershipConfig {
+    OwnershipConfig::parse("diagrams=userId")
+        .unwrap()
+        .with_admin_users(HashSet::from(["root".to_string()]))
+}
+
+async fn fresh() -> (TempDir, Database) {
+    let tmp = TempDir::new().unwrap();
+    let db = Database::open_without_background_tasks(tmp.path())
+        .await
+        .unwrap();
+    db.add_relationship("diagrams".into(), "parent".into(), "diagrams".into())
+        .await;
+    (tmp, db)
+}
+
+async fn req(db: &Database, topic: &str, payload: Value, sender: &str) -> Response {
+    let op = parse_db_topic(topic).unwrap();
+    let request = build_request(op, payload.to_string().as_bytes()).unwrap();
+    db.execute_with_sender(
+        request,
+        Some(sender),
+        None,
+        &ownership(),
+        &ScopeConfig::default(),
+        None,
+    )
+    .await
+}
+
+async fn reads(db: &Database, id: &str, reader: &str) -> bool {
+    matches!(
+        req(db, &format!("$DB/diagrams/{id}"), json!({}), reader).await,
+        Response::Ok { .. }
+    )
+}
+
+async fn seed(db: &Database, record: Value) {
+    db.execute(Request::Create {
+        entity: "diagrams".into(),
+        data: record,
+    })
+    .await;
+}
+
+async fn legacy_grant(db: &Database, resource: &str, grantee: &str, granted_by: &str) {
+    db.create(
+        "_shares".to_string(),
+        json!({
+            "resource_entity": "diagrams",
+            "resource_id": resource,
+            "grantee": grantee,
+            "grantee_key": grantee,
+            "grantee_email": Value::Null,
+            "permission": "edit",
+            "granted_by": granted_by,
+        }),
+        None,
+        None,
+        None,
+        &ScopeConfig::default(),
+    )
+    .await
+    .unwrap();
+}
+
+async fn cascade_unshare(db: &Database, id: &str, grantee: &str, sharer: &str) {
+    let response = req(
+        db,
+        &format!("$DB/diagrams/{id}/unshare"),
+        json!({"grantee": grantee, "cascade": true}),
+        sharer,
+    )
+    .await;
+    assert!(
+        matches!(response, Response::Ok { .. }),
+        "unshare refused: {response:?}"
+    );
+}
+
+#[tokio::test]
+async fn cascade_unshare_clears_the_sharers_legacy_grant_on_another_owners_record() {
+    let (_tmp, db) = fresh().await;
+    seed(
+        &db,
+        json!({"id": "bob-d", "userId": "bob", "title": "bob-secret"}),
+    )
+    .await;
+    seed(
+        &db,
+        json!({"id": "alice-d", "userId": "alice", "parent_id": "bob-d"}),
+    )
+    .await;
+    legacy_grant(&db, "alice-d", "carol", "alice").await;
+    legacy_grant(&db, "bob-d", "carol", "alice").await;
+    assert!(reads(&db, "bob-d", "carol").await);
+
+    cascade_unshare(&db, "alice-d", "carol", "alice").await;
+
+    assert!(!reads(&db, "alice-d", "carol").await);
+    assert!(!reads(&db, "bob-d", "carol").await);
+}
+
+#[tokio::test]
+async fn cascade_unshare_keeps_the_owners_own_grant_on_their_record() {
+    let (_tmp, db) = fresh().await;
+    seed(&db, json!({"id": "bob-d", "userId": "bob"})).await;
+    seed(
+        &db,
+        json!({"id": "alice-d", "userId": "alice", "parent_id": "bob-d"}),
+    )
+    .await;
+    legacy_grant(&db, "alice-d", "carol", "alice").await;
+    legacy_grant(&db, "bob-d", "carol", "bob").await;
+
+    cascade_unshare(&db, "alice-d", "carol", "alice").await;
+
+    assert!(!reads(&db, "alice-d", "carol").await);
+    assert!(reads(&db, "bob-d", "carol").await);
+}
+
+#[tokio::test]
+async fn cascade_unshare_reaches_legacy_grants_past_another_owners_record() {
+    let (_tmp, db) = fresh().await;
+    seed(&db, json!({"id": "dave-d", "userId": "dave"})).await;
+    seed(
+        &db,
+        json!({"id": "bob-d", "userId": "bob", "parent_id": "dave-d"}),
+    )
+    .await;
+    seed(
+        &db,
+        json!({"id": "alice-d", "userId": "alice", "parent_id": "bob-d"}),
+    )
+    .await;
+    legacy_grant(&db, "alice-d", "carol", "alice").await;
+    legacy_grant(&db, "bob-d", "carol", "alice").await;
+    legacy_grant(&db, "dave-d", "carol", "alice").await;
+
+    cascade_unshare(&db, "alice-d", "carol", "alice").await;
+
+    assert!(!reads(&db, "bob-d", "carol").await);
+    assert!(!reads(&db, "dave-d", "carol").await);
+}
