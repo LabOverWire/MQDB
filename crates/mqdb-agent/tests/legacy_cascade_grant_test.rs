@@ -224,3 +224,47 @@ async fn cascade_unshare_revokes_the_sharers_own_record_reached_past_another_own
 
     assert!(!reads(&db, "alice-d2", "carol").await);
 }
+
+#[tokio::test]
+async fn cascade_unshare_reaches_every_record_the_share_reached_past_a_wide_foreign_tree() {
+    let (_tmp, db) = fresh().await;
+    db.add_relationship("diagrams".into(), "next".into(), "diagrams".into())
+        .await;
+    let bob_records = 600;
+    for i in 1..=bob_records {
+        let mut record = json!({"id": format!("b{i}"), "userId": "bob"});
+        if 2 * i <= bob_records {
+            record["next_id"] = json!(format!("b{}", 2 * i));
+        }
+        if 2 * i < bob_records {
+            record["parent_id"] = json!(format!("b{}", 2 * i + 1));
+        }
+        seed(&db, record).await;
+    }
+    let chain = 30;
+    for i in 0..chain {
+        let mut record = json!({"id": format!("a{i}"), "userId": "alice"});
+        if i + 1 < chain {
+            record["next_id"] = json!(format!("a{}", i + 1));
+        }
+        if i == 0 {
+            record["parent_id"] = json!("b1");
+        }
+        seed(&db, record).await;
+    }
+    cascade_share(&db, "a0", "carol", "view", "alice").await;
+    assert!(reads(&db, &format!("a{}", chain - 1), "carol").await);
+
+    cascade_unshare(&db, "a0", "carol", "alice").await;
+
+    let mut still_readable = Vec::new();
+    for i in 0..chain {
+        if reads(&db, &format!("a{i}"), "carol").await {
+            still_readable.push(format!("a{i}"));
+        }
+    }
+    assert!(
+        still_readable.is_empty(),
+        "carol still reads {still_readable:?}"
+    );
+}

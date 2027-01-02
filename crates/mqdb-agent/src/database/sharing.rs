@@ -390,27 +390,39 @@ impl Database {
                 .await?;
         }
         if cascade {
-            let closure = self
-                .shareable_closure(entity, id, actor, ClosureReach::ThroughForeign)
-                .await?;
-            for revoked_id in closure.members.iter().chain(&closure.missing) {
-                for revoke_key in grantee.stored_keys() {
-                    self.clear_grant(entity, revoked_id, revoke_key, sender, ownership)
-                        .await?;
-                }
-            }
-            if let Some(sharer) = sender {
-                for foreign_id in &closure.foreign {
-                    for revoke_key in grantee.stored_keys() {
-                        self.clear_grant_given_by(
-                            entity, foreign_id, revoke_key, sharer, ownership,
-                        )
-                        .await?;
-                    }
-                }
+            for reach in [ClosureReach::ShareableOnly, ClosureReach::ThroughForeign] {
+                self.revoke_across(entity, id, grantee, actor, reach)
+                    .await?;
             }
         }
         Ok(json!({ "status": "unshared", "grantee": grantee.key }))
+    }
+
+    async fn revoke_across(
+        &self,
+        entity: &str,
+        id: &str,
+        grantee: GranteeIdentity<'_>,
+        actor: ShareActor<'_>,
+        reach: ClosureReach,
+    ) -> Result<()> {
+        let ShareActor { sender, ownership } = actor;
+        let closure = self.shareable_closure(entity, id, actor, reach).await?;
+        for revoked_id in closure.members.iter().chain(&closure.missing) {
+            for revoke_key in grantee.stored_keys() {
+                self.clear_grant(entity, revoked_id, revoke_key, sender, ownership)
+                    .await?;
+            }
+        }
+        if let Some(sharer) = sender {
+            for foreign_id in &closure.foreign {
+                for revoke_key in grantee.stored_keys() {
+                    self.clear_grant_given_by(entity, foreign_id, revoke_key, sharer, ownership)
+                        .await?;
+                }
+            }
+        }
+        Ok(())
     }
 
     async fn grant_given_by_other(
