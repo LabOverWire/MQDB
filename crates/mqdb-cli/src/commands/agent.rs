@@ -562,6 +562,12 @@ fn build_identity_crypto(
             let (crypto, material) = mqdb_agent::http::IdentityCrypto::generate()
                 .map_err(|e| format!("identity key generation failed: {e}"))?;
             let serialized = serialize_key_material(&material.salt, &material.wrapped_key)?;
+            std::fs::create_dir_all(db_path).map_err(|e| {
+                format!(
+                    "failed to create database directory '{}': {e}",
+                    db_path.display()
+                )
+            })?;
             std::fs::write(&stored_key_path, &serialized).map_err(|e| {
                 format!(
                     "failed to persist identity key to '{}': {e}",
@@ -636,6 +642,14 @@ mod tests {
     use std::error::Error;
 
     fn http_config(extra: &[&str]) -> Result<mqdb_agent::http::HttpServerConfig, Box<dyn Error>> {
+        let db = tempfile::tempdir()?;
+        http_config_in(extra, db.path())
+    }
+
+    fn http_config_in(
+        extra: &[&str],
+        db_path: &std::path::Path,
+    ) -> Result<mqdb_agent::http::HttpServerConfig, Box<dyn Error>> {
         let args = [
             "mqdb",
             "agent",
@@ -655,15 +669,25 @@ mod tests {
         else {
             return Err("expected agent start".into());
         };
-        let db = tempfile::tempdir()?;
         build_http_config(
             "127.0.0.1:0".parse()?,
             &fields.auth,
             &fields.oauth,
             None,
             std::sync::Arc::new(mqdb_core::types::OwnershipConfig::default()),
-            db.path(),
+            db_path,
         )
+    }
+
+    #[cfg(not(feature = "dev-insecure"))]
+    #[test]
+    fn identity_key_is_persisted_when_the_db_folder_does_not_exist() -> Result<(), Box<dyn Error>> {
+        let root = tempfile::tempdir()?;
+        let db_path = root.path().join("missing").join("db");
+        let config = http_config_in(&[], &db_path)?;
+        assert!(config.identity_crypto.is_some());
+        assert!(db_path.join(".identity_key").is_file());
+        Ok(())
     }
 
     #[test]
