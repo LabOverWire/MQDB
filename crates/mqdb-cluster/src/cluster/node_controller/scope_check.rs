@@ -41,7 +41,8 @@ impl<T: ClusterTransport> NodeController<T> {
         if self.waits_for_primary_data(partition) {
             return ScopeReadCheck::Decided(false);
         }
-        if self.is_primary_for_partition(partition) {
+        let map_primary = self.partition_map.primary(partition);
+        if self.holds_primary_role(partition) && map_primary == Some(self.node_id) {
             return ScopeReadCheck::Decided(
                 self.check_local_share_access(
                     entity,
@@ -53,11 +54,7 @@ impl<T: ClusterTransport> NodeController<T> {
                 .is_none(),
             );
         }
-        let Some(primary) = self
-            .partition_map
-            .primary(partition)
-            .filter(|primary| *primary != self.node_id)
-        else {
+        let Some(primary) = map_primary.filter(|primary| *primary != self.node_id) else {
             return ScopeReadCheck::Decided(false);
         };
         let request_id = self.pending_constraints.allocate_request_id();

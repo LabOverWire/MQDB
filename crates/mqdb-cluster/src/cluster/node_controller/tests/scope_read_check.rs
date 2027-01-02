@@ -131,6 +131,47 @@ async fn an_unsent_remote_check_is_refused() {
         .refuse_sends
         .store(true, std::sync::atomic::Ordering::SeqCst);
     let reader = ClusterScopeReader::new(Arc::clone(&subscriber));
+    let started = std::time::Instant::now();
 
     assert!(!reader.may_read("lists", "L1", "alice", &ownership()).await);
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(1),
+        "an unsent check waited {:?} instead of refusing at once",
+        started.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn a_node_the_map_no_longer_names_asks_the_map_primary() {
+    let mut ctrl = primary_with_list(node(1)).await;
+    let partition = data_partition("lists", "L1");
+    let mut map = ctrl.partition_map.clone();
+    map.set(
+        partition,
+        crate::cluster::PartitionAssignment {
+            primary: Some(node(2)),
+            replicas: vec![node(1)],
+            epoch: Epoch::new(2),
+            primary_since: Epoch::new(2),
+        },
+    );
+    ctrl.update_partition_map(map);
+
+    let check = ctrl
+        .start_scope_read_check("lists", "L1", "ownerId", "carol")
+        .await;
+
+    assert!(matches!(
+        check,
+        crate::cluster::node_controller::scope_check::ScopeReadCheck::Remote(_)
+    ));
+    let sent = ctrl.transport.take_sent();
+    assert!(
+        matches!(
+            sent.as_slice(),
+            [(to, ClusterMessage::JsonDbRequest { .. })] if *to == node(2)
+        ),
+        "expected one read sent to node 2, got {} messages",
+        sent.len()
+    );
 }
