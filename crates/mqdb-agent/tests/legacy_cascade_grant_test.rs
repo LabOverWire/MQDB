@@ -153,3 +153,74 @@ async fn cascade_unshare_reaches_legacy_grants_past_another_owners_record() {
     assert!(!reads(&db, "bob-d", "carol").await);
     assert!(!reads(&db, "dave-d", "carol").await);
 }
+
+async fn cascade_share(db: &Database, id: &str, grantee: &str, permission: &str, sharer: &str) {
+    let response = req(
+        db,
+        &format!("$DB/diagrams/{id}/share"),
+        json!({"grantee": grantee, "permission": permission, "cascade": true}),
+        sharer,
+    )
+    .await;
+    assert!(
+        matches!(response, Response::Ok { .. }),
+        "share refused: {response:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_owners_cascade_share_takes_over_a_legacy_grant_another_sharer_gave() {
+    let (_tmp, db) = fresh().await;
+    seed(&db, json!({"id": "bob-d", "userId": "bob"})).await;
+    seed(
+        &db,
+        json!({"id": "bob-root", "userId": "bob", "parent_id": "bob-d"}),
+    )
+    .await;
+    seed(
+        &db,
+        json!({"id": "alice-d", "userId": "alice", "parent_id": "bob-d"}),
+    )
+    .await;
+    legacy_grant(&db, "alice-d", "carol", "alice").await;
+    legacy_grant(&db, "bob-d", "carol", "alice").await;
+
+    cascade_share(&db, "bob-root", "carol", "view", "bob").await;
+    cascade_unshare(&db, "alice-d", "carol", "alice").await;
+
+    assert!(reads(&db, "bob-d", "carol").await);
+    let update = req(
+        &db,
+        "$DB/diagrams/bob-d/update",
+        json!({"title": "edited"}),
+        "carol",
+    )
+    .await;
+    assert!(
+        matches!(update, Response::Ok { .. }),
+        "the taken-over grant lost its edit level: {update:?}"
+    );
+}
+
+#[tokio::test]
+async fn cascade_unshare_revokes_the_sharers_own_record_reached_past_another_owners_record() {
+    let (_tmp, db) = fresh().await;
+    seed(&db, json!({"id": "alice-d2", "userId": "alice"})).await;
+    seed(
+        &db,
+        json!({"id": "bob-d", "userId": "bob", "parent_id": "alice-d2"}),
+    )
+    .await;
+    seed(
+        &db,
+        json!({"id": "alice-d", "userId": "alice", "parent_id": "bob-d"}),
+    )
+    .await;
+    legacy_grant(&db, "alice-d2", "carol", "dave").await;
+    cascade_share(&db, "alice-d", "carol", "view", "alice").await;
+    assert!(reads(&db, "alice-d2", "carol").await);
+
+    cascade_unshare(&db, "alice-d", "carol", "alice").await;
+
+    assert!(!reads(&db, "alice-d2", "carol").await);
+}

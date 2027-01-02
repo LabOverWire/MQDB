@@ -254,7 +254,11 @@ whose record no longer exists, so a stale grant is not inherited by a later reco
 with that id. It also walks through the referenced records the sender may not
 share, and on those removes only the grants whose `granted_by` is the sender, so a
 sharer can clear grants an older cascade wrote on another user's diagram (#306)
-while the grants that user or anyone else gave stay.
+while the grants that user or anyone else gave stay. A diagram the sender owns
+that is reached past such a record loses the grantee's grants as any member does. On each
+member it reaches, a cascade share rewrites a grant the grantee holds from another
+sharer as the sender's, keeping the higher level, so an owner who re-shares a
+diagram keeps the grant when the earlier sharer unshares.
 
 ---
 

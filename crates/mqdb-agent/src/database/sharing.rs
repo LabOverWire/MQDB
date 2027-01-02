@@ -346,7 +346,10 @@ impl Database {
             let under_key = self
                 .existing_grant_level(entity, ref_id, grantee.key)
                 .await?;
-            if under_key.is_none_or(|current| current < level) {
+            let given_by_other = self
+                .grant_given_by_other(entity, ref_id, grantee.key, granted_by)
+                .await?;
+            if under_key.is_none_or(|current| current < level) || given_by_other {
                 let under_resolved = match grantee
                     .resolved
                     .filter(|resolved| *resolved != grantee.key)
@@ -354,7 +357,10 @@ impl Database {
                     Some(resolved) => self.existing_grant_level(entity, ref_id, resolved).await?,
                     None => None,
                 };
-                let kept = under_resolved.map_or(level, |current| current.max(level));
+                let kept = under_key
+                    .into_iter()
+                    .chain(under_resolved)
+                    .fold(level, AccessLevel::max);
                 self.write_grant(entity, ref_id, grantee, kept, granted_by, ownership)
                     .await?;
             }
@@ -405,6 +411,30 @@ impl Database {
             }
         }
         Ok(json!({ "status": "unshared", "grantee": grantee.key }))
+    }
+
+    async fn grant_given_by_other(
+        &self,
+        entity: &str,
+        id: &str,
+        grantee_key: &str,
+        granted_by: &str,
+    ) -> Result<bool> {
+        let mut filters = Self::resource_filters(entity, id);
+        filters.push(eq_filter("grantee_key", grantee_key));
+        let records = self
+            .list_core(
+                SHARES_ENTITY.to_string(),
+                filters,
+                vec![],
+                None,
+                vec![],
+                None,
+            )
+            .await?;
+        Ok(records
+            .iter()
+            .any(|r| r.get("granted_by").and_then(Value::as_str) != Some(granted_by)))
     }
 
     async fn existing_grant_level(
