@@ -303,3 +303,56 @@ async fn cascade_unshare_reaches_every_record_the_share_reached_past_a_wide_fore
         "carol still reads {still_readable:?}"
     );
 }
+
+#[tokio::test]
+async fn cascade_unshare_clears_the_sharers_grant_on_a_missing_record_past_another_owners_record() {
+    let (_tmp, db) = fresh().await;
+    seed(
+        &db,
+        json!({"id": "bob-d", "userId": "bob", "parent_id": "gone-d"}),
+    )
+    .await;
+    seed(
+        &db,
+        json!({"id": "alice-d", "userId": "alice", "parent_id": "bob-d"}),
+    )
+    .await;
+    legacy_grant(&db, "alice-d", "carol", "alice").await;
+    legacy_grant(&db, "gone-d", "carol", "alice").await;
+
+    cascade_unshare(&db, "alice-d", "carol", "alice").await;
+
+    let left: Vec<Value> = db
+        .list("_shares".into(), vec![], vec![], None, vec![], None)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|grant| grant["resource_id"] == "gone-d")
+        .collect();
+    assert!(left.is_empty(), "grant on gone-d left behind: {left:?}");
+}
+
+#[tokio::test]
+async fn shared_lists_a_record_once_when_two_sharers_granted_it() {
+    let (_tmp, db) = fresh().await;
+    seed(&db, json!({"id": "kid", "userId": "alice"})).await;
+    seed(
+        &db,
+        json!({"id": "top", "userId": "alice", "parent_id": "kid"}),
+    )
+    .await;
+    legacy_grant(&db, "kid", "carol", "alice").await;
+    cascade_share(&db, "top", "carol", "view", "root").await;
+
+    let shared = req(&db, "$DB/diagrams/shared", json!({}), "carol").await;
+    let Response::Ok { data } = shared else {
+        panic!("shared refused: {shared:?}");
+    };
+    let kid_listed = data
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|record| record["id"] == "kid")
+        .count();
+    assert_eq!(kid_listed, 1, "shared: {data}");
+}

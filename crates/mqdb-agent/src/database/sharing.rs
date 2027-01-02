@@ -443,9 +443,9 @@ impl Database {
         let closure = self
             .shareable_closure(entity, id, actor, ClosureReach::ThroughForeign)
             .await?;
-        for foreign_id in &closure.foreign {
+        for reached_id in closure.foreign.iter().chain(&closure.missing) {
             for revoke_key in grantee.stored_keys() {
-                self.clear_grant_given_by(entity, foreign_id, revoke_key, sharer, ownership)
+                self.clear_grant_given_by(entity, reached_id, revoke_key, sharer, ownership)
                     .await?;
             }
         }
@@ -559,9 +559,11 @@ impl Database {
                 None,
             )
             .await?;
+        let mut seen = HashSet::new();
         let mut resources = Vec::new();
         for grant in &grants {
             if let Some(rid) = grant.get("resource_id").and_then(Value::as_str)
+                && seen.insert(rid)
                 && let Ok(record) = self
                     .read(entity.to_string(), rid.to_string(), vec![], None)
                     .await
